@@ -972,11 +972,6 @@ class Context:
         # caller's explicit choice, and main() / execute_detached_run
         # set this from check_folder_trust.
         self.trusted = bool(trusted)
-        # Permission rules (issue #6): cached by _permission_rules with
-        # the file's mtime, so edits to .nexvora/permissions.json take
-        # effect without restarting the session.
-        self._perm_rules = []
-        self._perm_rules_mtime = None
         self.checkpoints = []  # [(seq, path, old)] — /undo stack; old is bytes, None, or a ("__moved_from__", src) move record
         self._file_checkpoint_seq = 0
         # Conversation checkpoints (fixes #10): one snapshot per user turn,
@@ -4233,17 +4228,13 @@ def _load_permission_rules(root):
 
 
 def _permission_rules(ctx):
-    """Rules for this context, reloaded when the file changes."""
-    path = Path(ctx.root) / _PERMISSIONS_DIRNAME / _PERMISSIONS_FILENAME
-    try:
-        mtime = path.stat().st_mtime_ns
-    except OSError:
-        mtime = None
-    if getattr(ctx, "_perm_rules_mtime", None) != mtime \
-            or not hasattr(ctx, "_perm_rules"):
-        ctx._perm_rules = _load_permission_rules(ctx.root)
-        ctx._perm_rules_mtime = mtime
-    return ctx._perm_rules
+    """Read current rules for every decision, even when timestamps repeat.
+
+    Rapid writes or editors preserving mtime can change the rules without
+    changing st_mtime_ns. This small local file must not leave stale
+    decisions in a running session.
+    """
+    return _load_permission_rules(ctx.root)
 
 
 def check_permission(ctx, name, args):
