@@ -12911,15 +12911,24 @@ def _decode_text_lines(data):
 
 
 def _count_diff_lines(diff_lines):
-    """Count added/removed lines in a unified diff, skipping headers."""
+    """Count added/removed lines in a unified diff, skipping headers.
+
+    Only lines inside a hunk count, so a changed line whose own text starts
+    with `--` or `++` (a SQL comment, `++i`, a `---` rule) is not mistaken
+    for a file header.
+    """
     added = removed = 0
+    in_hunk = False
     for line in diff_lines:
-        if line.startswith("+++") or line.startswith("---"):
-            continue
-        if line.startswith("+"):
-            added += 1
-        elif line.startswith("-"):
-            removed += 1
+        if line.startswith("@@"):
+            in_hunk = True
+        elif line.startswith("diff "):
+            in_hunk = False
+        elif in_hunk:
+            if line.startswith("+"):
+                added += 1
+            elif line.startswith("-"):
+                removed += 1
     return added, removed
 
 
