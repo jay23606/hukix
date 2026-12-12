@@ -381,7 +381,7 @@ to its token count; `HUKIX_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 791 tests, no network or API key —
+python3 -m unittest tests.selftest   # 792 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```
@@ -390,12 +390,15 @@ python3 -m unittest tests.selftest   # 791 tests, no network or API key —
 
 `.github/workflows/selftest.yml` runs the full selftest on every push
 to `main` and on every pull request, on Python 3.10 (oldest supported)
-and 3.14 (current) on Linux. The suite needs no network, API key, or
+and 3.14 (current) on Linux, plus Python 3.12 on macOS
+(`macos-latest`) so platform-sensitive paths — shell sessions,
+process groups/signals, path handling, `serve_site` port binding —
+get real coverage. The suite needs no network, API key, or
 third-party packages, so the workflow installs nothing and caches
 nothing; a run takes about a minute. To make failures block merge, a
-maintainer enables both matrix checks as required status checks: repo
+maintainer enables the checks as required status checks: repo
 Settings → Branches → branch protection for `main` → Require status
-checks → `selftest (3.10)` and `selftest (3.14)`.
+checks → `selftest (3.10)`, `selftest (3.14)` and `selftest-macos`.
 
 ## Roadmap
 
