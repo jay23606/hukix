@@ -588,15 +588,18 @@ TOOL_SPECS = [
     },
     {
         "name": "serve_site",
-        "description": ("Preview a built web page: start a static server for a directory of built HTML "
-                        "on a free local port, in the background, and return the URL with the port that is "
-                        "actually bound. Use it after a successful web build so the user can see the result "
-                        "at once. The server is tracked like any other background task: task_output reads its "
-                        "log, task_stop stops it, and it is stopped when the session ends. A framework dev "
-                        "server (npm run dev) is started with run_shell instead."),
+        "description": ("Preview a web project: start its dev server (the package.json dev, preview or "
+                        "start script, approved like a shell command) or serve a directory of built HTML "
+                        "statically, on a free local port, in the background, and return the URL with the "
+                        "port that is actually bound. Use it after a successful web build so the user can "
+                        "see the result at once. The server is tracked like any other background task: "
+                        "task_output reads its log, task_stop stops it, and it is stopped when the session "
+                        "ends. A recognised dev-server script wins over static serving; otherwise the "
+                        "directory must hold an index.html."),
         "properties": {
-            "path": {"type": "string", "description": "Directory of built pages, relative to the project root (default: the root); it must hold an index.html"},
+            "path": {"type": "string", "description": "Project or built-pages directory, relative to the project root (default: the root)"},
             "port": {"type": "integer", "description": "Preferred port (default 8000); the next free port is used when it is taken"},
+            "script": {"type": "string", "description": "package.json script to run as the dev server (default: dev, then preview, then start, when one looks like a dev server)"},
         },
         "required": [],
     },
@@ -5090,17 +5093,32 @@ def tool_write_stdin(ctx, session_id, input="", wait_seconds=None):
 #
 # The web pipeline ends at "build passed", and the user then has to find
 # and start a server to see the result — the moment of payoff. serve_site
-# starts a static server for the built directory on a free loopback port
-# through _bg_start, so it is tracked exactly like a background shell task
-# (task_output, task_stop, and finish_background_tasks stops it at session
-# end) and reports the port that is actually bound. A framework dev server
-# is still run_shell + run_in_background: its port is chosen by the
-# framework, so it cannot be reported from here.
+# starts a server on a free loopback port through _bg_start, so it is
+# tracked exactly like a background shell task (task_output, task_stop,
+# and finish_background_tasks stops it at session end) and reports the
+# port that is actually bound — verified by fetching the URL before
+# returning, never just assumed. Two modes: a directory of built pages
+# is served statically, and a project whose package.json has a dev,
+# preview or start script gets that script started as its dev server,
+# with the chosen port passed the way the framework reads it (CLI flags
+# for vite/next/astro and friends, PORT/HOST for react-scripts and
+# generic scripts). Starting a dev server runs project code, so it is
+# approved exactly like a run_shell command and refused in plan mode;
+# static serving runs only the standard library server.
 # --------------------------------------------------------------------------
 
 PREVIEW_START_PORT = 8000
 PREVIEW_PORT_TRIES = 20
 PREVIEW_READY_TIMEOUT = 10.0
+PREVIEW_DEV_READY_TIMEOUT = 30.0
+_PREVIEW_SCRIPT_ORDER = ("dev", "preview", "start")
+# Script-text markers for a dev/preview server, as opposed to a start
+# script that runs a CLI or a worker and would never answer HTTP.
+_PREVIEW_DEV_MARKERS = (
+    "vite", "next", "astro", "nuxt", "nuxi", "react-scripts", "ng serve",
+    "webpack", "parcel", "remix", "gatsby", "svelte-kit", "http-server",
+    "serve",
+)
 
 
 def _preview_port_free(port):
@@ -5139,21 +5157,114 @@ def _preview_wait_ready(url, proc, timeout=PREVIEW_READY_TIMEOUT):
     return False
 
 
-def tool_serve_site(ctx, path=".", port=None):
-    """Serve a directory of built pages on a free loopback port (#95)."""
+def _preview_package_scripts(target):
+    """(scripts, error) from target/package.json.
+
+    A missing package.json is ({}, None) — a plain built directory. A
+    malformed one reports the error so an explicit script request can
+    say why it cannot be honoured instead of silently serving static.
+    """
+    pkg = target / "package.json"
+    if not pkg.is_file():
+        return {}, None
+    try:
+        data = json.loads(pkg.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        return {}, "invalid package.json in %s: %s" % (target, e)
+    scripts = data.get("scripts") if isinstance(data, dict) else None
+    if not isinstance(scripts, dict):
+        return {}, None
+    return {name: text for name, text in scripts.items()
+            if isinstance(name, str) and isinstance(text, str)
+            and text.strip()}, None
+
+
+def _preview_pick_script(scripts, has_index):
+    """The dev/preview/start script to auto-start, or None for static.
+
+    A recognised dev-server script wins even when an index.html sits
+    beside it (a Vite project's root index.html is the unbuilt entry,
+    not a page that works served raw). Without an index.html there is
+    nothing static to serve, so any dev/preview/start script is tried.
+    """
+    for name in _PREVIEW_SCRIPT_ORDER:
+        text = scripts.get(name)
+        if not text:
+            continue
+        if not has_index or any(marker in text.lower()
+                                for marker in _PREVIEW_DEV_MARKERS):
+            return name
+    return None
+
+
+def _preview_dev_command(target, script, script_text, port):
+    """Shell command starting `npm run <script>` on `port` in target.
+
+    The port is passed the way the framework reads it: --port/--host
+    flags where the CLI takes them (vite also --strictPort, so it fails
+    rather than silently binding a different port than the one
+    reported), --hostname for next, and PORT/HOST in the environment
+    for react-scripts and generic scripts. PORT/HOST are set either
+    way, for wrapper scripts that read them.
+    """
+    lower = script_text.lower()
+    args = ""
+    if "next" in lower:
+        args = " -- --port %d --hostname 127.0.0.1" % port
+    elif any(marker in lower for marker in
+             ("vite", "astro", "nuxt", "nuxi", "ng serve", "webpack",
+              "parcel", "gatsby", "svelte-kit")):
+        args = " -- --port %d --host 127.0.0.1" % port
+        if "vite" in lower:
+            args += " --strictPort"
+    elif "remix" in lower:
+        args = " -- --port %d" % port
+    return "cd %s && PORT=%d HOST=127.0.0.1 BROWSER=none npm run %s%s" % (
+        shlex.quote(str(target)), port, shlex.quote(script), args)
+
+
+def tool_serve_site(ctx, path=".", port=None, script=None):
+    """Preview a web project on a free loopback port (#95).
+
+    A package.json dev/preview/start script is started as the dev
+    server (approved like a shell command, refused in plan mode);
+    otherwise a directory of built pages is served statically.
+    """
     target = _resolve(ctx, path)
     if not target.is_dir():
         raise ToolError("serve_site needs a directory: %s" % path)
-    if not (target / "index.html").is_file():
-        raise ToolError(
-            "serve_site found no index.html in %s: point path at the "
-            "directory that holds the built pages (for example dist/ or "
-            "out/), and build the site first" % path)
     if _ctx_no_network(ctx):
         raise ToolError(
             "serve_site is disabled in --no-network mode: the preview "
             "would be started inside a network namespace that nothing "
             "can reach. Re-run without --no-network to preview the site.")
+    scripts, pkg_error = _preview_package_scripts(target)
+    has_index = (target / "index.html").is_file()
+    if script:
+        if pkg_error:
+            raise ToolError("serve_site cannot run script %r: %s"
+                            % (script, pkg_error))
+        if script not in scripts:
+            raise ToolError(
+                "serve_site found no %r script in %s/package.json "
+                "(scripts: %s); pass script with one of those names, or "
+                "point path at a directory of built pages"
+                % (script, path, ", ".join(sorted(scripts)) or "none"))
+        chosen = script
+    else:
+        chosen = _preview_pick_script(scripts, has_index)
+    if not chosen and not has_index:
+        raise ToolError(
+            "serve_site found no index.html in %s: point path at the "
+            "directory that holds the built pages (for example dist/ or "
+            "out/) and build the site first, or at a project whose "
+            "package.json has a dev, preview or start script" % path)
+    if chosen and getattr(ctx, "plan_mode", False):
+        raise ToolError(
+            "plan mode is ON — serve_site cannot start the project's "
+            "dev server (`npm run %s`) while planning; it runs project "
+            "code like a shell command. Present your plan to the user; "
+            "the preview unlocks when plan mode is off." % chosen)
     try:
         preferred = PREVIEW_START_PORT if port in (None, "") else int(port)
     except (TypeError, ValueError):
@@ -5166,14 +5277,30 @@ def tool_serve_site(ctx, path=".", port=None):
             "serve_site found no free port in %d..%d; stop a running "
             "server or pass a different port"
             % (preferred, preferred + PREVIEW_PORT_TRIES - 1))
-    python = shlex.quote(sys.executable or "python3")
-    command = "%s -m http.server %d --bind 127.0.0.1 --directory %s" % (
-        python, bound, shlex.quote(str(target)))
+    if chosen:
+        command = _preview_dev_command(target, chosen, scripts[chosen],
+                                       bound)
+        if check_permission(ctx, "run_shell",
+                            {"command": command}) == "deny":
+            raise ToolError(
+                "denied by permission rule in .hukix/permissions.json: "
+                "run_shell is not allowed here")
+        command, _allowed, error = _approve_shell_command(ctx, command)
+        if command is None:
+            raise ToolError(error)
+        timeout = PREVIEW_DEV_READY_TIMEOUT
+        serving = "`npm run %s` dev server in %s" % (chosen, target)
+    else:
+        python = shlex.quote(sys.executable or "python3")
+        command = "%s -m http.server %d --bind 127.0.0.1 --directory %s" % (
+            python, bound, shlex.quote(str(target)))
+        timeout = PREVIEW_READY_TIMEOUT
+        serving = str(target)
     _bg_start(ctx, command)
     task_id = "bg-%d" % ctx._bg_task_seq
     task = ctx.background_tasks[task_id]
     url = "http://127.0.0.1:%d/" % bound
-    if not _preview_wait_ready(url, task["proc"]):
+    if not _preview_wait_ready(url, task["proc"], timeout=timeout):
         _bg_kill(task["proc"])
         task["status"] = "stopped"
         task["exit_code"] = task["proc"].returncode
@@ -5181,10 +5308,9 @@ def tool_serve_site(ctx, path=".", port=None):
         raise ToolError(
             "the preview server for %s did not answer on %s within %ds "
             "(task %s stopped)\nfinal output:\n%s"
-            % (path, url, int(PREVIEW_READY_TIMEOUT), task_id,
-               tail or "(no output)"))
+            % (path, url, int(timeout), task_id, tail or "(no output)"))
     lines = ["Preview of %s: %s (task %s, serving %s)"
-             % (path, url, task_id, target)]
+             % (path, url, task_id, serving)]
     if bound != preferred:
         lines.append("Port %d was taken, so port %d was used."
                      % (preferred, bound))
