@@ -2457,6 +2457,36 @@ class TestListFiles(unittest.TestCase):
         self.assertEqual(len(out), 501)
 
 
+class TestCountDiffLines(unittest.TestCase):
+    """Header lines are skipped; changed lines that look like headers are counted."""
+
+    def _diff(self, old, new):
+        return [line.rstrip("\n") for line in la.difflib.unified_diff(
+            old, new, fromfile="a/f", tofile="b/f")]
+
+    def test_counts_changed_lines_that_start_with_dashes_or_pluses(self):
+        diff = self._diff(["-- drop table\n", "---\n", "keep\n"],
+                          ["++i;\n", "+++\n", "keep\n"])
+        self.assertEqual(la._count_diff_lines(diff), (2, 2))
+
+    def test_plain_changes_and_headers(self):
+        diff = self._diff(["a\n", "b\n"], ["a\n", "c\n", "d\n"])
+        self.assertEqual(la._count_diff_lines(diff), (2, 1))
+
+    def test_git_diff_with_several_files(self):
+        diff = [
+            "diff --git a/x b/x", "index 1..2 100644", "--- a/x", "+++ b/x",
+            "@@ -1,2 +1,2 @@", "--- old comment", "+++ new", " ctx",
+            "diff --git a/y b/y", "new file mode 100644", "--- /dev/null",
+            "+++ b/y", "@@ -0,0 +1 @@", "+one",
+        ]
+        self.assertEqual(la._count_diff_lines(diff), (2, 1))
+
+    def test_no_hunks_counts_nothing(self):
+        self.assertEqual(la._count_diff_lines(["diff --git a/x b/x", "Binary files differ"]),
+                         (0, 0))
+
+
 class TestMemoryImports(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
