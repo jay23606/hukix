@@ -1383,7 +1383,7 @@ class TestServeSite(unittest.TestCase):
         shim = bindir / "npm"
         shim.write_text("\n".join([
             "#!/usr/bin/env python3",
-            "import http.server, os, sys",
+            "import http.server, os, socketserver, sys",
             "args = sys.argv[1:]",
             "port = int(os.environ['PORT'])",
             "if '--port' in args:",
@@ -1397,7 +1397,14 @@ class TestServeSite(unittest.TestCase):
             "        self.wfile.write(body)",
             "    def log_message(self, *a):",
             "        pass",
-            "http.server.HTTPServer(('127.0.0.1', port), H).serve_forever()",
+            # server_bind without getfqdn: its reverse-DNS lookup",
+            # hangs ~35s on macOS CI, past the ready timeout.",
+            "class S(http.server.HTTPServer):",
+            "    def server_bind(self):",
+            "        socketserver.TCPServer.server_bind(self)",
+            "        self.server_name = '127.0.0.1'",
+            "        self.server_port = self.server_address[1]",
+            "S(('127.0.0.1', port), H).serve_forever()",
             "",
         ]), encoding="utf-8")
         os.chmod(shim, 0o755)
@@ -7680,7 +7687,9 @@ class TestWorktreeIsolation(unittest.TestCase):
     # run each child in a temporary git worktree on a scratch branch.
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
+        # resolve(): on macOS the temp dir is under /var, a symlink to
+        # /private/var, and git prints the resolved path.
+        self.root = Path(self.tmp.name).resolve()
         self.printed = []
         self.ctx = la.Context(self.root, auto_yes=True,
                               print_fn=self.printed.append)
@@ -8861,6 +8870,31 @@ class TestReadmeSelftestCount(unittest.TestCase):
             encoding="utf-8")
         count = len(re.findall(r"^    def test_", source, re.MULTILINE))
         self.assertEqual(int(match.group(1)), count)
+
+
+class TestCiWorkflow(unittest.TestCase):
+    # The CI workflow and the README CI section describe the same
+    # coverage (issue #320): Linux version matrix plus a macOS job,
+    # no blanket continue-on-error hiding platform failures.
+    def test_workflow_covers_linux_and_macos(self):
+        workflow = (REPO_ROOT / ".github" / "workflows"
+                    / "selftest.yml").read_text(encoding="utf-8")
+        self.assertIn("runs-on: ubuntu-latest", workflow)
+        self.assertIn('"3.10"', workflow)
+        self.assertIn('"3.14"', workflow)
+        self.assertIn("selftest-macos:", workflow)
+        self.assertIn("runs-on: macos-latest", workflow)
+        self.assertNotIn("continue-on-error", workflow)
+        # Both selftest jobs run the same suite; superseded runs are
+        # still cancelled.
+        self.assertEqual(
+            workflow.count("python3 -m unittest tests.selftest"), 2)
+        self.assertIn("cancel-in-progress: true", workflow)
+        readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        ci = readme[readme.index("### Continuous integration"):]
+        for needle in ("macOS", "`selftest (3.10)`",
+                       "`selftest (3.14)`", "`selftest-macos`"):
+            self.assertIn(needle, ci, needle)
 
 
 class TestCliReferenceSync(unittest.TestCase):
@@ -12697,7 +12731,9 @@ class TestFolderTrust(unittest.TestCase):
         ci_env.start()
         self.addCleanup(ci_env.stop)
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
+        # resolve(): on macOS /var symlinks to /private/var and the
+        # trust command prints the resolved path.
+        self.root = Path(self.tmp.name).resolve()
         self.store = Path(self.tmp.name) / "trust.json"
         self.config = {
             "hooks": {"PreToolUse": "echo hook ran"},
