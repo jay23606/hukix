@@ -1372,6 +1372,116 @@ class TestServeSite(unittest.TestCase):
         self.assertIn("--no-network", out)
         self.assertEqual(ctx.background_tasks, {})
 
+    def _fake_npm(self):
+        """A PATH shim standing in for npm: serves a marker page on the
+        --port it is handed (or $PORT), so dev-server tests need no
+        Node.js. Returns a patch.dict context manager for PATH."""
+        if os.name == "nt":
+            self.skipTest("fake npm shim needs a POSIX shell")
+        bindir = self.root / "fake-bin"
+        bindir.mkdir(exist_ok=True)
+        shim = bindir / "npm"
+        shim.write_text("\n".join([
+            "#!/usr/bin/env python3",
+            "import http.server, os, sys",
+            "args = sys.argv[1:]",
+            "port = int(os.environ['PORT'])",
+            "if '--port' in args:",
+            "    port = int(args[args.index('--port') + 1])",
+            "class H(http.server.BaseHTTPRequestHandler):",
+            "    def do_GET(self):",
+            "        body = b'dev-preview-marker'",
+            "        self.send_response(200)",
+            "        self.send_header('Content-Length', str(len(body)))",
+            "        self.end_headers()",
+            "        self.wfile.write(body)",
+            "    def log_message(self, *a):",
+            "        pass",
+            "http.server.HTTPServer(('127.0.0.1', port), H).serve_forever()",
+            "",
+        ]), encoding="utf-8")
+        os.chmod(shim, 0o755)
+        return patch.dict(os.environ, {
+            "PATH": str(bindir) + os.pathsep + os.environ.get("PATH", "")})
+
+    def _write_package(self, scripts):
+        (self.root / "package.json").write_text(
+            json.dumps({"name": "fixture", "scripts": scripts}),
+            encoding="utf-8")
+
+    def test_dev_server_script_started_and_port_reported(self):
+        # A Vite-style project: index.html at the root is the unbuilt
+        # entry, so the dev script must win over static serving, and a
+        # taken preferred port falls through to the next free one.
+        self._write_package({"dev": "vite"})
+        taken = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        taken.bind(("127.0.0.1", 0))
+        taken.listen(1)
+        self.addCleanup(taken.close)
+        busy = taken.getsockname()[1]
+        with self._fake_npm():
+            out = la.run_tool(self.ctx, "serve_site", {"port": busy})
+        match = re.search(r"http://127\.0\.0\.1:(\d+)/", out)
+        self.assertIsNotNone(match, out)
+        port = int(match.group(1))
+        self.assertNotEqual(port, busy)
+        self.assertIn("Port %d was taken" % busy, out)
+        self.assertIn("`npm run dev` dev server", out)
+        self.assertIn("dev-preview-marker",
+                      self._fetch("http://127.0.0.1:%d/" % port))
+        self.assertEqual(self.ctx.background_tasks["bg-1"]["status"],
+                         "running")
+
+    def test_explicit_script_is_the_one_started(self):
+        self._write_package({"dev": "vite", "preview": "vite preview"})
+        with self._fake_npm():
+            out = la.run_tool(self.ctx, "serve_site",
+                              {"script": "preview"})
+        self.assertIn("`npm run preview` dev server", out)
+        match = re.search(r"http://127\.0\.0\.1:(\d+)/", out)
+        self.assertIsNotNone(match, out)
+        self.assertIn("dev-preview-marker",
+                      self._fetch("http://127.0.0.1:%s/" % match.group(1)))
+
+    def test_unknown_script_refused(self):
+        self._write_package({"dev": "vite"})
+        out = la.run_tool(self.ctx, "serve_site", {"script": "serve"})
+        self.assertIn("no 'serve' script", out)
+        self.assertEqual(self.ctx.background_tasks, {})
+
+    def test_dev_server_needs_shell_approval(self):
+        self._write_package({"dev": "vite"})
+        ctx = la.Context(self.root, auto_yes=False,
+                         input_fn=lambda prompt: "n",
+                         print_fn=lambda s: None)
+        out = la.run_tool(ctx, "serve_site", {})
+        self.assertIn("user declined", out)
+        self.assertEqual(ctx.background_tasks, {})
+
+    def test_dev_server_refused_in_plan_mode(self):
+        self._write_package({"dev": "vite"})
+        ctx = la.Context(self.root, auto_yes=True, plan_mode=True,
+                         print_fn=lambda s: None)
+        out = la.run_tool(ctx, "serve_site", {})
+        self.assertIn("plan mode is ON", out)
+        self.assertEqual(ctx.background_tasks, {})
+
+    def test_dev_command_passes_port_the_framework_way(self):
+        target = self.root
+        vite = la._preview_dev_command(target, "dev", "vite", 8123)
+        self.assertIn("npm run dev -- --port 8123 --host 127.0.0.1 "
+                      "--strictPort", vite)
+        nxt = la._preview_dev_command(target, "dev", "next dev", 8123)
+        self.assertIn("-- --port 8123 --hostname 127.0.0.1", nxt)
+        cra = la._preview_dev_command(
+            target, "start", "react-scripts start", 8123)
+        self.assertIn("PORT=8123 HOST=127.0.0.1", cra)
+        self.assertNotIn(" -- ", cra)
+        generic = la._preview_dev_command(
+            target, "start", "node server.js", 8123)
+        self.assertIn("PORT=8123", generic)
+        self.assertIn("npm run start", generic)
+
 
 class TestReadManyFiles(unittest.TestCase):
     def setUp(self):
