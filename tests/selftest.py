@@ -12450,6 +12450,10 @@ class TestFolderTrust(unittest.TestCase):
     the untrusted path, and `hukix trust`."""
 
     def setUp(self):
+        # Interactive cases must not inherit CI=true from the test runner.
+        ci_env = patch.dict(os.environ, {"CI": ""})
+        ci_env.start()
+        self.addCleanup(ci_env.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.store = Path(self.tmp.name) / "trust.json"
