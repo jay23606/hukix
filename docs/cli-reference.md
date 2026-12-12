@@ -528,7 +528,12 @@ applied, since you wrote those for that server. To let a command see
 one specific secret anyway (for example a test suite that needs
 `DATABASE_URL`), name it in `shell_env_allowlist` or pass
 `--allow-shell-env DATABASE_URL`. This is name-based scrubbing: a
-secret stored under an innocuous name is not detected.
+secret stored under an innocuous name is not detected. git's
+`GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>`
+variables are kept or removed as one set: `GIT_CONFIG_KEY_<n>` looks
+secret, and a count left without its keys would make every git
+command fail, so the whole set is removed unless all of it is
+allowlisted.
 
 `--no-network` (or `no_network: true`) goes further: shell commands
 and hooks run with outbound network blocked — a fresh network
