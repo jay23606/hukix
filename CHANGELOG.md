@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- macOS CI coverage (fixes #320): `.github/workflows/selftest.yml`
+  gains a `selftest-macos` job (`macos-latest`, Python 3.12) running
+  the same full selftest as the Linux 3.10/3.14 matrix, so
+  platform-sensitive paths (shell sessions, process groups/signals,
+  path handling, `serve_site` port binding) are exercised on macOS
+  too. No `continue-on-error`; the README CI section now describes
+  all three checks. First macOS run surfaced real platform bugs,
+  fixed here: temp-dir path comparisons in the worktree/trust tests
+  now resolve `/var` -> `/private/var`, and `serve_site`'s static
+  preview server no longer uses `python -m http.server`, whose
+  `socket.getfqdn("127.0.0.1")` reverse-DNS lookup hangs ~35s on
+  macOS — past the ready timeout, so previews reported failure on
+  healthy Macs. 1 new selftest pinning workflow/README sync
+  (792 total).
+
 - Cerebras provider preset (fixes #315). `hukix --provider cerebras`
   now resolves with only `CEREBRAS_API_KEY` set, following the
   deepseek pattern: `https://api.cerebras.ai/v1` (OpenAI-compatible)
