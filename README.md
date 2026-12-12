@@ -254,6 +254,7 @@ a `.vsix`; settings and the command list are in
 | `spawn_agent` | Delegate one self-contained sub-task to a fresh sub-agent with its own clean context (same project, same tools); returns only its final summary. Pass `agent` to run it as a named sub-agent definition (see below). Pass `isolation: worktree` to run the child in a temporary git worktree on a scratch branch, so parallel children editing the same file cannot corrupt each other; its changes come back as a patch (or are discarded with `on_complete: discard`) and the worktree is removed afterwards. For several at once, use `spawn_agents` |
 | `spawn_agents` | Run several independent sub-tasks concurrently, one sub-agent per task (configurable concurrency cap), and get one aggregated result back labelled per task; a failing child reports its error in its own slot without failing the others. Pass `isolation: worktree` to give each child its own temporary git worktree, as for `spawn_agent` |
 | `loophalt_scan` | Security-scan code with Loophalt and return findings |
+| `git_info` | Read-only git state without shelling out: `status` (branch with ahead/behind its upstream, staged, modified and untracked files) or `log` (recent commits, `count` capped at 50). Runs fixed git commands only, so it stays available in plan mode and to the read-only sub-agent roles |
 | `make_automation` | Create a scheduled automation (spec in `.hukix/automations/`) |
 | `list_automations` | List automations and their latest outcomes, or view a job's run history |
 | `remove_automation` | Delete an automation by name |
@@ -380,7 +381,7 @@ to its token count; `HUKIX_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 784 tests, no network or API key —
+python3 -m unittest tests.selftest   # 790 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```
