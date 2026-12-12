@@ -2532,6 +2532,41 @@ class TestCountDiffLines(unittest.TestCase):
                          (0, 0))
 
 
+class TestGlobCharacterClass(unittest.TestCase):
+    """`[!...]` negates a glob character class, as in fnmatch and .gitignore."""
+
+    def _rx(self, pattern):
+        return re.compile("^" + la._glob_to_regex(pattern) + "$")
+
+    def test_negated_class_excludes_listed_characters(self):
+        rx = self._rx("[!a]*.py")
+        self.assertTrue(rx.match("b.py"))
+        self.assertFalse(rx.match("a.py"))
+
+    def test_negated_class_does_not_cross_directories(self):
+        self.assertFalse(self._rx("[!a]b").match("/b"))
+
+    def test_plain_and_caret_classes_unchanged(self):
+        self.assertTrue(self._rx("[ab].py").match("a.py"))
+        self.assertFalse(self._rx("[ab].py").match("c.py"))
+        self.assertTrue(self._rx("[^a].py").match("c.py"))
+
+    def test_list_files_pattern_and_gitignore_use_negation(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            ctx = la.Context(tmp, auto_yes=True, print_fn=lambda *a: None)
+            for name in ["a.txt", "b.txt", "c.txt", "keep.md"]:
+                (Path(tmp) / name).write_text("x", encoding="utf-8")
+            out = la.run_tool(ctx, "list_files", {"pattern": "[!a].txt"}).splitlines()
+            self.assertEqual(out, ["b.txt", "c.txt"])
+            (Path(tmp) / ".gitignore").write_text("[!k]*.txt\n", encoding="utf-8")
+            (Path(tmp) / "k.txt").write_text("x", encoding="utf-8")
+            out = la.run_tool(ctx, "list_files", {}).splitlines()
+            self.assertEqual(out, [".gitignore", "k.txt", "keep.md"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 class TestMemoryImports(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
