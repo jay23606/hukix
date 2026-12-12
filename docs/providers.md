@@ -25,6 +25,7 @@ back to this guide.
 | `openrouter` | `OPENROUTER_API_KEY` | `nvidia/nemotron-3-ultra-550b-a55b:free` | Model-dependent | Model-dependent |
 | `mistral` | `MISTRAL_API_KEY` | `codestral-latest` | Model-dependent | Model-dependent |
 | `deepseek` | `DEEPSEEK_API_KEY` | `deepseek-chat` | Model-dependent | Model-dependent |
+| `cerebras` | `CEREBRAS_API_KEY` | `gpt-oss-120b` | Model-dependent | Model-dependent |
 | `ollama` | none (local) | `qwen2.5-coder` | Model-dependent | No |
 | `lmstudio` | none (local) | `local-model` (loaded model) | Model-dependent | No |
 | `llamacpp` | none (local) | `local-model` (loaded model) | Model-dependent | No |
@@ -34,7 +35,7 @@ Two columns need a footnote:
 
 - **Tool calling.** Hukix always sends its tool definitions. The
   native Anthropic, OpenAI and Gemini providers speak each API's own
-  tool format; Moonshot, Groq, OpenRouter, Mistral, DeepSeek, the local presets
+  tool format; Moonshot, Groq, OpenRouter, Mistral, DeepSeek, Cerebras, the local presets
   and generic
   OpenAI-compatible endpoints all go through the OpenAI function-calling
   format. Whether calls actually come back depends on the model you
@@ -45,7 +46,7 @@ Two columns need a footnote:
   look at a screenshot, a mockup, or an image asset — use it to
   visually verify a site after building it. Anthropic, OpenAI and
   Gemini receive the image natively; OpenAI-compatible endpoints and
-  Moonshot, Groq, OpenRouter, Mistral and DeepSeek depend on the model you pick
+  Moonshot, Groq, OpenRouter, Mistral, DeepSeek and Cerebras depend on the model you pick
   (choose one that advertises vision). The local presets report no
   vision: their default models are text-only, so `view_image` refuses
   with a clear error instead of sending an image the runtime would
@@ -71,7 +72,7 @@ Precedence: `--provider` beats the config file, which beats
 works). With none of those set, Hukix auto-detects from whichever key
 is present, in this order: `ANTHROPIC_API_KEY`, then `OPENAI_API_KEY`,
 then `GEMINI_API_KEY` / `GOOGLE_API_KEY`. **Moonshot, Groq, OpenRouter,
-Mistral, DeepSeek and the local presets are never auto-detected** — setting only
+Mistral, DeepSeek, Cerebras and the local presets are never auto-detected** — setting only
 `GROQ_API_KEY` and running plain `hukix` still ends with "no provider
 available", so select those explicitly.
 
@@ -110,7 +111,7 @@ and changes nothing.
 Inside the Muse environment, most providers can also fall back to
 a connected account when their env var is unset: OpenAI (plain `openai`
 only, no custom base URL), Gemini, Moonshot, Groq, OpenRouter,
-Mistral and DeepSeek. Anthropic and the local presets have no such fallback, and
+Mistral, DeepSeek and Cerebras. Anthropic and the local presets have no such fallback, and
 neither does a generic OpenAI-compatible endpoint. Outside Muse,
 the env var (or no key, for a local preset) is the only route.
 
@@ -454,6 +455,45 @@ Troubleshooting:
 - **Model not found:** HTTP 404 — check the name against the models
   your account can list (`deepseek-chat`, `deepseek-reasoner`), and
   check `HUKIX_MODEL` for leftovers.
+
+## Cerebras
+
+- **Get a key:** create one in the Cerebras Cloud console
+  (https://cloud.cerebras.ai, API Keys in the left navigation).
+- **Configure:**
+
+  ```bash
+export CEREBRAS_API_KEY=<redacted>
+  hukix --provider cerebras     # never auto-detected
+  ```
+
+- **Endpoint / default model:** `https://api.cerebras.ai/v1`
+  (OpenAI-compatible), default model `gpt-oss-120b`. Cerebras'
+  Shared Inference catalogue is short — `gpt-oss-120b` and
+  `qwen-3.8-27b` (the latter also accepts base64 PNG/JPEG image
+  inputs) — and turns over as models are deprecated, so check the
+  model catalogue in Cerebras' docs if a name stops working, and
+  pick another with `--model`. Inside Muse, a connected
+  Cerebras account is used when `CEREBRAS_API_KEY` is unset.
+- **Limitations:** only exact model IDs from the catalogue are
+  accepted on Shared Inference (other models need a Dedicated
+  endpoint and its endpoint ID as `--model`). `gpt-oss-120b`
+  rejects requests combining `tools` with `response_format`;
+  Hukix sends tools only, so agent work is unaffected. Image
+  inputs must be base64 data URIs, not external URLs.
+
+Troubleshooting:
+
+- **Auth:** `CEREBRAS_API_KEY is not set`, or HTTP 401 for a
+  rejected key. "No provider available" with the key set means
+  auto-detection did not pick Cerebras (it never does) — add
+  `--provider cerebras`.
+- **Rate limit:** HTTP 429 is retried with backoff; sustained
+  limits mean the account's tier needs raising in the console.
+- **Model not found:** HTTP 404 — the catalogue is short and
+  models are deprecated, so check the name against the current
+  catalogue (`gpt-oss-120b`, `qwen-3.8-27b`), and check
+  `HUKIX_MODEL` for leftovers.
 
 ## Local presets (no key): Ollama, LM Studio, llama.cpp, vLLM
 
