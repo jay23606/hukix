@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Selftest for Nexvora — no network, no API key needed.
+"""Selftest for Hukix — no network, no API key needed.
 
 A scripted mock provider drives the real agent loop and the real tools:
 it writes an insecure file, scans it with a fake Loophalt scanner, fixes
@@ -40,7 +40,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import nexvora as la
+import hukix as la
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -263,7 +263,7 @@ class ToolTest(unittest.TestCase):
         target = self.root / "keep.txt"
         target.write_text("original\n", encoding="utf-8")
         la.run_tool(self.ctx, "read_file", {"path": "keep.txt"})  # overwrite needs a prior read
-        with patch("nexvora.os.fsync", side_effect=KeyboardInterrupt):
+        with patch("hukix.os.fsync", side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):
                 la.tool_write_file(self.ctx, "keep.txt", "new content\n")
         self.assertEqual(target.read_text(encoding="utf-8"), "original\n")
@@ -415,6 +415,82 @@ class ToolTest(unittest.TestCase):
         self.assertIn("keep.py", out)
         self.assertNotIn("junk.js", out)
 
+    def test_repo_digest_packs_and_skips(self):
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "src/app.py", "content": "print('hi')\n"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "README.md", "content": "# Demo\n"})
+        (self.root / ".env").write_text("SECRET=1\n")
+        (self.root / "logo.png").write_bytes(b"\x89PNG\x00\x01")
+        out = la.run_tool(self.ctx, "repo_digest", {})
+        self.assertIn("Repository digest", out)
+        self.assertIn("FILE: src/app.py", out)
+        self.assertIn("print('hi')", out)
+        self.assertIn("FILE: README.md", out)
+        self.assertNotIn("SECRET=1", out)
+        self.assertIn(".env (secret-looking)", out)
+        self.assertIn("logo.png (binary)", out)
+        self.assertIn("tokens", out)
+        self.assertIn("repo_digest", la.READ_ONLY_TOOLS)
+
+    def test_repo_digest_budget_omits_and_pattern_filters(self):
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "a.py", "content": "x" * 900})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "b.md", "content": "y" * 900})
+        out = la.run_tool(self.ctx, "repo_digest", {"max_chars": 1000})
+        self.assertIn("Omitted", out)
+        out = la.run_tool(self.ctx, "repo_digest", {"pattern": "*.py"})
+        self.assertIn("FILE: a.py", out)
+        self.assertNotIn("FILE: b.md", out)
+        out = la.run_tool(self.ctx, "repo_digest", {"max_chars": 10})
+        self.assertIn("at least 1000", out)
+
+    def test_repo_digest_remote_url(self):
+        work = Path(tempfile.mkdtemp(prefix="hukix-selftest-src-"))
+        try:
+            src = work / "repo"
+            (src / "src").mkdir(parents=True)
+            (src / "src" / "app.py").write_text("print('hi')\n")
+            (src / "README.md").write_text("# Demo\n")
+            (src / ".env").write_text("SECRET=1\n")
+            git = lambda *a: subprocess.run(["git", *a], check=True,
+                                            capture_output=True)
+            git("init", "-q", "-b", "main", str(src))
+            git("-C", str(src), "add", "-A")
+            git("-C", str(src), "-c", "user.name=t", "-c", "user.email=t@t",
+                "commit", "-qm", "init")
+            bare = work / "repo.git"
+            git("clone", "-q", "--bare", str(src), str(bare))
+            url = bare.as_uri()
+
+            before = set(Path(tempfile.gettempdir()).glob("hukix-digest-*"))
+            out = la.run_tool(self.ctx, "repo_digest", {"url": url})
+            self.assertIn("FILE: src/app.py", out)
+            self.assertIn("print('hi')", out)
+            self.assertIn("FILE: README.md", out)
+            self.assertNotIn("SECRET=1", out)
+            self.assertIn(".env (secret-looking)", out)
+            self.assertIn(url, out)
+            # The temp clone is gone again, and the project root is untouched.
+            self.assertEqual(set(Path(tempfile.gettempdir()).glob("hukix-digest-*")), before)
+            self.assertNotIn("src/app.py", la.run_tool(self.ctx, "list_files", {}))
+
+            out = la.run_tool(self.ctx, "repo_digest",
+                              {"url": url, "path": "src"})
+            self.assertIn("pass path or url, not both", out)
+            out = la.run_tool(self.ctx, "repo_digest",
+                              {"url": "https://example.com/a/b"})
+            self.assertIn("only github.com", out)
+            out = la.run_tool(self.ctx, "repo_digest",
+                              {"url": "https://github.com/only-one"})
+            self.assertIn("owner/repo", out)
+            out = la.run_tool(self.ctx, "repo_digest",
+                              {"url": "https://github.com/o/r/tree/main/nope"})
+            self.assertEqual(len(la.READ_ONLY_TOOLS & {"repo_digest"}), 1)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
     def test_shell_declined_without_approval(self):
         answers = iter(["n"])
         ctx = la.Context(self.root, auto_yes=False,
@@ -527,7 +603,7 @@ class ToolTest(unittest.TestCase):
 
 
 class TestPermissionRules(unittest.TestCase):
-    """Fine-grained approval rules from .nexvora/permissions.json (#6)."""
+    """Fine-grained approval rules from .hukix/permissions.json (#6)."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -546,7 +622,7 @@ class TestPermissionRules(unittest.TestCase):
         self.tmp.cleanup()
 
     def _write_rules(self, rules):
-        d = self.root / ".nexvora"
+        d = self.root / ".hukix"
         d.mkdir(exist_ok=True)
         (d / "permissions.json").write_text(
             json.dumps({"rules": rules}))
@@ -628,7 +704,7 @@ class TestPermissionRules(unittest.TestCase):
         self.assertFalse((self.root / "a.txt").exists())
 
     def test_malformed_permissions_file_is_ignored(self):
-        d = self.root / ".nexvora"
+        d = self.root / ".hukix"
         d.mkdir(exist_ok=True)
         (d / "permissions.json").write_text("{not json")
         self.answers = iter(["n"])
@@ -666,7 +742,7 @@ class TestPermissionRules(unittest.TestCase):
 
     def test_rule_edits_with_unchanged_mtime_take_effect(self):
         self._write_rules([{"tool": "read_file", "action": "allow"}])
-        path = self.root / ".nexvora" / "permissions.json"
+        path = self.root / ".hukix" / "permissions.json"
         stamp = path.stat()
         self.assertEqual(la.check_permission(self.ctx, "read_file", {}), "allow")
         self._write_rules([{"tool": "read_file", "action": "deny"}])
@@ -675,7 +751,7 @@ class TestPermissionRules(unittest.TestCase):
 
     def test_same_size_rule_edit_with_unchanged_mtime_takes_effect(self):
         self._write_rules([{"tool": "read_file", "action": "deny", "args": "a"}])
-        path = self.root / ".nexvora" / "permissions.json"
+        path = self.root / ".hukix" / "permissions.json"
         stamp = path.stat()
         self.assertEqual(la.check_permission(self.ctx, "read_file", {"path": "a"}),
                          "deny")
@@ -689,7 +765,7 @@ class TestPermissionRules(unittest.TestCase):
 
     def test_removed_and_recreated_rules_replace_previous_decision(self):
         self._write_rules([{"tool": "read_file", "action": "deny"}])
-        path = self.root / ".nexvora" / "permissions.json"
+        path = self.root / ".hukix" / "permissions.json"
         stamp = path.stat()
         self.assertEqual(la.check_permission(self.ctx, "read_file", {}), "deny")
         path.unlink()
@@ -832,7 +908,7 @@ class ProviderConvertTest(unittest.TestCase):
 
     def test_no_key_is_a_clean_error(self):
         old = {k: os.environ.pop(k, None) for k in
-               ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "LOOPHALT_AGENT_PROVIDER", "NEXVORA_PROVIDER")}
+               ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "LOOPHALT_AGENT_PROVIDER", "HUKIX_PROVIDER")}
         try:
             with self.assertRaises(la.ToolError):
                 la.make_provider()
@@ -843,7 +919,7 @@ class ProviderConvertTest(unittest.TestCase):
 
     def test_ollama_needs_no_key(self):
         old = {k: os.environ.pop(k, None) for k in
-               ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "LOOPHALT_AGENT_MODEL", "NEXVORA_MODEL", "OLLAMA_BASE_URL")}
+               ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "LOOPHALT_AGENT_MODEL", "HUKIX_MODEL", "OLLAMA_BASE_URL")}
         try:
             p = la.make_provider("ollama")
             self.assertEqual(p.base_url, "http://localhost:11434/v1")
@@ -1191,7 +1267,7 @@ class TestShellSessions(unittest.TestCase):
         self.assertIn("write_stdin", la.WRITE_TOOLS)
 
     def test_permission_deny_rule_applies_to_open_and_input(self):
-        rules = self.root / ".nexvora" / "permissions.json"
+        rules = self.root / ".hukix" / "permissions.json"
         rules.parent.mkdir(parents=True)
         rules.write_text(json.dumps({"rules": [
             {"tool": "run_shell", "action": "deny",
@@ -1672,7 +1748,7 @@ class TestReplCommands(unittest.TestCase):
 
     def test_clear_resets_and_reapplies_memory(self):
         self.assertNotIn("Test memory fact", self.session.system)
-        (self.root / "NEXVORA.md").write_text(
+        (self.root / "HUKIX.md").write_text(
             "Test memory fact: the bakery opens at 7am.\n", encoding="utf-8")
         result, out = self._run("/clear")
         self.assertTrue(result)
@@ -1746,10 +1822,10 @@ class TestReplCommands(unittest.TestCase):
 class TestDoctor(unittest.TestCase):
     """The /doctor checkup (issue #47): config, credential, endpoint,
     MCP servers and scanner — each failing check names its fix, and
-    `nexvora doctor` exits non-zero when any check fails."""
+    `hukix doctor` exits non-zero when any check fails."""
 
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="nexvora-doctor-")
+        self.tmp = tempfile.mkdtemp(prefix="hukix-doctor-")
         self.root = Path(self.tmp)
         self.ctx = la.Context(self.tmp, auto_yes=True,
                               print_fn=lambda *a: None)
@@ -1758,7 +1834,7 @@ class TestDoctor(unittest.TestCase):
         for envs in la.PROVIDER_KEY_ENVS.values():
             for name in envs:
                 os.environ.pop(name, None)
-        os.environ.pop("NEXVORA_PROVIDER", None)
+        os.environ.pop("HUKIX_PROVIDER", None)
         os.environ.pop("LOOPHALT_AGENT_PROVIDER", None)
 
     def tearDown(self):
@@ -1768,11 +1844,11 @@ class TestDoctor(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _write_config(self, data):
-        (self.root / ".nexvora.json").write_text(
+        (self.root / ".hukix.json").write_text(
             json.dumps(data), encoding="utf-8")
 
     def _write_raw_config(self, text):
-        (self.root / ".nexvora.json").write_text(text, encoding="utf-8")
+        (self.root / ".hukix.json").write_text(text, encoding="utf-8")
 
     def _check(self, name, provider=None, **kw):
         checks = la.run_doctor_checks(self.ctx, provider=provider, **kw)
@@ -1884,7 +1960,7 @@ class TestDoctor(unittest.TestCase):
         self.assertEqual(check["status"], "fail")
         self.assertIn("broken", check["detail"])
         self.assertIn("failed to start", check["detail"])
-        self.assertIn(".nexvora.json", check["fix"])
+        self.assertIn(".hukix.json", check["fix"])
 
     def test_mcp_server_success_passes(self):
         fake = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -2193,14 +2269,14 @@ class TestV03Features(unittest.TestCase):
         self.assertEqual(asked, [])
 
     def test_config_roundtrip(self):
-        (Path(self.tmp) / ".nexvora.json").write_text(
+        (Path(self.tmp) / ".hukix.json").write_text(
             json.dumps({"provider": "ollama", "bogus": 1}), encoding="utf-8")
         cfg = la.load_config(self.tmp)
         self.assertEqual(cfg.get("provider"), "ollama")
         self.assertNotIn("bogus", cfg)
 
     def test_config_validation_rejects_malformed_shapes(self):
-        path = Path(self.tmp) / ".nexvora.json"
+        path = Path(self.tmp) / ".hukix.json"
         cases = [
             ({"max_steps": "many"}, "max_steps: expected a positive integer"),
             ({"provider": "bogus"}, "provider: expected one of"),
@@ -2218,7 +2294,7 @@ class TestV03Features(unittest.TestCase):
             la.load_config(self.tmp)
 
     def test_config_validate_command(self):
-        path = Path(self.tmp) / ".nexvora.json"
+        path = Path(self.tmp) / ".hukix.json"
         path.write_text(json.dumps({"provider": "ollama", "max_steps": 5}),
                         encoding="utf-8")
         with patch("sys.stdout", new_callable=io.StringIO) as out:
@@ -2239,11 +2315,11 @@ class TestV03Features(unittest.TestCase):
         self.assertEqual(rc, 2)
 
     def test_memory_and_commands(self):
-        (Path(self.tmp) / "NEXVORA.md").write_text("Project rules here", encoding="utf-8")
+        (Path(self.tmp) / "HUKIX.md").write_text("Project rules here", encoding="utf-8")
         name, text = la.load_memory(self.tmp)
-        self.assertEqual(name, "NEXVORA.md")
+        self.assertEqual(name, "HUKIX.md")
         self.assertIn("Project rules", text)
-        d = Path(self.tmp) / ".nexvora" / "commands"
+        d = Path(self.tmp) / ".hukix" / "commands"
         d.mkdir(parents=True)
         (d / "review.md").write_text("Review $ARGUMENTS carefully", encoding="utf-8")
         cmds = la.load_commands(self.tmp)
@@ -2276,7 +2352,7 @@ class TestV03Features(unittest.TestCase):
                 seen.append([dict(m) for m in messages])
                 return {"text": "done", "tool_calls": []}
             provider.chat = fake_chat
-            tmp = tempfile.mkdtemp(prefix="nexvora-budget-")
+            tmp = tempfile.mkdtemp(prefix="hukix-budget-")
             try:
                 ctx = la.Context(tmp, print_fn=lambda s: None)
                 msgs = [{"role": "user", "content": "hi"},
@@ -2288,7 +2364,7 @@ class TestV03Features(unittest.TestCase):
             return seen[0]
 
         with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("NEXVORA_CONTEXT_BUDGET", None)
+            os.environ.pop("HUKIX_CONTEXT_BUDGET", None)
             self.assertLess(la._context_budget(la.make_provider("ollama")),
                             la.DEFAULT_CONTEXT_BUDGET)
             self.assertEqual(la._context_budget(None), la.DEFAULT_CONTEXT_BUDGET)
@@ -2325,7 +2401,7 @@ class TestV03Features(unittest.TestCase):
                             root=proj2)
             la.save_session("s3", [{"role": "user", "content": "three"}],
                             root=proj1)
-            sessions = Path(self.tmp) / ".nexvora" / "sessions"
+            sessions = Path(self.tmp) / ".hukix" / "sessions"
             for name, stamp in (("s1", "2026-01-01T10:00:00"),
                                 ("s2", "2026-01-01T11:00:00"),
                                 ("s3", "2026-01-01T12:00:00")):
@@ -2460,6 +2536,71 @@ class TestListFiles(unittest.TestCase):
         self.assertEqual(len(out), 501)
 
 
+class TestCountDiffLines(unittest.TestCase):
+    """Header lines are skipped; changed lines that look like headers are counted."""
+
+    def _diff(self, old, new):
+        return [line.rstrip("\n") for line in la.difflib.unified_diff(
+            old, new, fromfile="a/f", tofile="b/f")]
+
+    def test_counts_changed_lines_that_start_with_dashes_or_pluses(self):
+        diff = self._diff(["-- drop table\n", "---\n", "keep\n"],
+                          ["++i;\n", "+++\n", "keep\n"])
+        self.assertEqual(la._count_diff_lines(diff), (2, 2))
+
+    def test_plain_changes_and_headers(self):
+        diff = self._diff(["a\n", "b\n"], ["a\n", "c\n", "d\n"])
+        self.assertEqual(la._count_diff_lines(diff), (2, 1))
+
+    def test_git_diff_with_several_files(self):
+        diff = [
+            "diff --git a/x b/x", "index 1..2 100644", "--- a/x", "+++ b/x",
+            "@@ -1,2 +1,2 @@", "--- old comment", "+++ new", " ctx",
+            "diff --git a/y b/y", "new file mode 100644", "--- /dev/null",
+            "+++ b/y", "@@ -0,0 +1 @@", "+one",
+        ]
+        self.assertEqual(la._count_diff_lines(diff), (2, 1))
+
+    def test_no_hunks_counts_nothing(self):
+        self.assertEqual(la._count_diff_lines(["diff --git a/x b/x", "Binary files differ"]),
+                         (0, 0))
+
+
+class TestGlobCharacterClass(unittest.TestCase):
+    """`[!...]` negates a glob character class, as in fnmatch and .gitignore."""
+
+    def _rx(self, pattern):
+        return re.compile("^" + la._glob_to_regex(pattern) + "$")
+
+    def test_negated_class_excludes_listed_characters(self):
+        rx = self._rx("[!a]*.py")
+        self.assertTrue(rx.match("b.py"))
+        self.assertFalse(rx.match("a.py"))
+
+    def test_negated_class_does_not_cross_directories(self):
+        self.assertFalse(self._rx("[!a]b").match("/b"))
+
+    def test_plain_and_caret_classes_unchanged(self):
+        self.assertTrue(self._rx("[ab].py").match("a.py"))
+        self.assertFalse(self._rx("[ab].py").match("c.py"))
+        self.assertTrue(self._rx("[^a].py").match("c.py"))
+
+    def test_list_files_pattern_and_gitignore_use_negation(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            ctx = la.Context(tmp, auto_yes=True, print_fn=lambda *a: None)
+            for name in ["a.txt", "b.txt", "c.txt", "keep.md"]:
+                (Path(tmp) / name).write_text("x", encoding="utf-8")
+            out = la.run_tool(ctx, "list_files", {"pattern": "[!a].txt"}).splitlines()
+            self.assertEqual(out, ["b.txt", "c.txt"])
+            (Path(tmp) / ".gitignore").write_text("[!k]*.txt\n", encoding="utf-8")
+            (Path(tmp) / "k.txt").write_text("x", encoding="utf-8")
+            out = la.run_tool(ctx, "list_files", {}).splitlines()
+            self.assertEqual(out, [".gitignore", "k.txt", "keep.md"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 class TestMemoryImports(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -2470,10 +2611,10 @@ class TestMemoryImports(unittest.TestCase):
 
     def test_import_replaces_line_with_file_content(self):
         (self.root / "style.md").write_text("Write terse code.", encoding="utf-8")
-        (self.root / "NEXVORA.md").write_text(
+        (self.root / "HUKIX.md").write_text(
             "Project rules\n@style.md\nEnd.", encoding="utf-8")
         name, text = la.load_memory(self.tmp)
-        self.assertEqual(name, "NEXVORA.md")
+        self.assertEqual(name, "HUKIX.md")
         self.assertIn("Write terse code.", text)
         self.assertNotIn("@style.md", text)
         self.assertIn("Project rules", text)
@@ -2504,7 +2645,7 @@ class TestMemoryImports(unittest.TestCase):
         self.assertIn("cycle detected", out)
 
     def test_self_import_is_a_cycle(self):
-        (self.root / "NEXVORA.md").write_text("@NEXVORA.md\nRules.", encoding="utf-8")
+        (self.root / "HUKIX.md").write_text("@HUKIX.md\nRules.", encoding="utf-8")
         _, text = la.load_memory(self.tmp)
         self.assertIn("cycle detected", text)
         self.assertIn("Rules.", text)
@@ -2538,17 +2679,17 @@ class TestHierarchicalMemory(unittest.TestCase):
 
     def test_user_level_file_loads_first(self):
         self._set_home(self.tmp)
-        home_dir = self.root / ".nexvora"
+        home_dir = self.root / ".hukix"
         home_dir.mkdir()
-        (home_dir / "NEXVORA.md").write_text("User rule: always test.\n",
+        (home_dir / "HUKIX.md").write_text("User rule: always test.\n",
                                              encoding="utf-8")
-        (self.root / "NEXVORA.md").write_text("Project rule: use tabs.\n",
+        (self.root / "HUKIX.md").write_text("Project rule: use tabs.\n",
                                               encoding="utf-8")
         entries = la.load_memory_files(self.tmp)
         self.assertEqual([label for label, _ in entries],
-                         ["~/.nexvora/NEXVORA.md", "NEXVORA.md"])
+                         ["~/.hukix/HUKIX.md", "HUKIX.md"])
         name, text = la.load_memory(self.tmp)
-        self.assertEqual(name, "~/.nexvora/NEXVORA.md, NEXVORA.md")
+        self.assertEqual(name, "~/.hukix/HUKIX.md, HUKIX.md")
         self.assertLess(text.index("User rule"), text.index("Project rule"))
 
     def test_parent_directories_load_root_first_nearer_later(self):
@@ -2556,31 +2697,31 @@ class TestHierarchicalMemory(unittest.TestCase):
         deep.mkdir(parents=True)
         (self.root / "a" / "AGENTS.md").write_text("Org rule.\n",
                                                    encoding="utf-8")
-        (self.root / "a" / "b" / "NEXVORA.md").write_text("Team rule.\n",
+        (self.root / "a" / "b" / "HUKIX.md").write_text("Team rule.\n",
                                                          encoding="utf-8")
         (deep / "CLAUDE.md").write_text("Project rule.\n", encoding="utf-8")
         entries = la.load_memory_files(str(deep))
         self.assertEqual([label for label, _ in entries],
-                         ["../../AGENTS.md", "../NEXVORA.md", "CLAUDE.md"])
+                         ["../../AGENTS.md", "../HUKIX.md", "CLAUDE.md"])
         _, text = la.load_memory(str(deep))
         self.assertLess(text.index("Org rule"), text.index("Team rule"))
         self.assertLess(text.index("Team rule"), text.index("Project rule"))
 
     def test_first_file_per_directory_only(self):
-        (self.root / "NEXVORA.md").write_text("Project rule.\n",
+        (self.root / "HUKIX.md").write_text("Project rule.\n",
                                               encoding="utf-8")
         (self.root / "AGENTS.md").write_text("Shadowed rule.\n",
                                              encoding="utf-8")
         entries = la.load_memory_files(self.tmp)
-        self.assertEqual([label for label, _ in entries], ["NEXVORA.md"])
+        self.assertEqual([label for label, _ in entries], ["HUKIX.md"])
         _, text = la.load_memory(self.tmp)
         self.assertNotIn("Shadowed rule", text)
 
     def test_same_file_loads_once(self):
         self._set_home(self.tmp)
-        home_dir = self.root / ".nexvora"
+        home_dir = self.root / ".hukix"
         home_dir.mkdir()
-        (home_dir / "NEXVORA.md").write_text("User rule.\n", encoding="utf-8")
+        (home_dir / "HUKIX.md").write_text("User rule.\n", encoding="utf-8")
         # The project root IS the user-level directory: one file, one load.
         entries = la.load_memory_files(str(home_dir))
         self.assertEqual(len(entries), 1)
@@ -2593,10 +2734,10 @@ class TestHierarchicalMemory(unittest.TestCase):
 
     def test_system_prompt_orders_user_before_project(self):
         self._set_home(self.tmp)
-        home_dir = self.root / ".nexvora"
+        home_dir = self.root / ".hukix"
         home_dir.mkdir()
-        (home_dir / "NEXVORA.md").write_text("User rule.\n", encoding="utf-8")
-        (self.root / "NEXVORA.md").write_text("Project rule.\n",
+        (home_dir / "HUKIX.md").write_text("User rule.\n", encoding="utf-8")
+        (self.root / "HUKIX.md").write_text("Project rule.\n",
                                               encoding="utf-8")
         ctx = la.Context(self.tmp, auto_yes=True,
                          print_fn=lambda *a: None)
@@ -2606,10 +2747,10 @@ class TestHierarchicalMemory(unittest.TestCase):
 
     def test_doctor_lists_memory_files(self):
         self._set_home(self.tmp)
-        home_dir = self.root / ".nexvora"
+        home_dir = self.root / ".hukix"
         home_dir.mkdir()
-        (home_dir / "NEXVORA.md").write_text("User rule.\n", encoding="utf-8")
-        (self.root / "NEXVORA.md").write_text("Project rule.\n",
+        (home_dir / "HUKIX.md").write_text("User rule.\n", encoding="utf-8")
+        (self.root / "HUKIX.md").write_text("Project rule.\n",
                                               encoding="utf-8")
         ctx = la.Context(self.tmp, auto_yes=True,
                          print_fn=lambda *a: None)
@@ -2622,7 +2763,7 @@ class TestHierarchicalMemory(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             result = la.handle_repl_command("/doctor", session)
         self.assertTrue(result)
-        self.assertIn("Memory: ~/.nexvora/NEXVORA.md, NEXVORA.md",
+        self.assertIn("Memory: ~/.hukix/HUKIX.md, HUKIX.md",
                       out.getvalue())
 
 class TestSystemPromptFlags(unittest.TestCase):
@@ -2639,7 +2780,7 @@ class TestSystemPromptFlags(unittest.TestCase):
         return ctx
 
     def _write_memory(self, text="Memory fact: the bakery opens at 7am.\n"):
-        (self.root / "NEXVORA.md").write_text(text, encoding="utf-8")
+        (self.root / "HUKIX.md").write_text(text, encoding="utf-8")
 
     def test_default_is_builtin(self):
         self.assertEqual(la.build_system_prompt(self._ctx()), la.SYSTEM_PROMPT)
@@ -2720,13 +2861,13 @@ class TestSystemPromptFlags(unittest.TestCase):
         self.assertEqual(cm.exception.code, 2)
 
     def test_debug_output_shows_effective_prompt(self):
-        old = os.environ.pop("NEXVORA_DEBUG", None)
+        old = os.environ.pop("HUKIX_DEBUG", None)
         try:
             err = io.StringIO()
             with contextlib.redirect_stderr(err):
                 la._debug_system_prompt("hello prompt")
             self.assertEqual(err.getvalue(), "")
-            os.environ["NEXVORA_DEBUG"] = "1"
+            os.environ["HUKIX_DEBUG"] = "1"
             err = io.StringIO()
             with contextlib.redirect_stderr(err):
                 la._debug_system_prompt("hello prompt")
@@ -2734,9 +2875,9 @@ class TestSystemPromptFlags(unittest.TestCase):
             self.assertIn("hello prompt", err.getvalue())
         finally:
             if old is not None:
-                os.environ["NEXVORA_DEBUG"] = old
+                os.environ["HUKIX_DEBUG"] = old
             else:
-                os.environ.pop("NEXVORA_DEBUG", None)
+                os.environ.pop("HUKIX_DEBUG", None)
 
     def test_clear_preserves_overrides(self):
         ctx = self._ctx(append_system_prompt="Keep me after clear.")
@@ -2811,13 +2952,13 @@ class TestInitCommand(unittest.TestCase):
         self._python_fixture()
         result, out = self._init("y")
         self.assertTrue(result)
-        draft = (self.root / "NEXVORA.md").read_text(encoding="utf-8")
+        draft = (self.root / "HUKIX.md").read_text(encoding="utf-8")
         self.assertIn("# Widget Factory", draft)
         self.assertIn("Python", draft)
         self.assertIn("python3 -m unittest discover -s tests", draft)
         self.assertIn("Ruff", draft)
         self.assertIn("`src/`", draft)
-        self.assertIn("Wrote NEXVORA.md", out)
+        self.assertIn("Wrote HUKIX.md", out)
 
     def test_node_project_draft(self):
         self._node_fixture()
@@ -2831,7 +2972,7 @@ class TestInitCommand(unittest.TestCase):
     def test_decline_writes_nothing(self):
         self._python_fixture()
         _result, out = self._init("n")
-        self.assertFalse((self.root / "NEXVORA.md").exists())
+        self.assertFalse((self.root / "HUKIX.md").exists())
         self.assertIn("nothing written", out)
 
     def test_eof_writes_nothing(self):
@@ -2843,7 +2984,7 @@ class TestInitCommand(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             la.handle_repl_command("/init", self.session, input_fn=eof)
-        self.assertFalse((self.root / "NEXVORA.md").exists())
+        self.assertFalse((self.root / "HUKIX.md").exists())
 
     def test_existing_file_gets_additions_not_overwrite(self):
         self._node_fixture()
@@ -3145,7 +3286,7 @@ class TestSessionSearch(unittest.TestCase):
         self.assertIn("- bakery", text)
         self.assertIn("menu section", text)
         self.assertIn("/resume bakery", text)
-        self.assertIn("nexvora --resume bakery", text)
+        self.assertIn("hukix --resume bakery", text)
         self.assertNotIn("- deploy", text)
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
@@ -3212,7 +3353,7 @@ class TestSessionDeleteRename(unittest.TestCase):
             {"role": "user", "content": "Bakery menu draft"}])
         la.save_session("deploy", [
             {"role": "user", "content": "Fix the deploy pipeline"}])
-        self.sessions_dir = Path(self.tmp) / ".nexvora" / "sessions"
+        self.sessions_dir = Path(self.tmp) / ".hukix" / "sessions"
 
     def tearDown(self):
         if self._old_home is not None:
@@ -3274,7 +3415,7 @@ class TestSessionDeleteRename(unittest.TestCase):
         self.assertFalse((self.sessions_dir / "fresh.json").exists())
 
     def test_traversal_names_are_rejected(self):
-        escape = Path(self.tmp) / ".nexvora" / "escape.json"
+        escape = Path(self.tmp) / ".hukix" / "escape.json"
         rc, out, err = self._run_cli(
             ["sessions", "delete", "../bakery"])
         self.assertEqual(rc, 2)
@@ -3534,6 +3675,20 @@ class TestSecretRedaction(unittest.TestCase):
         for given, expected in cases:
             self.assertEqual(la._redact_secrets(given), expected, given)
 
+    def test_authorization_header_credential_redacted_after_scheme(self):
+        cases = [
+            ("Authorization: Bearer opaque-credential-1234",
+             "Authorization: Bearer [redacted]"),
+            ("authorization: basic dXNlcjpwYXNzd29yZA==",
+             "authorization: basic [redacted]"),
+            ("Authorization: Token opaque-credential-1234",
+             "Authorization: Token [redacted]"),
+            ("Authorization: opaque-credential-1234",
+             "Authorization: [redacted]"),
+        ]
+        for given, expected in cases:
+            self.assertEqual(la._redact_secrets(given), expected, given)
+
     def test_code_with_env_get_is_left_alone(self):
         # A secret-shaped name holding code, not a value, is not a leak.
         line = 'password = os.environ.get("DB_PASSWORD")'
@@ -3592,7 +3747,7 @@ class TestSecretRedaction(unittest.TestCase):
         self.assertNotIn(self.PROVIDER_KEY, seen)
 
     def test_spill_file_is_redacted(self):
-        spills = Path(tempfile.mkdtemp(prefix="nexvora-spills-"))
+        spills = Path(tempfile.mkdtemp(prefix="hukix-spills-"))
         try:
             ctx = la.Context(self.root, auto_yes=True,
                              print_fn=lambda *a: None,
@@ -3632,7 +3787,7 @@ class TestSecretRedaction(unittest.TestCase):
         # The caller's in-memory messages are untouched...
         self.assertIn(self.SK_ANT, messages[1]["content"])
         # ...but the file on disk carries no secret.
-        raw = (Path(self.tmp.name) / ".nexvora" / "sessions"
+        raw = (Path(self.tmp.name) / ".hukix" / "sessions"
                / "secret.json").read_text(encoding="utf-8")
         self.assertNotIn(self.SK_ANT, raw)
         self.assertNotIn(self.SECRET_ENV, raw)
@@ -4043,10 +4198,10 @@ class TestSmallModelRouting(unittest.TestCase):
         self.assertIn("small_model", la.CONFIG_KEYS)
 
     def test_small_model_env(self):
-        with patch.dict(os.environ, {"NEXVORA_SMALL_MODEL": "env-small"}):
+        with patch.dict(os.environ, {"HUKIX_SMALL_MODEL": "env-small"}):
             self.assertEqual(la._small_model_env(), "env-small")
         env = {k: v for k, v in os.environ.items()
-               if k != "NEXVORA_SMALL_MODEL"}
+               if k != "HUKIX_SMALL_MODEL"}
         env["LOOPHALT_AGENT_SMALL_MODEL"] = "legacy-small"
         with patch.dict(os.environ, env, clear=True):
             self.assertEqual(la._small_model_env(), "legacy-small")
@@ -4110,7 +4265,7 @@ class TestFakeProviderE2E(unittest.TestCase):
         ], context_budget=300)
         messages = _long_transcript()
         with patch.dict(os.environ):
-            os.environ.pop("NEXVORA_CONTEXT_BUDGET", None)
+            os.environ.pop("HUKIX_CONTEXT_BUDGET", None)
             final = la.agent_turn(provider, self.ctx, messages,
                                   "keep going", system="sys")
         self.assertEqual(final, "Continuing after compaction.")
@@ -4168,7 +4323,7 @@ class TestFakeProviderE2E(unittest.TestCase):
 
 class TestMediaTools(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="nexvora-media-")
+        self.tmp = tempfile.mkdtemp(prefix="hukix-media-")
         self.ctx = la.Context(self.tmp, print_fn=lambda s: None)
         self.saved_env = dict(os.environ)
         self.bindir = Path(self.tmp) / "bin"
@@ -4227,7 +4382,7 @@ class TestMediaTools(unittest.TestCase):
 
 class TestReview(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="nexvora-review-")
+        self.tmp = tempfile.mkdtemp(prefix="hukix-review-")
         env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
                    GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
         self.env = env
@@ -4272,7 +4427,7 @@ class TestReview(unittest.TestCase):
         self.assertIn("code-review mode", seen["system"])
 
     def test_not_a_repo(self):
-        plain = tempfile.mkdtemp(prefix="nexvora-norepo-")
+        plain = tempfile.mkdtemp(prefix="hukix-norepo-")
         try:
             with self.assertRaises(la.ToolError):
                 la.gather_review(Path(plain))
@@ -4326,7 +4481,7 @@ class TestPrReview(unittest.TestCase):
     }
 
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="nexvora-pr-review-")
+        self.tmp = tempfile.mkdtemp(prefix="hukix-pr-review-")
         env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
                    GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
         self.env = env
@@ -4527,11 +4682,11 @@ class TestPrReview(unittest.TestCase):
 
 class TestSkills(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="nexvora-skills-")
+        self.tmp = tempfile.mkdtemp(prefix="hukix-skills-")
         home_patch = patch.object(la.Path, "home", return_value=Path(self.tmp) / "home")
         home_patch.start()
         self.addCleanup(home_patch.stop)
-        base = Path(self.tmp) / ".nexvora" / "skills"
+        base = Path(self.tmp) / ".hukix" / "skills"
         (base / "seo-audit").mkdir(parents=True)
         (base / "seo-audit" / "SKILL.md").write_text(
             "---\nname: seo-audit\ndescription: Audit a site's SEO\n---\n"
@@ -4564,7 +4719,7 @@ class TestSkills(unittest.TestCase):
 
     def test_shipped_examples_load(self):
         # The worked examples from docs/writing-skills.md ship in the
-        # repo's own .nexvora/skills/ and must parse through the real
+        # repo's own .hukix/skills/ and must parse through the real
         # loader, with a one-line description each (the description is
         # the trigger the model matches on — see the guide).
         skills = la.load_skills(REPO_ROOT)
@@ -4600,7 +4755,7 @@ class TestSkills(unittest.TestCase):
 
 class TestUserExtensions(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="nexvora-user-extensions-")
+        self.tmp = tempfile.TemporaryDirectory(prefix="hukix-user-extensions-")
         self.addCleanup(self.tmp.cleanup)
         self.home = Path(self.tmp.name) / "home"
         self.root = Path(self.tmp.name) / "project"
@@ -4611,7 +4766,7 @@ class TestUserExtensions(unittest.TestCase):
         self.addCleanup(home_patch.stop)
 
     def _write(self, root, path, text):
-        target = root / ".nexvora" / path
+        target = root / ".hukix" / path
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text, encoding="utf-8")
 
@@ -4658,7 +4813,7 @@ class TestUserExtensions(unittest.TestCase):
         self._write(self.root, "commands/local.md", "Project command.")
         self.assertEqual(list(la.load_skills(self.root)), ["local"])
         self.assertEqual(la.load_commands(self.root), {"local": "Project command."})
-        self.assertFalse((self.home / ".nexvora").exists())
+        self.assertFalse((self.home / ".hukix").exists())
 
     def test_missing_directories_leave_no_catalogue(self):
         self.assertEqual(la.load_skills(self.root), {})
@@ -4712,7 +4867,7 @@ class TestSkillPacks(unittest.TestCase):
     the suite still needs no network."""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="nexvora-packs-")
+        self.tmp = tempfile.TemporaryDirectory(prefix="hukix-packs-")
         self.addCleanup(self.tmp.cleanup)
         self.home = Path(self.tmp.name) / "home"
         self.root = Path(self.tmp.name) / "project"
@@ -4766,9 +4921,9 @@ class TestSkillPacks(unittest.TestCase):
         repo = self._pack_repo()
         url = repo.as_uri()
         self.assertEqual(self._install(url), 0, self.lines)
-        pack = self.home / ".nexvora" / "skills" / "my-pack"
-        self.assertTrue((pack / ".nexvora-pack.json").is_file())
-        metadata = json.loads((pack / ".nexvora-pack.json").read_text(
+        pack = self.home / ".hukix" / "skills" / "my-pack"
+        self.assertTrue((pack / ".hukix-pack.json").is_file())
+        metadata = json.loads((pack / ".hukix-pack.json").read_text(
             encoding="utf-8"))
         self.assertEqual(metadata["name"], "my-pack")
         self.assertEqual(metadata["source"], url)
@@ -4789,9 +4944,9 @@ class TestSkillPacks(unittest.TestCase):
         repo = self._pack_repo()
         self.assertEqual(self._install(repo.as_uri(), project=True), 0,
                          self.lines)
-        pack = self.root / ".nexvora" / "skills" / "my-pack"
+        pack = self.root / ".hukix" / "skills" / "my-pack"
         self.assertTrue(pack.is_dir())
-        self.assertFalse((self.home / ".nexvora").exists())
+        self.assertFalse((self.home / ".hukix").exists())
         self.assertEqual(la.load_skills(self.root)["greet"]["source"],
                          "project")
         self.lines = []
@@ -4857,7 +5012,7 @@ class TestSkillPacks(unittest.TestCase):
         self.assertEqual(la.run_skills_remove(
             "my-pack", cwd=str(self.root), print_fn=self.lines.append), 0)
         self.assertFalse(
-            (self.home / ".nexvora" / "skills" / "my-pack").exists())
+            (self.home / ".hukix" / "skills" / "my-pack").exists())
         self.assertEqual(la.load_skills(self.root), {})
         self.assertEqual(dict(la.load_commands(self.root)), {})
 
@@ -4865,7 +5020,7 @@ class TestSkillPacks(unittest.TestCase):
         repo = self._repo("not-a-pack", {"README.md": "Just docs.\n"})
         self.assertEqual(self._install(repo.as_uri()), 2)
         self.assertIn("no SKILL.md or command files", self.lines[0])
-        skills_dir = self.home / ".nexvora" / "skills"
+        skills_dir = self.home / ".hukix" / "skills"
         # Neither the pack nor a staging directory is left behind.
         self.assertEqual(list(skills_dir.iterdir()), [])
         self.assertEqual(la.load_skills(self.root), {})
@@ -4874,7 +5029,7 @@ class TestSkillPacks(unittest.TestCase):
         missing = Path(self.tmp.name) / "missing-pack"
         self.assertEqual(self._install(missing.as_uri()), 2)
         self.assertIn("git clone", self.lines[0])
-        skills_dir = self.home / ".nexvora" / "skills"
+        skills_dir = self.home / ".hukix" / "skills"
         self.assertEqual(list(skills_dir.iterdir()), [])
 
     def test_root_skill_and_commands_only_packs(self):
@@ -4883,7 +5038,7 @@ class TestSkillPacks(unittest.TestCase):
                         "Work alone.\n"})
         self.assertEqual(self._install(root_pack.as_uri()), 0, self.lines)
         commands_pack = self._repo("cmds", {
-            ".nexvora/commands/wave.md": "Wave at $1"})
+            ".hukix/commands/wave.md": "Wave at $1"})
         self.assertEqual(self._install(commands_pack.as_uri()), 0,
                          self.lines)
         self.assertEqual(la.load_skills(self.root)["solo"]["description"],
@@ -4900,7 +5055,7 @@ class TestSkillPacks(unittest.TestCase):
         self.assertEqual(self._install(repo.as_uri(), name="renamed"), 0,
                          self.lines)
         self.assertTrue(
-            (self.home / ".nexvora" / "skills" / "renamed").is_dir())
+            (self.home / ".hukix" / "skills" / "renamed").is_dir())
         for bad in ("../escape", "a/b", "..", ".hidden", ""):
             self.lines = []
             self.assertEqual(self._install(repo.as_uri(), name=bad), 2,
@@ -5092,7 +5247,7 @@ class TestStreaming(unittest.TestCase):
                 return {"text": "plain", "tool_calls": [],
                         "usage": {"input": 0, "output": 0}}
 
-        tmp = tempfile.mkdtemp(prefix="nexvora-stream-")
+        tmp = tempfile.mkdtemp(prefix="hukix-stream-")
         try:
             shown = []
             ctx = la.Context(tmp, print_fn=lambda s: None)
@@ -5384,7 +5539,7 @@ class TestPromptCaching(unittest.TestCase):
                                         "cached_input": 8})
 
     def test_agent_turn_reports_cached_tokens(self):
-        tmp = tempfile.mkdtemp(prefix="nexvora-cache-")
+        tmp = tempfile.mkdtemp(prefix="hukix-cache-")
         try:
             shown = []
             ctx = la.Context(tmp, print_fn=shown.append)
@@ -5416,7 +5571,7 @@ class TestPromptCaching(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
     def test_session_save_and_restore_keeps_cached_usage(self):
-        tmp = tempfile.mkdtemp(prefix="nexvora-cache-")
+        tmp = tempfile.mkdtemp(prefix="hukix-cache-")
         try:
             la.save_session("cached", [{"role": "user", "content": "hi"}],
                             root=tmp, provider="mock", model="mock-model",
@@ -5434,7 +5589,7 @@ class TestPromptCaching(unittest.TestCase):
 
 class TestMcp(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="nexvora-mcp-")
+        self.tmp = tempfile.mkdtemp(prefix="hukix-mcp-")
         self.out = []
         self.ctx = la.Context(self.tmp, input_fn=lambda prompt: "y",
                               print_fn=self.out.append)
@@ -5548,7 +5703,7 @@ class TestMcp(unittest.TestCase):
             driver = (
                 "import sys, atexit\n"
                 "sys.path.insert(0, %r)\n"
-                "import nexvora as la\n"
+                "import hukix as la\n"
                 "srv = la.McpServer('stub', [sys.executable, %r])\n"
                 "srv.connect()\n"
                 "print('PID', srv.proc.pid, flush=True)\n"
@@ -5968,7 +6123,7 @@ class TestMcpOAuth(unittest.TestCase):
              "scope": "mcp"}
 
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="nexvora-mcp-oauth-")
+        self.tmp = tempfile.mkdtemp(prefix="hukix-mcp-oauth-")
         self.creds = os.path.join(self.tmp, "credentials.json")
         self.out = []
 
@@ -6163,7 +6318,7 @@ class TestMcpOAuth(unittest.TestCase):
         with patch.object(la.urllib.request, "urlopen", fake_urlopen):
             with self.assertRaises(la.ToolError) as caught:
                 srv.connect()
-        self.assertIn("nexvora mcp login remote", str(caught.exception))
+        self.assertIn("hukix mcp login remote", str(caught.exception))
         self.assertIn("again", str(caught.exception))
         self.assertEqual(calls, {"token": 1, "mcp": 1})
 
@@ -6174,14 +6329,14 @@ class TestMcpOAuth(unittest.TestCase):
         self.assertFalse(la.mcp_oauth_logout("remote", self.creds))
 
     def test_mcp_auth_command(self):
-        Path(self.tmp, ".nexvora.json").write_text(json.dumps(
+        Path(self.tmp, ".hukix.json").write_text(json.dumps(
             {"mcp_servers": {
                 "remote": {"url": "https://mcp.example.com/mcp",
                            "oauth": dict(self.OAUTH)},
                 "plain": {"url": "https://mcp.example.com/mcp"}}}),
             encoding="utf-8")
         with patch.dict(os.environ,
-                        {"NEXVORA_CREDENTIALS_FILE": self.creds}):
+                        {"HUKIX_CREDENTIALS_FILE": self.creds}):
             self._store({"access_token": "tok-1"})
             code = la.run_mcp_auth_command(
                 "logout", "remote", cwd=self.tmp,
@@ -6230,11 +6385,11 @@ class TestMcpOAuth(unittest.TestCase):
 
 class TestMcpManagement(unittest.TestCase):
     """MCP server management (issue #66): `mcp add/list/remove/get`,
-    project .mcp.json loading with precedence vs .nexvora.json,
+    project .mcp.json loading with precedence vs .hukix.json,
     environment-variable expansion, and /mcp in the REPL."""
 
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="nexvora-mcp-mgmt-")
+        self.tmp = tempfile.mkdtemp(prefix="hukix-mcp-mgmt-")
         self.out = []
         self.ctx = la.Context(self.tmp, input_fn=lambda prompt: "y",
                               print_fn=self.out.append)
@@ -6256,14 +6411,14 @@ class TestMcpManagement(unittest.TestCase):
                             "fake_mcp_server.py")
 
     def _mcp(self, *argv):
-        """Run `nexvora mcp ... --cwd <tmp>` and capture stdout."""
+        """Run `hukix mcp ... --cwd <tmp>` and capture stdout."""
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             rc = la.main(["mcp"] + list(argv) + ["--cwd", self.tmp])
         return rc, out.getvalue()
 
     def _mcp_add(self, *argv):
-        """Run `nexvora mcp add ... --cwd <tmp>`; --cwd goes before
+        """Run `hukix mcp add ... --cwd <tmp>`; --cwd goes before
         the server command so the add parser sees it (anything after
         `--` is the server command)."""
         out = io.StringIO()
@@ -6334,17 +6489,17 @@ class TestMcpManagement(unittest.TestCase):
         rc, out = self._mcp_add("main", "--main-config", "--",
                                 "npx", "-y", "main-server")
         self.assertEqual(rc, 0, out)
-        self.assertIn("added to .nexvora.json", out)
+        self.assertIn("added to .hukix.json", out)
         self.assertEqual(json.loads(
-            Path(self.tmp, ".nexvora.json").read_text(encoding="utf-8")),
+            Path(self.tmp, ".hukix.json").read_text(encoding="utf-8")),
             {"mcp_servers": {"main": {"command": ["npx", "-y",
                                                   "main-server"]}}})
         rc, out = self._mcp("list")
-        self.assertIn("- main (.nexvora.json): stdio: npx -y main-server",
+        self.assertIn("- main (.hukix.json): stdio: npx -y main-server",
                       out)
         rc, out = self._mcp("remove", "main")
         self.assertEqual(rc, 0, out)
-        self.assertIn("removed from .nexvora.json", out)
+        self.assertIn("removed from .hukix.json", out)
 
     def test_add_validates_before_writing(self):
         rc, out = self._mcp_add("bad", "--url", "ftp://example.com/x")
@@ -6379,12 +6534,12 @@ class TestMcpManagement(unittest.TestCase):
         self.assertEqual(data["sources"]["docs"], ".mcp.json")
 
     def test_mcp_json_precedence(self):
-        # Same name in both files: .nexvora.json wins; each file's
+        # Same name in both files: .hukix.json wins; each file's
         # unique names still load.
         self._write(".mcp.json", {"mcpServers": {
             "shared": {"command": ["file-version"]},
             "file-only": {"command": ["from-file"]}}})
-        self._write(".nexvora.json", {"mcp_servers": {
+        self._write(".hukix.json", {"mcp_servers": {
             "shared": {"command": ["main-version"]},
             "main-only": {"command": ["from-main"]}}})
         servers, sources, warnings, errors = la.load_merged_mcp_servers(
@@ -6393,7 +6548,7 @@ class TestMcpManagement(unittest.TestCase):
         self.assertEqual(servers["shared"], {"command": ["main-version"]})
         self.assertEqual(servers["file-only"], {"command": ["from-file"]})
         self.assertEqual(servers["main-only"], {"command": ["from-main"]})
-        self.assertEqual(sources["shared"], ".nexvora.json")
+        self.assertEqual(sources["shared"], ".hukix.json")
         self.assertEqual(sources["file-only"], ".mcp.json")
         config = la.load_config(self.tmp)
         self.assertEqual(config["mcp_servers"]["shared"],
@@ -6415,32 +6570,32 @@ class TestMcpManagement(unittest.TestCase):
 
     def test_env_var_expansion(self):
         self._write(".mcp.json", {"mcpServers": {
-            "exp": {"command": ["$NEXVORA_MCP_TEST_BIN", "${NEXVORA_MCP_TEST_ARG}",
-                                "$NEXVORA_MCP_TEST_MISSING_XYZ"],
-                    "env": {"KEY": "$NEXVORA_MCP_TEST_BIN"}}}})
-        with patch.dict(os.environ, {"NEXVORA_MCP_TEST_BIN": "/bin/echo",
-                                     "NEXVORA_MCP_TEST_ARG": "--flag"}):
+            "exp": {"command": ["$HUKIX_MCP_TEST_BIN", "${HUKIX_MCP_TEST_ARG}",
+                                "$HUKIX_MCP_TEST_MISSING_XYZ"],
+                    "env": {"KEY": "$HUKIX_MCP_TEST_BIN"}}}})
+        with patch.dict(os.environ, {"HUKIX_MCP_TEST_BIN": "/bin/echo",
+                                     "HUKIX_MCP_TEST_ARG": "--flag"}):
             config = la.load_config(self.tmp)
         entry = config["mcp_servers"]["exp"]
         self.assertEqual(entry["command"],
                          ["/bin/echo", "--flag",
-                          "$NEXVORA_MCP_TEST_MISSING_XYZ"])
+                          "$HUKIX_MCP_TEST_MISSING_XYZ"])
         self.assertEqual(entry["env"], {"KEY": "/bin/echo"})
         # The raw file is untouched — expansion happens at load time.
-        self.assertIn("$NEXVORA_MCP_TEST_BIN",
+        self.assertIn("$HUKIX_MCP_TEST_BIN",
                       self._read_mcp_json()["mcpServers"]["exp"]["command"][0])
 
     def test_env_var_expansion_in_url(self):
         self._write(".mcp.json", {"mcpServers": {
-            "remote": {"url": "https://${NEXVORA_MCP_TEST_HOST}/mcp"}}})
+            "remote": {"url": "https://${HUKIX_MCP_TEST_HOST}/mcp"}}})
         with patch.dict(os.environ,
-                        {"NEXVORA_MCP_TEST_HOST": "example.test"}):
+                        {"HUKIX_MCP_TEST_HOST": "example.test"}):
             config = la.load_config(self.tmp)
         self.assertEqual(config["mcp_servers"]["remote"]["url"],
                          "https://example.test/mcp")
 
     def test_malformed_mcp_json_is_ignored_but_validate_fails(self):
-        self._write(".nexvora.json", {"mcp_servers": {
+        self._write(".hukix.json", {"mcp_servers": {
             "main": {"command": ["echo", "hi"]}}})
         Path(self.tmp, ".mcp.json").write_text("{not json", encoding="utf-8")
         err = io.StringIO()
@@ -6470,7 +6625,7 @@ class TestMcpManagement(unittest.TestCase):
         self.assertIn("Project MCP file is valid", out.getvalue())
 
     def test_repl_mcp_command_shows_status(self):
-        self._write(".nexvora.json", {"mcp_servers": {
+        self._write(".hukix.json", {"mcp_servers": {
             "fake": {"command": [sys.executable, self._fake()]},
             "down": {"command": ["/nonexistent/binary-xyz"]}}})
         self.servers = la.connect_mcp_servers(
@@ -6487,7 +6642,7 @@ class TestMcpManagement(unittest.TestCase):
         self.assertIn("- fake: connected,", text)
         self.assertIn("tool(s)", text)
         self.assertIn("- down: not connected", text)
-        self.assertIn(".nexvora.json", text)
+        self.assertIn(".hukix.json", text)
         # /help lists the new command.
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
@@ -6506,7 +6661,7 @@ class TestMcpManagement(unittest.TestCase):
     def test_doctor_sees_mcp_json_servers(self):
         self._write(".mcp.json", {"mcpServers": {
             "fake": {"command": [sys.executable, self._fake()]}}})
-        self._write(".nexvora.json", {"provider": "ollama"})
+        self._write(".hukix.json", {"provider": "ollama"})
         with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-ant-x"}):
             provider = la.make_provider("ollama")
             checks = la.run_doctor_checks(self.ctx, provider=provider,
@@ -6521,7 +6676,7 @@ class TestLifecycleHooks(unittest.TestCase):
     Stop and SessionStart."""
 
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="nexvora-hooks-")
+        self.tmp = tempfile.mkdtemp(prefix="hukix-hooks-")
         self.out = []
         self.ctx = la.Context(self.tmp, input_fn=lambda prompt: "y",
                               print_fn=self.out.append)
@@ -6647,7 +6802,7 @@ class TestHookRecipes(unittest.TestCase):
     HOOKS_DIR = REPO_ROOT / "examples" / "hooks"
 
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="nexvora-hook-recipes-")
+        self.tmp = tempfile.mkdtemp(prefix="hukix-hook-recipes-")
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -6798,7 +6953,7 @@ class TestHookRecipes(unittest.TestCase):
 
 class TestSiteCheck(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="nexvora-sitecheck-")
+        self.tmp = tempfile.mkdtemp(prefix="hukix-sitecheck-")
         self.ctx = la.Context(self.tmp, input_fn=lambda prompt: "y",
                               print_fn=lambda text: None)
         site = Path(self.tmp)
@@ -7018,7 +7173,7 @@ class TestSiteInfo(unittest.TestCase):
     )
 
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="nexvora-siteinfo-")
+        self.tmp = tempfile.mkdtemp(prefix="hukix-siteinfo-")
         self.ctx = la.Context(self.tmp, auto_yes=True,
                               print_fn=lambda *a: None)
 
@@ -7446,7 +7601,7 @@ class TestWorktreeIsolation(unittest.TestCase):
     def _scratch_branches(self):
         out = subprocess.run(
             ["git", "-C", str(self.root), "branch", "--list",
-             "nexvora/sub-agent-*"],
+             "hukix/sub-agent-*"],
             capture_output=True, text=True, timeout=60, env=self.env)
         return [line.strip() for line in out.stdout.splitlines()
                 if line.strip()]
@@ -7509,7 +7664,7 @@ class TestWorktreeIsolation(unittest.TestCase):
         self.assertEqual(out.count("worktree removed."), 2)
         self.assertEqual(self._worktrees(), [str(self.root)])
         self.assertEqual(self._scratch_branches(), [])
-        for path in Path(tempfile.gettempdir()).glob("nexvora-worktree-*"):
+        for path in Path(tempfile.gettempdir()).glob("hukix-worktree-*"):
             self.assertFalse(path.exists(), path)
 
     def test_spawn_agent_worktree_discard_drops_changes(self):
@@ -7583,7 +7738,7 @@ class TestWorktreeIsolation(unittest.TestCase):
 class TestSubAgentDefinitions(unittest.TestCase):
     # Issue #58: sub-agent definition files (.hukix/agents/*.md).
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="nexvora-agents-")
+        self.tmp = tempfile.mkdtemp(prefix="hukix-agents-")
         self.home = Path(self.tmp) / "home"
         self.root = Path(self.tmp) / "project"
         self.home.mkdir()
@@ -7612,7 +7767,7 @@ class TestSubAgentDefinitions(unittest.TestCase):
                 "invalid_tools": []}
 
     def test_load_project_and_user_dirs_with_precedence(self):
-        self._write(self.home, ".nexvora/agents/reviewer.md",
+        self._write(self.home, ".hukix/agents/reviewer.md",
                     "---\nname: reviewer\ndescription: Legacy reviewer\n"
                     "tools: read_file\n---\nLegacy body.")
         self._write(self.home, ".hukix/agents/personal.md",
@@ -7624,7 +7779,7 @@ class TestSubAgentDefinitions(unittest.TestCase):
         self.assertEqual(sorted(agents),
                          ["explore", "general", "personal", "plan",
                           "reviewer"])
-        # Project .hukix wins over user .nexvora for the same name.
+        # Project .hukix wins over user .hukix for the same name.
         self.assertEqual(agents["reviewer"]["description"],
                          "Project reviewer")
         self.assertEqual(agents["reviewer"]["source"], "project")
@@ -7906,7 +8061,7 @@ class TestSubAgentDefinitions(unittest.TestCase):
 
 class TestAutomations(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="nexvora-auto-")
+        self.tmp = tempfile.mkdtemp(prefix="hukix-auto-")
         self.root = Path(self.tmp)
         self.ctx = la.Context(self.tmp, auto_yes=True, print_fn=lambda s: None)
 
@@ -7914,7 +8069,7 @@ class TestAutomations(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _spec(self, name):
-        p = self.root / ".nexvora" / "automations" / (name + ".json")
+        p = self.root / ".hukix" / "automations" / (name + ".json")
         return json.loads(p.read_text(encoding="utf-8"))
 
     def _create(self, name="pr-watch", schedule="15m",
@@ -7979,7 +8134,7 @@ class TestAutomations(unittest.TestCase):
         out = la.run_tool(self.ctx, "remove_automation", {"name": "gone"})
         self.assertIn("removed", out)
         self.assertFalse(
-            (self.root / ".nexvora" / "automations" / "gone.json").exists())
+            (self.root / ".hukix" / "automations" / "gone.json").exists())
         again = la.run_tool(self.ctx, "remove_automation", {"name": "gone"})
         self.assertTrue(again.startswith("error:"))
 
@@ -8065,7 +8220,7 @@ class TestAutomations(unittest.TestCase):
         self.assertEqual([r["name"] for r in ran], ["pr-watch"])
         self.assertEqual(ran[0]["status"], "ok")
         self.assertEqual(self._spec("pr-watch")["last_run"], "2026-12-04T12:00:00")
-        log = self.root / ".nexvora" / "automations" / "logs" / "pr-watch.log"
+        log = self.root / ".hukix" / "automations" / "logs" / "pr-watch.log"
         self.assertTrue(log.is_file())
         text = log.read_text(encoding="utf-8")
         self.assertIn("status=ok", text)
@@ -8092,7 +8247,7 @@ class TestAutomations(unittest.TestCase):
                          "2026-12-04T12:00:00")
         self.assertEqual(self._spec("good-job")["last_run"],
                          "2026-12-04T12:00:00")
-        log = self.root / ".nexvora" / "automations" / "logs" / "bad-job.log"
+        log = self.root / ".hukix" / "automations" / "logs" / "bad-job.log"
         self.assertIn("status=error", log.read_text(encoding="utf-8"))
 
     def test_run_due_unexpected_error_does_not_abort_rest(self):
@@ -8125,7 +8280,7 @@ class TestAutomations(unittest.TestCase):
         self.assertEqual(spec["name"], "inbox-watch")
         self.assertEqual(spec["schedule"], "1h")
         self.assertTrue(
-            (self.root / ".nexvora" / "automations" / "inbox-watch.json").is_file())
+            (self.root / ".hukix" / "automations" / "inbox-watch.json").is_file())
 
     def test_design_automation_garbage_saves_nothing(self):
         provider = ScriptedProvider([{"text": "Sure thing, done!", "tool_calls": []}])
@@ -8280,7 +8435,7 @@ class TestLocalProviderPresets(unittest.TestCase):
                 # Model env beats the preset default; an explicit
                 # model beats the env.
                 with patch.dict(os.environ,
-                                {"NEXVORA_MODEL": "env-model"}, clear=True):
+                                {"HUKIX_MODEL": "env-model"}, clear=True):
                     self.assertEqual(la.make_provider(name).model,
                                      "env-model")
                     self.assertEqual(
@@ -8416,7 +8571,7 @@ class TestProviderCliSync(unittest.TestCase):
         pkg = Path(la.__file__).resolve().parent / "vscode-extension" / "package.json"
         with open(pkg, encoding="utf-8") as f:
             data = json.load(f)
-        enum = data["contributes"]["configuration"]["properties"]["nexvora.provider"]["enum"]
+        enum = data["contributes"]["configuration"]["properties"]["hukix.provider"]["enum"]
         self.assertEqual(len(enum), len(set(enum)))  # no duplicates
         self.assertEqual(set(enum), set(la.CONFIG_PROVIDERS) | {""})
 
@@ -8572,7 +8727,7 @@ class TestRetryBackoff(unittest.TestCase):
                 patch.object(la.time, "sleep",
                              lambda s: sleeps.append(s)), \
                 patch.object(la.random, "random", lambda: 0.0), \
-                patch.dict(os.environ, {"NEXVORA_DEBUG": "1"}), \
+                patch.dict(os.environ, {"HUKIX_DEBUG": "1"}), \
                 patch("sys.stderr", new_callable=io.StringIO) as err:
             result = la._http_json("https://example.test/v1", {}, {})
         self.assertEqual(result, {"ok": True})
@@ -9124,7 +9279,7 @@ class TestWebSearch(unittest.TestCase):
 
     def test_ddg_lite_against_local_endpoint(self):
         # Issue #217: the fallback serves results from a local fake HTTP
-        # endpoint (NEXVORA_DDG_LITE_URL), with no network or real key.
+        # endpoint (HUKIX_DDG_LITE_URL), with no network or real key.
         html = self._DDG_LITE_HTML.encode()
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -9143,7 +9298,7 @@ class TestWebSearch(unittest.TestCase):
         try:
             port = server.server_address[1]
             with patch.dict(os.environ, {
-                    "NEXVORA_DDG_LITE_URL":
+                    "HUKIX_DDG_LITE_URL":
                         "http://127.0.0.1:%d/lite/" % port}):
                 os.environ.pop("YEP_API_KEY", None)
                 with patch.object(la, "_attach_yep_surrogate",
@@ -9623,13 +9778,13 @@ class TestStructuredStopReasons(unittest.TestCase):
         ran = la.run_due_automations(_FailingProvider(), self.ctx, now=now)
         self.assertEqual(ran[0]["status"], "error")
         self.assertEqual(ran[0]["stop_reason"], "provider_error")
-        spec = json.loads((self.root / ".nexvora" / "automations"
+        spec = json.loads((self.root / ".hukix" / "automations"
                            / "watch.json").read_text(encoding="utf-8"))
         entry = spec["history"][-1]
         self.assertEqual(entry["status"], "error")
         self.assertEqual(entry["stop_reason"], "provider_error")
         self.assertEqual(entry["steps"], 1)
-        log = (self.root / ".nexvora" / "automations" / "logs"
+        log = (self.root / ".hukix" / "automations" / "logs"
                / "watch.log").read_text(encoding="utf-8")
         self.assertIn("stop_reason=provider_error", log)
         # A malformed-call stop keeps status "stopped", reason verbatim.
@@ -9825,7 +9980,7 @@ class TestHeadlessOutputFormats(unittest.TestCase):
                 self.assertIn("one-shot", err)
 
     def test_default_text_output_unchanged(self):
-        expected = ("Nexvora %s — provider mock, model mock-1, "
+        expected = ("Hukix %s — provider mock, model mock-1, "
                     "project %s\ndone\n"
                     % (la.VERSION, self.root.resolve()))
         for argv in (["do it"], ["--output-format", "text", "do it"]):
@@ -10145,7 +10300,7 @@ class TestSessionTokenBudget(unittest.TestCase):
                 self.assertIn("token", err)
 
     def test_config_keys_and_flag_beats_config(self):
-        (self.root / ".nexvora.json").write_text(json.dumps(
+        (self.root / ".hukix.json").write_text(json.dumps(
             {"session_token_budget": 10,
              "token_budget_warn_threshold": 0.5}), encoding="utf-8")
         provider = ScriptedProvider([
@@ -10408,7 +10563,7 @@ class TestConversationCheckpoints(unittest.TestCase):
         # still load, resuming with an empty plan instead of an error.
         la.save_session("old", [{"role": "user", "content": "hello"}],
                         root=self.root)
-        path = Path(self.tmp.name) / ".nexvora" / "sessions" / "old.json"
+        path = Path(self.tmp.name) / ".hukix" / "sessions" / "old.json"
         data = json.loads(path.read_text(encoding="utf-8"))
         del data["todos"]
         path.write_text(json.dumps(data), encoding="utf-8")
@@ -10436,7 +10591,7 @@ class TestConversationCheckpoints(unittest.TestCase):
         self.assertTrue(any("--resume fork-" in line for line in out))
         self.assertEqual((self.root / "a.txt").read_text(encoding="utf-8"),
                          "v1")
-        forks = list((self.root / ".nexvora" / "sessions").glob("fork-*.json"))
+        forks = list((self.root / ".hukix" / "sessions").glob("fork-*.json"))
         self.assertEqual(len(forks), 1)
         fork_data = json.loads(forks[0].read_text(encoding="utf-8"))
         self.assertEqual(fork_data["messages"],
@@ -10547,6 +10702,114 @@ class TestConversationCheckpoints(unittest.TestCase):
         self.assertIn("+v2", out)
         self.assertIn("+fresh", out)
 
+    def _init_git_repo(self):
+        if not shutil.which("git"):
+            self.skipTest("git not available")
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True,
+                       timeout=60)
+        for key, value in (("user.email", "t@t"), ("user.name", "t")):
+            subprocess.run(["git", "-C", str(self.root), "config", key,
+                            value], check=True, timeout=60)
+
+    def _git_out(self, *args):
+        return subprocess.run(["git", "-C", str(self.root)] + list(args),
+                              check=True, capture_output=True, text=True,
+                              timeout=60).stdout
+
+    def test_commit_confirmed_commits_only_session_files(self):
+        # Issue #281: /commit drafts from the session diff and, after
+        # confirmation, commits only the session-changed files.
+        self._init_git_repo()
+        (self.root / "a.txt").write_text("v1\n", encoding="utf-8")
+        (self.root / "other.txt").write_text("x\n", encoding="utf-8")
+        self._git_out("add", ".")
+        self._git_out("commit", "-qm", "init")
+        la.run_tool(self.ctx, "read_file", {"path": "a.txt"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "a.txt", "content": "v2\n"})
+        # Unrelated change, already staged: reported, never included.
+        (self.root / "other.txt").write_text("y\n", encoding="utf-8")
+        self._git_out("add", "other.txt")
+        provider = ScriptedProvider(
+            [{"text": "feat: update a\n\nSession edit.", "tool_calls": []}])
+        provider.model = "mock-model"
+        session = la.ReplSession(provider, self.ctx, [], {}, {},
+                                 max_steps=40)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertTrue(la.handle_repl_command(
+                "/commit update a", session, input_fn=lambda prompt: "y"))
+        out = buf.getvalue()
+        self.assertIn("feat: update a", out)
+        self.assertIn("Unrelated dirty files (not included): other.txt",
+                      out)
+        self.assertIn("Committed", out)
+        self.assertEqual(self._git_out("log", "-1", "--format=%s").strip(),
+                         "feat: update a")
+        shown = self._git_out("show", "--name-only", "--format=", "HEAD")
+        self.assertIn("a.txt", shown)
+        self.assertNotIn("other.txt", shown)
+        # The unrelated staged change is still staged, uncommitted.
+        self.assertIn("M  other.txt", self._git_out("status", "--porcelain"))
+
+    def test_commit_declined_leaves_tree_untouched(self):
+        self._init_git_repo()
+        (self.root / "a.txt").write_text("v1\n", encoding="utf-8")
+        self._git_out("add", ".")
+        self._git_out("commit", "-qm", "init")
+        la.run_tool(self.ctx, "read_file", {"path": "a.txt"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "a.txt", "content": "v2\n"})
+        provider = ScriptedProvider(
+            [{"text": "feat: update a", "tool_calls": []}])
+        provider.model = "mock-model"
+        session = la.ReplSession(provider, self.ctx, [], {}, {},
+                                 max_steps=40)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertTrue(la.handle_repl_command(
+                "/commit", session, input_fn=lambda prompt: "n"))
+        self.assertIn("Commit cancelled", buf.getvalue())
+        self.assertEqual(self._git_out("log", "-1", "--format=%s").strip(),
+                         "init")
+        # Nothing staged: the edit is still a plain unstaged change.
+        self.assertIn(" M a.txt", self._git_out("status", "--porcelain"))
+
+    def test_commit_clean_errors(self):
+        # Not a git repo: clean error, provider never asked.
+        provider = ScriptedProvider([])
+        provider.model = "mock-model"
+        session = la.ReplSession(provider, self.ctx, [], {}, {},
+                                 max_steps=40)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertTrue(la.handle_repl_command(
+                "/commit", session, input_fn=lambda prompt: "y"))
+        self.assertIn("not a git repository", buf.getvalue())
+        self.assertEqual(provider.calls, 0)
+        # In a repo with no session changes: nothing to commit.
+        self._init_git_repo()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertTrue(la.handle_repl_command(
+                "/commit", session, input_fn=lambda prompt: "y"))
+        self.assertIn("Nothing to commit", buf.getvalue())
+        self.assertEqual(provider.calls, 0)
+
+    def test_commit_git_not_on_path(self):
+        provider = ScriptedProvider([])
+        provider.model = "mock-model"
+        session = la.ReplSession(provider, self.ctx, [], {}, {},
+                                 max_steps=40)
+        buf = io.StringIO()
+        with patch.object(la.shutil, "which", return_value=None), \
+                contextlib.redirect_stdout(buf):
+            self.assertTrue(la.handle_repl_command(
+                "/commit", session, input_fn=lambda prompt: "y"))
+        self.assertIn("git is not on PATH", buf.getvalue())
+        self.assertEqual(provider.calls, 0)
+
+
 class TestPriorReadEnforcement(unittest.TestCase):
     """Issue #23: refuse to edit files the agent has not read."""
 
@@ -10626,11 +10889,11 @@ class TestPriorReadEnforcement(unittest.TestCase):
             {"path": "c.py", "old_text": "z = 1", "new_text": "z = 2"}),
             "edited c.py")
         # the config flag round-trips and is validated as a boolean
-        (self.root / ".nexvora.json").write_text(
+        (self.root / ".hukix.json").write_text(
             json.dumps({"require_prior_read": False}), encoding="utf-8")
         self.assertEqual(la.load_config(self.root)["require_prior_read"],
                          False)
-        (self.root / ".nexvora.json").write_text(
+        (self.root / ".hukix.json").write_text(
             json.dumps({"require_prior_read": "no"}), encoding="utf-8")
         with self.assertRaisesRegex(la.ToolError,
                                     "require_prior_read: expected a boolean"):
@@ -10641,7 +10904,7 @@ class TestToolPolicy(unittest.TestCase):
     would send, and refusal of a hidden tool if the model calls it anyway."""
 
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="nexvora-policy-")
+        self.tmp = tempfile.mkdtemp(prefix="hukix-policy-")
         self.ctx = la.Context(self.tmp, input_fn=lambda prompt: "y",
                               print_fn=lambda *a, **k: None)
         la.set_tool_policy()
@@ -10954,8 +11217,8 @@ class TestShellHardening(unittest.TestCase):
     """run_shell hardening (issue #14): secret env scrubbing with an
     allowlist override, and the --no-network run mode."""
 
-    SECRET_ENV = {"NEXVORA_TEST_API_KEY": "key-value",
-                  "NEXVORA_TEST_TOKEN": "token-value",
+    SECRET_ENV = {"HUKIX_TEST_API_KEY": "key-value",
+                  "HUKIX_TEST_TOKEN": "token-value",
                   "PLAIN_TEST_VAR": "plain-value"}
 
     def setUp(self):
@@ -10970,7 +11233,7 @@ class TestShellHardening(unittest.TestCase):
 
     def _env_command(self):
         code = ("import os; print(repr([os.environ.get(k) for k in "
-                "('NEXVORA_TEST_API_KEY', 'NEXVORA_TEST_TOKEN', "
+                "('HUKIX_TEST_API_KEY', 'HUKIX_TEST_TOKEN', "
                 "'PLAIN_TEST_VAR')]))")
         return "%s -c %s" % (sys.executable, json.dumps(code))
 
@@ -10988,9 +11251,9 @@ class TestShellHardening(unittest.TestCase):
         env = dict(self.SECRET_ENV)
         scrubbed = la.scrubbed_env(environ=env)
         self.assertEqual(scrubbed, {"PLAIN_TEST_VAR": "plain-value"})
-        allowed = la.scrubbed_env(["nexvora_test_api_key"], environ=env)
-        self.assertEqual(allowed["NEXVORA_TEST_API_KEY"], "key-value")
-        self.assertNotIn("NEXVORA_TEST_TOKEN", allowed)
+        allowed = la.scrubbed_env(["hukix_test_api_key"], environ=env)
+        self.assertEqual(allowed["HUKIX_TEST_API_KEY"], "key-value")
+        self.assertNotIn("HUKIX_TEST_TOKEN", allowed)
         self.assertEqual(env, self.SECRET_ENV)  # source untouched
 
     def test_foreground_shell_env_is_scrubbed(self):
@@ -11004,7 +11267,7 @@ class TestShellHardening(unittest.TestCase):
     def test_foreground_shell_allowlisted_secret_passes(self):
         ctx = la.Context(self.root, auto_yes=True,
                          print_fn=lambda s: None,
-                         shell_env_allowlist=["NEXVORA_TEST_API_KEY"])
+                         shell_env_allowlist=["HUKIX_TEST_API_KEY"])
         with patch.dict(os.environ, self.SECRET_ENV):
             out = la.run_tool(ctx, "run_shell",
                               {"command": self._env_command()})
@@ -11039,7 +11302,7 @@ class TestShellHardening(unittest.TestCase):
     def test_subagent_inherits_hardening(self):
         ctx = la.Context(self.root, auto_yes=True,
                          print_fn=lambda s: None,
-                         shell_env_allowlist=["NEXVORA_TEST_API_KEY"],
+                         shell_env_allowlist=["HUKIX_TEST_API_KEY"],
                          no_network=True)
         ctx.provider = object()
         seen = {}
@@ -11052,7 +11315,7 @@ class TestShellHardening(unittest.TestCase):
         with patch.object(la, "agent_turn", fake_turn):
             out = la._run_child_agent(ctx, "task", 5)
         self.assertEqual(out, "child done")
-        self.assertEqual(seen["allowlist"], ["NEXVORA_TEST_API_KEY"])
+        self.assertEqual(seen["allowlist"], ["HUKIX_TEST_API_KEY"])
         self.assertTrue(seen["no_network"])
 
     def test_no_network_blocks_or_refuses_honestly(self):
@@ -11094,7 +11357,7 @@ class TestShellHardening(unittest.TestCase):
         ctx = la.Context(self.root, auto_yes=True,
                          print_fn=lambda s: None, no_network=True)
         for name, args in (("read_url", {"url": "https://example.com"}),
-                           ("web_search", {"query": "nexvora"}),
+                           ("web_search", {"query": "hukix"}),
                            ("site_info", {"url": "https://example.com"}),
                            ("make_audio", {"text": "hi", "out": "a.mp3"})):
             out = la.run_tool(ctx, name, args)
@@ -11114,7 +11377,7 @@ class TestShellHardening(unittest.TestCase):
         outfile = self.root / "mcp-env.json"
         code = ("import json, os; json.dump("
                 "{k: os.environ.get(k) for k in "
-                "('NEXVORA_TEST_API_KEY', 'PLAIN_TEST_VAR', "
+                "('HUKIX_TEST_API_KEY', 'PLAIN_TEST_VAR', "
                 "'EXPLICIT_TOKEN')}, open(%r, 'w'))" % str(outfile))
         with patch.dict(os.environ, self.SECRET_ENV):
             server = la.McpServer(
@@ -11125,7 +11388,7 @@ class TestShellHardening(unittest.TestCase):
             finally:
                 server.close()
         data = json.loads(outfile.read_text(encoding="utf-8"))
-        self.assertIsNone(data["NEXVORA_TEST_API_KEY"])
+        self.assertIsNone(data["HUKIX_TEST_API_KEY"])
         self.assertEqual(data["PLAIN_TEST_VAR"], "plain-value")
         self.assertEqual(data["EXPLICIT_TOKEN"], "explicit-value")
 
@@ -11139,7 +11402,7 @@ class TestShellHardening(unittest.TestCase):
                     {"no_network": "yes"}):
             _w, errors = la.validate_config_data(bad)
             self.assertTrue(errors, bad)
-        (self.root / ".nexvora.json").write_text(json.dumps(
+        (self.root / ".hukix.json").write_text(json.dumps(
             {"shell_env_allowlist": ["MY_API_KEY"],
              "no_network": True}), encoding="utf-8")
         cfg = la.load_config(self.root)
@@ -11173,7 +11436,7 @@ class TestShellHardening(unittest.TestCase):
         self.assertIn("NO-NETWORK", out)
 
     def test_config_threads_into_context(self):
-        (self.root / ".nexvora.json").write_text(json.dumps(
+        (self.root / ".hukix.json").write_text(json.dumps(
             {"shell_env_allowlist": ["CFG_KEY"],
              "no_network": True}), encoding="utf-8")
         # shell_env_allowlist is trust-gated (issue #86): a project
@@ -11181,7 +11444,7 @@ class TestShellHardening(unittest.TestCase):
         # config-threading check runs in a trusted folder.
         store = Path(self.root) / "trust.json"
         la.set_folder_trust(self.root, True, store)
-        with patch.dict(os.environ, {"NEXVORA_TRUST_FILE": str(store)}):
+        with patch.dict(os.environ, {"HUKIX_TRUST_FILE": str(store)}):
             rc, _out, _err, ctx = self._run_main_capturing_ctx(
                 ["--allow-shell-env", "CLI_KEY", "do it"])
         self.assertEqual(rc, 0)
@@ -11198,12 +11461,12 @@ class TestShellHardening(unittest.TestCase):
 class TestPlugins(unittest.TestCase):
     """Plugin bundles (issue #70): one folder with a plugin.json
     manifest plus commands/, agents/, skills/ and hooks/, discovered
-    in ~/.nexvora/plugins/ and the project's .nexvora/plugins/ and
+    in ~/.hukix/plugins/ and the project's .hukix/plugins/ and
     registered namespaced "<plugin>:<name>" through the standalone
     loaders."""
 
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="nexvora-plugins-")
+        self.tmp = tempfile.mkdtemp(prefix="hukix-plugins-")
         self.home = Path(self.tmp) / "home"
         self.proj = Path(self.tmp) / "proj"
         self.home.mkdir()
@@ -11255,10 +11518,10 @@ class TestPlugins(unittest.TestCase):
         return plugin
 
     def _project_plugins(self):
-        return self.proj / ".nexvora" / "plugins"
+        return self.proj / ".hukix" / "plugins"
 
     def _user_plugins(self):
-        return self.home / ".nexvora" / "plugins"
+        return self.home / ".hukix" / "plugins"
 
     def test_fixture_plugin_registers_all_four_kinds_namespaced(self):
         self._write_plugin(self._project_plugins())
@@ -11353,11 +11616,11 @@ class TestPlugins(unittest.TestCase):
         # bare names keep working side by side with the namespaced
         # plugin ones, and the built-in explore is not overridden by
         # a plugin agent of the same bare name.
-        cmd_dir = self.proj / ".nexvora" / "commands"
+        cmd_dir = self.proj / ".hukix" / "commands"
         cmd_dir.mkdir(parents=True)
         (cmd_dir / "review.md").write_text("Standalone review",
                                            encoding="utf-8")
-        skill_dir = self.proj / ".nexvora" / "skills"
+        skill_dir = self.proj / ".hukix" / "skills"
         skill_dir.mkdir(parents=True)
         (skill_dir / "checklist.md").write_text(
             "---\nname: checklist\ndescription: Standalone\n---\n"
@@ -11524,24 +11787,24 @@ class TestPlugins(unittest.TestCase):
 
     def test_plugins_documented(self):
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertIn("nexvora plugins validate", readme)
-        self.assertIn(".nexvora/plugins/", readme)
+        self.assertIn("hukix plugins validate", readme)
+        self.assertIn(".hukix/plugins/", readme)
         reference = (REPO_ROOT / "docs" / "cli-reference.md").read_text(
             encoding="utf-8")
-        self.assertIn("`nexvora plugins validate", reference)
-        self.assertIn("`nexvora plugins list", reference)
+        self.assertIn("`hukix plugins validate", reference)
+        self.assertIn("`hukix plugins list", reference)
         self.assertIn("plugin.json", reference)
 
 
 class TestShellCompletions(unittest.TestCase):
-    """Shell completions (issue #45): `nexvora completions bash|zsh`
+    """Shell completions (issue #45): `hukix completions bash|zsh`
     prints an installable script covering subcommands, flags, provider
     names and saved session names."""
 
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="nexvora-completions-")
+        self.tmp = tempfile.mkdtemp(prefix="hukix-completions-")
         self.home = os.path.join(self.tmp, "home")
-        sessions = os.path.join(self.home, ".nexvora", "sessions")
+        sessions = os.path.join(self.home, ".hukix", "sessions")
         os.makedirs(sessions)
         for name in ("alpha", "beta"):
             Path(sessions, name + ".json").write_text("{}", encoding="utf-8")
@@ -11561,7 +11824,7 @@ class TestShellCompletions(unittest.TestCase):
             "COMP_WORDS=(%s)\n"
             "COMP_CWORD=%d\n"
             "COMPREPLY=()\n"
-            "_nexvora_complete\n"
+            "_hukix_complete\n"
             "printf '%%s\\n' \"${COMPREPLY[@]}\"\n"
             % (script, " ".join(words), cword), encoding="utf-8")
         env = dict(os.environ, HOME=self.home)
@@ -11579,7 +11842,7 @@ class TestShellCompletions(unittest.TestCase):
         for word in ("completions", "config", "run", "runs", "sessions",
                      "export", "validate", "bash", "zsh"):
             self.assertIn(word, script, word)
-        self.assertIn("complete -F _nexvora_complete hukix nexvora",
+        self.assertIn("complete -F _hukix_complete hukix hukix",
                       script)
 
     def test_zsh_script_contains_live_cli_surface(self):
@@ -11588,8 +11851,8 @@ class TestShellCompletions(unittest.TestCase):
             self.assertIn("'%s" % flag, script, flag)
         for provider in sorted(la.CONFIG_PROVIDERS):
             self.assertIn(provider, script, provider)
-        self.assertIn("_nexvora_sessions", script)
-        self.assertIn("compdef _nexvora hukix nexvora", script)
+        self.assertIn("_hukix_sessions", script)
+        self.assertIn("compdef _hukix hukix hukix", script)
 
     def test_fish_script_contains_live_cli_surface(self):
         script = la._fish_completions_script()
@@ -11600,9 +11863,9 @@ class TestShellCompletions(unittest.TestCase):
             self.assertIn(provider, script, provider)
         for word in ("completions", "config", "run", "runs", "sessions",
                      "export", "validate",
-                     "bash", "zsh", "fish", "__nexvora_sessions"):
+                     "bash", "zsh", "fish", "__hukix_sessions"):
             self.assertIn(word, script, word)
-        self.assertIn("complete -c nexvora", script)
+        self.assertIn("complete -c hukix", script)
         self.assertIn("complete -c hukix", script)
 
     def test_fish_script_parses(self):
@@ -11635,43 +11898,43 @@ class TestShellCompletions(unittest.TestCase):
 
     def test_bash_completes_subcommands_providers_and_sessions(self):
         self.assertEqual(
-            self._bash_complete(["nexvora", ""], 1),
+            self._bash_complete(["hukix", ""], 1),
             ["completions", "config", "doctor", "mcp", "plugins",
              "run", "runs", "sessions", "skills", "trust"])
         self.assertEqual(
-            self._bash_complete(["nexvora", "plugins", ""], 2),
+            self._bash_complete(["hukix", "plugins", ""], 2),
             ["list", "validate"])
         self.assertEqual(
-            self._bash_complete(["nexvora", "runs", ""], 2),
+            self._bash_complete(["hukix", "runs", ""], 2),
             ["list", "logs", "attach", "stop"])
         self.assertEqual(
-            self._bash_complete(["nexvora", "trust", ""], 2),
+            self._bash_complete(["hukix", "trust", ""], 2),
             ["status", "allow", "revoke"])
         self.assertEqual(
-            self._bash_complete(["nexvora", "--provider", ""], 2),
+            self._bash_complete(["hukix", "--provider", ""], 2),
             sorted(la.CONFIG_PROVIDERS))
         self.assertEqual(
-            self._bash_complete(["nexvora", "--resume", ""], 2),
+            self._bash_complete(["hukix", "--resume", ""], 2),
             ["alpha", "beta"])
         self.assertEqual(
-            self._bash_complete(["nexvora", "sessions", ""], 2), ["export"])
+            self._bash_complete(["hukix", "sessions", ""], 2), ["export"])
         self.assertEqual(
-            self._bash_complete(["nexvora", "sessions", "export", ""], 3),
+            self._bash_complete(["hukix", "sessions", "export", ""], 3),
             ["alpha", "beta"])
         self.assertEqual(
-            self._bash_complete(["nexvora", "skills", ""], 2),
+            self._bash_complete(["hukix", "skills", ""], 2),
             ["install", "list", "update", "remove"])
         self.assertEqual(
-            self._bash_complete(["nexvora", "completions", ""], 2),
+            self._bash_complete(["hukix", "completions", ""], 2),
             ["bash", "zsh"])
-        flags = self._bash_complete(["nexvora", "--"], 1)
+        flags = self._bash_complete(["hukix", "--"], 1)
         self.assertIn("--provider", flags)
         self.assertIn("--resume", flags)
 
     def test_completions_subcommand(self):
-        for shell, marker in (("bash", "_nexvora_complete"),
-                              ("zsh", "_nexvora()"),
-                              ("fish", "complete -c nexvora")):
+        for shell, marker in (("bash", "_hukix_complete"),
+                              ("zsh", "_hukix()"),
+                              ("fish", "complete -c hukix")):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 rc = la.main(["completions", shell])
@@ -11690,27 +11953,27 @@ class TestShellCompletions(unittest.TestCase):
     def test_completions_documented(self):
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn("completions", readme)
-        self.assertIn("nexvora completions bash", readme)
+        self.assertIn("hukix completions bash", readme)
         reference = (REPO_ROOT / "docs" / "cli-reference.md").read_text(
             encoding="utf-8")
-        self.assertIn("`nexvora completions", reference)
+        self.assertIn("`hukix completions", reference)
 
 
 class TestDetachedRuns(unittest.TestCase):
-    """Detached background runs (issue #83): `nexvora run --detach`
-    starts a session in the background; `nexvora runs list / logs /
+    """Detached background runs (issue #83): `hukix run --detach`
+    starts a session in the background; `hukix runs list / logs /
     attach / stop` manage it. The scripted provider drives the full
     lifecycle in-process; the real child subprocess is covered for its
     provider-error path."""
 
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="nexvora-runs-")
+        self.tmp = tempfile.mkdtemp(prefix="hukix-runs-")
         self.root = Path(self.tmp)
         self.ctx = la.Context(self.tmp, auto_yes=True,
                               print_fn=lambda *a: None)
         self._home_patch = patch.dict(os.environ, {"HOME": self.tmp})
         self._home_patch.start()
-        self._sessions = Path(self.tmp) / ".nexvora" / "sessions"
+        self._sessions = Path(self.tmp) / ".hukix" / "sessions"
         self._sessions.mkdir(parents=True, exist_ok=True)
         self._home = patch.object(la.Path, "home",
                                   return_value=Path(self.tmp))
@@ -11754,7 +12017,7 @@ class TestDetachedRuns(unittest.TestCase):
     def test_full_lifecycle_with_scripted_provider(self):
         record = self._record("write hello.txt")
         run_id = record["id"]
-        log_path = self.root / ".nexvora" / "runs" / run_id / "log.txt"
+        log_path = self.root / ".hukix" / "runs" / run_id / "log.txt"
         log_fh = open(log_path, "w", encoding="utf-8")
         provider = self._provider()
         ctx = la.Context(self.tmp, auto_yes=True,
@@ -11844,7 +12107,7 @@ class TestDetachedRuns(unittest.TestCase):
 
     def test_logs_tail_and_unknown(self):
         record = self._record("loggy")
-        log_path = self.root / ".nexvora" / "runs" / record["id"] / "log.txt"
+        log_path = self.root / ".hukix" / "runs" / record["id"] / "log.txt"
         log_path.write_text("one\ntwo\nthree\nfour\n", encoding="utf-8")
         self.assertEqual(la.detached_run_logs(self.ctx, record["id"]),
                          "one\ntwo\nthree\nfour\n")
@@ -11858,7 +12121,7 @@ class TestDetachedRuns(unittest.TestCase):
     def test_attach_follows_until_finished(self):
         record = self._record("slow task")
         run_id = record["id"]
-        log_path = self.root / ".nexvora" / "runs" / run_id / "log.txt"
+        log_path = self.root / ".hukix" / "runs" / run_id / "log.txt"
 
         def _finish_later():
             time.sleep(0.5)
@@ -11882,7 +12145,7 @@ class TestDetachedRuns(unittest.TestCase):
                       out.getvalue())
 
     def test_child_subprocess_records_provider_error(self):
-        (self.root / ".nexvora.json").write_text(
+        (self.root / ".hukix.json").write_text(
             json.dumps({"provider": "ollama"}), encoding="utf-8")
         provider = la.make_provider("ollama")
         record = la._create_run_record(self.ctx, "say hi", provider)
@@ -11890,7 +12153,7 @@ class TestDetachedRuns(unittest.TestCase):
                    OLLAMA_BASE_URL="http://127.0.0.1:9/v1",
                    PYTHONUNBUFFERED="1")
         proc = subprocess.run(
-            [sys.executable, str(REPO_ROOT / "nexvora.py"),
+            [sys.executable, str(REPO_ROOT / "hukix.py"),
              "_detached-run", record["id"]],
             cwd=self.tmp, env=env, capture_output=True, text=True,
             timeout=120)
@@ -11906,7 +12169,7 @@ class TestDetachedRuns(unittest.TestCase):
 
     def test_child_subprocess_unknown_run(self):
         proc = subprocess.run(
-            [sys.executable, str(REPO_ROOT / "nexvora.py"),
+            [sys.executable, str(REPO_ROOT / "hukix.py"),
              "_detached-run", "run-20261209-000000-0000"],
             cwd=self.tmp, capture_output=True, text=True, timeout=30)
         self.assertEqual(proc.returncode, 2)
@@ -11921,7 +12184,7 @@ class TestDetachedRuns(unittest.TestCase):
                               "do a thing"])
         self.assertEqual(rc, 2)
         self.assertIn("no provider available", err.getvalue())
-        self.assertFalse((self.root / ".nexvora" / "runs").exists())
+        self.assertFalse((self.root / ".hukix" / "runs").exists())
 
     def test_run_foreground_delegates_to_one_shot(self):
         with patch.object(la, "make_provider",
@@ -12124,13 +12387,13 @@ class TestAutoMemory(unittest.TestCase):
         result = la.tool_remember(
             self.ctx, "tests need the FOO env var set")
         self.assertIn("remembered", result)
-        store = self.root / ".nexvora" / "memory.md"
+        store = self.root / ".hukix" / "memory.md"
         text = store.read_text(encoding="utf-8")
         self.assertIn("- tests need the FOO env var set "
                       "(source: session last, ", text)
         # A fresh context (new session) loads the fact into context.
         name, mem_text = la.load_memory(self.root)
-        self.assertIn(".nexvora/memory.md", name)
+        self.assertIn(".hukix/memory.md", name)
         self.assertIn("tests need the FOO env var set", mem_text)
         system = la.build_system_prompt(la.Context(self.root))
         self.assertIn("tests need the FOO env var set", system)
@@ -12148,7 +12411,7 @@ class TestAutoMemory(unittest.TestCase):
 
     def test_user_deletion_stops_recall(self):
         la.tool_remember(self.ctx, "the staging DB is reset nightly")
-        store = self.root / ".nexvora" / "memory.md"
+        store = self.root / ".hukix" / "memory.md"
         kept = [ln for ln in store.read_text(encoding="utf-8").splitlines()
                 if "staging DB" not in ln]
         store.write_text("\n".join(kept) + "\n", encoding="utf-8")
@@ -12163,7 +12426,7 @@ class TestAutoMemory(unittest.TestCase):
             with self.assertRaises(la.ToolError, msg=fact):
                 la.tool_remember(self.ctx, fact)
         self.assertEqual(la.load_auto_memory(self.root), [])
-        self.assertFalse((self.root / ".nexvora" / "memory.md").exists())
+        self.assertFalse((self.root / ".hukix" / "memory.md").exists())
 
     def test_duplicate_and_validation(self):
         la.tool_remember(self.ctx, "builds run through make release")
@@ -12184,7 +12447,7 @@ class TestAutoMemory(unittest.TestCase):
 
 class TestFolderTrust(unittest.TestCase):
     """Folder trust (issue #86): first-run prompt, remembered trust,
-    the untrusted path, and `nexvora trust`."""
+    the untrusted path, and `hukix trust`."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -12197,15 +12460,15 @@ class TestFolderTrust(unittest.TestCase):
             "allow_shell": ["ls"],
             "provider": "ollama",
         }
-        (self.root / ".nexvora.json").write_text(
+        (self.root / ".hukix.json").write_text(
             json.dumps(self.config), encoding="utf-8")
-        (self.root / "NEXVORA.md").write_text(
+        (self.root / "HUKIX.md").write_text(
             "project-memory-marker\n", encoding="utf-8")
-        commands_dir = self.root / ".nexvora" / "commands"
+        commands_dir = self.root / ".hukix" / "commands"
         commands_dir.mkdir(parents=True)
         (commands_dir / "deploy.md").write_text(
             "Deploy with $ARGUMENTS", encoding="utf-8")
-        skills_dir = self.root / ".nexvora" / "skills" / "review"
+        skills_dir = self.root / ".hukix" / "skills" / "review"
         skills_dir.mkdir(parents=True)
         (skills_dir / "SKILL.md").write_text(
             "---\ndescription: Review code\n---\nReview it.",
@@ -12250,7 +12513,7 @@ class TestFolderTrust(unittest.TestCase):
         joined = "\n".join(items)
         self.assertIn("hook PreToolUse: echo hook ran", joined)
         self.assertIn("MCP server docs: npx -y docs-mcp", joined)
-        self.assertIn("memory file NEXVORA.md", joined)
+        self.assertIn("memory file HUKIX.md", joined)
         self.assertIn("slash commands: deploy", joined)
         self.assertIn("skills: review", joined)
         self.assertIn("sub-agents: scout", joined)
@@ -12344,7 +12607,7 @@ class TestFolderTrust(unittest.TestCase):
                          la.build_system_prompt(untrusted_ctx))
 
     def test_untrusted_skips_project_plugins(self):
-        plugin = self.root / ".nexvora" / "plugins" / "demo"
+        plugin = self.root / ".hukix" / "plugins" / "demo"
         (plugin / "commands").mkdir(parents=True)
         (plugin / "hooks").mkdir()
         (plugin / "plugin.json").write_text(json.dumps({
@@ -12382,7 +12645,7 @@ class TestFolderTrust(unittest.TestCase):
         self.assertNotIn("mcp_servers", la.apply_untrusted_config(cfg))
 
     def test_untrusted_ignores_permission_allow_and_env_allowlist(self):
-        perms = self.root / ".nexvora" / "permissions.json"
+        perms = self.root / ".hukix" / "permissions.json"
         perms.write_text(json.dumps({"rules": [
             {"tool": "run_shell", "action": "allow", "args": "*"},
             {"tool": "write_file", "action": "deny", "args": "*"},
@@ -12404,7 +12667,7 @@ class TestFolderTrust(unittest.TestCase):
         self.assertNotIn("shell_env_allowlist", clean)
 
     def test_trust_command_status_allow_revoke(self):
-        env = {"NEXVORA_TRUST_FILE": str(self.store)}
+        env = {"HUKIX_TRUST_FILE": str(self.store)}
         with patch.dict(os.environ, env):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
@@ -12429,7 +12692,7 @@ class TestFolderTrust(unittest.TestCase):
             self.assertFalse(la.is_folder_trusted(self.root, self.store))
 
     def test_one_shot_in_untrusted_folder_runs_builtin_only(self):
-        env = {"NEXVORA_TRUST_FILE": str(self.store)}
+        env = {"HUKIX_TRUST_FILE": str(self.store)}
         with patch.dict(os.environ, env), \
                 patch.object(la, "make_provider",
                              return_value=_CompletingProvider()), \
@@ -12444,7 +12707,7 @@ class TestFolderTrust(unittest.TestCase):
 
     def test_one_shot_in_trusted_folder_loads_project(self):
         la.set_folder_trust(self.root, True, self.store)
-        env = {"NEXVORA_TRUST_FILE": str(self.store)}
+        env = {"HUKIX_TRUST_FILE": str(self.store)}
         with patch.dict(os.environ, env), \
                 patch.object(la, "make_provider",
                              return_value=_CompletingProvider()), \
@@ -12455,7 +12718,7 @@ class TestFolderTrust(unittest.TestCase):
                 rc = la.main(["--cwd", str(self.root), "do it"])
         self.assertEqual(rc, 0)
         self.assertNotIn("not a trusted folder", err.getvalue())
-        self.assertIn("memory: NEXVORA.md", out.getvalue())
+        self.assertIn("memory: HUKIX.md", out.getvalue())
 
 
 class TestLspTool(unittest.TestCase):
@@ -12481,7 +12744,7 @@ class TestLspTool(unittest.TestCase):
         fake = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                             "fake_lsp_server.py")
         env = patch.dict(os.environ, {
-            "NEXVORA_LSP_PYTHON": "%s %s" % (shlex.quote(sys.executable),
+            "HUKIX_LSP_PYTHON": "%s %s" % (shlex.quote(sys.executable),
                                              shlex.quote(fake)),
             "FAKE_LSP_MARKER": str(self.marker),
         })
@@ -12521,7 +12784,7 @@ class TestLspTool(unittest.TestCase):
 
     def test_missing_server_override_names_what_to_install(self):
         with patch.dict(os.environ, {
-                "NEXVORA_LSP_PYTHON": "definitely-not-a-server-xyz"}):
+                "HUKIX_LSP_PYTHON": "definitely-not-a-server-xyz"}):
             result = la.run_tool(self.ctx, "lsp", {
                 "action": "diagnostics", "path": "main.py"})
         self.assertTrue(result.startswith("error:"), result)
@@ -12531,7 +12794,7 @@ class TestLspTool(unittest.TestCase):
 
     def test_no_server_on_path_names_what_to_install(self):
         with patch.dict(os.environ, {"PATH": ""}):
-            os.environ.pop("NEXVORA_LSP_PYTHON", None)
+            os.environ.pop("HUKIX_LSP_PYTHON", None)
             with self.assertRaises(la.ToolError) as caught:
                 la._lsp_server_command()
         self.assertIn("pyright-langserver", str(caught.exception))
@@ -12541,7 +12804,7 @@ class TestLspTool(unittest.TestCase):
 
     def test_discovery_prefers_pyright_then_jedi(self):
         with patch.dict(os.environ):
-            os.environ.pop("NEXVORA_LSP_PYTHON", None)
+            os.environ.pop("HUKIX_LSP_PYTHON", None)
             found = {"pyright-langserver": "/bin/pyright-langserver",
                      "jedi-language-server": "/bin/jedi-language-server"}
             with patch.object(la.shutil, "which",
