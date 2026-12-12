@@ -17880,6 +17880,17 @@ def _make_provider(provider_name=None, model=None):
                               "https://api.iteracompute.com/v1")
         prov.name = "iteracompute"
         return prov
+    if provider_name == "xai":
+        # xAI (Grok) — an OpenAI-compatible API on its own host.
+        key = os.environ.get("XAI_API_KEY")
+        if not key:
+            key = _connector_key("custom.xai")
+        if not key:
+            raise ToolError("XAI_API_KEY is not set")
+        prov = OpenAIProvider(key, model or _model_env() or "grok-4.7",
+                              "https://api.x.ai/v1")
+        prov.name = "xai"
+        return prov
     if provider_name in LOCAL_PROVIDER_PRESETS:
         # Local runtime preset — no API key exists or is needed, so a
         # dummy key (the preset name) fills the Authorization header
@@ -23433,7 +23444,7 @@ def run_friendly_review(provider, ctx, base=""):
 CONFIG_PROVIDERS = {"anthropic", "openai", "openai-compatible", "compatible",
                     "ollama", "lmstudio", "llamacpp", "vllm", "gemini",
                     "moonshot", "groq", "openrouter", "mistral", "deepseek",
-                    "cerebras", "fireworks", "iteracompute"}
+                    "cerebras", "fireworks", "iteracompute", "xai"}
 
 
 def _usage_int(value):
@@ -24909,6 +24920,7 @@ PROVIDER_KEY_ENVS = {
     "cerebras": ("CEREBRAS_API_KEY",),
     "fireworks": ("FIREWORKS_API_KEY",),
     "iteracompute": ("ITERACOMPUTE_API_KEY",),
+    "xai": ("XAI_API_KEY",),
     "ollama": (),
     "lmstudio": (),
     "llamacpp": (),
