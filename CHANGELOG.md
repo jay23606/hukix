@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- `serve_site` now starts the project's dev server, closing the
+  remaining half of #95: a package.json dev/preview/start script is
+  started in the background (approved exactly like a `run_shell`
+  command, refused in plan mode) with the chosen free port passed the
+  way the framework reads it — `--port`/`--host` flags for
+  vite/next/astro and friends, `PORT`/`HOST` for react-scripts and
+  generic scripts — and the reported URL is verified over HTTP before
+  it is returned, so the port named is the port actually bound (the
+  next free one when the preferred port is taken). A recognised
+  dev-server script wins over static serving, since a Vite project's
+  root `index.html` is the unbuilt entry; a directory of built pages
+  with no dev script is still served statically, and `script` picks a
+  specific package.json script. The server is tracked like any other
+  background task and stopped at session end. 6 new selftests.
+
 - New read-only `repo_digest` tool: packs a project directory (or one
   subdirectory, optionally glob-filtered) into a single prompt-ready
   text digest — summary with file count, bytes and estimated tokens,
