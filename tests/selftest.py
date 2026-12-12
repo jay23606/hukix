@@ -8488,6 +8488,32 @@ class TestDeepseekProvider(unittest.TestCase):
         self.assertEqual(prov.name, "deepseek")
 
 
+class TestCerebrasProvider(unittest.TestCase):
+    def test_make_provider_cerebras(self):
+        saved = dict(os.environ)
+        try:
+            os.environ.pop("ANTHROPIC_API_KEY", None)
+            os.environ.pop("OPENAI_API_KEY", None)
+            os.environ.pop("GEMINI_API_KEY", None)
+            os.environ.pop("CEREBRAS_API_KEY", None)
+            # No key (and no connected account) fails clearly, naming
+            # the variable, before any network call.
+            with patch.object(la, "_connector_key", return_value=None):
+                with self.assertRaises(la.ToolError) as caught:
+                    la.make_provider("cerebras")
+            self.assertIn("CEREBRAS_API_KEY is not set",
+                          str(caught.exception))
+            os.environ["CEREBRAS_API_KEY"] = "k"
+            prov = la.make_provider("cerebras")
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+        self.assertIsInstance(prov, la.OpenAIProvider)
+        self.assertEqual(prov.base_url, "https://api.cerebras.ai/v1")
+        self.assertEqual(prov.model, "gpt-oss-120b")
+        self.assertEqual(prov.name, "cerebras")
+
+
 class TestLocalProviderPresets(unittest.TestCase):
     # Issue #32: lmstudio / llamacpp / vllm / ollama presets. No
     # network: env is patched and urlopen / list_local_models stubbed.
@@ -8706,6 +8732,7 @@ class TestProviderGuides(unittest.TestCase):
                        "nvidia/nemotron-3-ultra-550b-a55b:free"),
         "mistral": ("MISTRAL_API_KEY", "codestral-latest"),
         "deepseek": ("DEEPSEEK_API_KEY", "deepseek-chat"),
+        "cerebras": ("CEREBRAS_API_KEY", "gpt-oss-120b"),
         "ollama": (None, "qwen2.5-coder"),
         "lmstudio": (None, "local-model"),
         "llamacpp": (None, "local-model"),

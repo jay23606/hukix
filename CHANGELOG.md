@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Cerebras provider preset (fixes #315). `hukix --provider cerebras`
+  now resolves with only `CEREBRAS_API_KEY` set, following the
+  deepseek pattern: `https://api.cerebras.ai/v1` (OpenAI-compatible)
+  with default model `gpt-oss-120b` (`qwen-3.8-27b` via `--model`),
+  a `CEREBRAS_API_KEY` entry in `PROVIDER_KEY_ENVS` so `/doctor`
+  reports the key, the VS Code extension provider enum, and a
+  `docs/providers.md` guide section. 1 new selftest (791 total).
+
 - `serve_site` now starts the project's dev server, closing the
   remaining half of #95: a package.json dev/preview/start script is
   started in the background (approved exactly like a `run_shell`
