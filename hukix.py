@@ -2065,7 +2065,12 @@ def _glob_to_regex(pat):
                 out.append(re.escape(c))
                 i += 1
             else:
-                out.append(pat[i:j + 1])
+                body = pat[i + 1:j]
+                if body.startswith("!"):
+                    # Glob negation is `[!...]`; a regex class would take the `!` literally.
+                    # A negated class still never matches a path separator.
+                    body = "^/" + body[1:]
+                out.append("[" + body + "]")
                 i = j + 1
         else:
             out.append(re.escape(c))
