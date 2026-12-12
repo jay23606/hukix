@@ -5330,8 +5330,27 @@ def tool_serve_site(ctx, path=".", port=None, script=None):
         serving = "`npm run %s` dev server in %s" % (chosen, target)
     else:
         python = shlex.quote(sys.executable or "python3")
-        command = "%s -m http.server %d --bind 127.0.0.1 --directory %s" % (
-            python, bound, shlex.quote(str(target)))
+        # Not `python -m http.server`: HTTPServer.server_bind calls
+        # socket.getfqdn("127.0.0.1"), whose reverse-DNS lookup can
+        # hang for ~35s on macOS (seen on GitHub's macOS runners),
+        # past the ready timeout below — the preview then reports
+        # failure on a healthy machine. This inline server skips the
+        # lookup; it only ever serves loopback.
+        script = (
+            "import http.server, socketserver, sys\n"
+            "class Server(http.server.HTTPServer):\n"
+            "    def server_bind(self):\n"
+            "        socketserver.TCPServer.server_bind(self)\n"
+            "        self.server_name = '127.0.0.1'\n"
+            "        self.server_port = self.server_address[1]\n"
+            "handler = lambda *a, **kw: "
+            "http.server.SimpleHTTPRequestHandler("
+            "*a, directory=sys.argv[2], **kw)\n"
+            "Server(('127.0.0.1', int(sys.argv[1])), handler)"
+            ".serve_forever()\n")
+        command = "%s -c %s %d %s" % (
+            python, shlex.quote(script), bound,
+            shlex.quote(str(target)))
         timeout = PREVIEW_READY_TIMEOUT
         serving = str(target)
     _bg_start(ctx, command)
