@@ -8574,6 +8574,12 @@ class TestProviderCliSync(unittest.TestCase):
         enum = data["contributes"]["configuration"]["properties"]["hukix.provider"]["enum"]
         self.assertEqual(len(enum), len(set(enum)))  # no duplicates
         self.assertEqual(set(enum), set(la.CONFIG_PROVIDERS) | {""})
+        readme = (REPO_ROOT / "vscode-extension" / "README.md").read_text(
+            encoding="utf-8")
+        block = readme[readme.index("- `hukix.provider`"):
+                       readme.index("- `hukix.model`")]
+        for name in la.CONFIG_PROVIDERS:
+            self.assertIn("`%s`" % name, block, name)
 
 
 class TestProviderGuides(unittest.TestCase):

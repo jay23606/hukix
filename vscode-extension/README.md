@@ -20,8 +20,8 @@ REPL already work exactly as designed.
   at a full path if the CLI is not on your PATH).
 - `hukix.provider` — one of `anthropic`, `openai`, `openai-compatible`,
   `compatible`, `ollama`, `lmstudio`, `llamacpp`, `vllm`, `gemini`, `moonshot`,
-  `groq`, `openrouter` or `mistral` (empty = agent default / auto-detect from
-  API keys).
+  `groq`, `openrouter`, `mistral` or `deepseek` (empty = agent default /
+  auto-detect from API keys).
 - `hukix.model` — model override (empty = provider default).
 
 ## Install (from source)
