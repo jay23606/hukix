@@ -11366,6 +11366,28 @@ class TestShellHardening(unittest.TestCase):
         self.assertNotIn("HUKIX_TEST_TOKEN", allowed)
         self.assertEqual(env, self.SECRET_ENV)  # source untouched
 
+    def test_scrubbed_env_drops_partial_git_config_set(self):
+        # GIT_CONFIG_KEY_<n> looks secret but GIT_CONFIG_COUNT does not;
+        # keeping the count without its keys makes every git command
+        # fail ("missing config key GIT_CONFIG_KEY_0").
+        env = {"GIT_CONFIG_COUNT": "1",
+               "GIT_CONFIG_KEY_0": "http.extraheader",
+               "GIT_CONFIG_VALUE_0": "Authorization: Bearer xyz",
+               "PATH": os.environ.get("PATH", "")}
+        scrubbed = la.scrubbed_env(environ=env)
+        self.assertEqual(scrubbed, {"PATH": env["PATH"]})
+        kept = la.scrubbed_env(["GIT_CONFIG_KEY_0"], environ=env)
+        self.assertEqual(kept["GIT_CONFIG_COUNT"], "1")
+        self.assertEqual(kept["GIT_CONFIG_KEY_0"], "http.extraheader")
+        self.assertEqual(kept["GIT_CONFIG_VALUE_0"], env["GIT_CONFIG_VALUE_0"])
+        with tempfile.TemporaryDirectory() as repo:
+            subprocess.run(["git", "init", "-q", repo], check=True,
+                           env=la.scrubbed_env(environ={"PATH": env["PATH"]}))
+            proc = subprocess.run(["git", "-C", repo, "rev-parse", "--git-dir"],
+                                  capture_output=True, text=True,
+                                  env=dict(scrubbed, HOME=repo))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
     def test_foreground_shell_env_is_scrubbed(self):
         with patch.dict(os.environ, self.SECRET_ENV):
             out = la.run_tool(self.ctx, "run_shell",
