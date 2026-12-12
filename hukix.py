@@ -855,8 +855,31 @@ def scrubbed_env(allowlist=None, environ=None):
     """
     allowed = {str(name).upper() for name in (allowlist or [])}
     source = os.environ if environ is None else environ
-    return {name: value for name, value in source.items()
-            if name.upper() in allowed or not _is_secret_env_name(name)}
+    env = {name: value for name, value in source.items()
+           if name.upper() in allowed or not _is_secret_env_name(name)}
+    return _drop_partial_git_config_env(env, source)
+
+
+_GIT_CONFIG_ENV_RE = re.compile(r"GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+)$",
+                                re.IGNORECASE)
+
+
+def _drop_partial_git_config_env(env, source):
+    """Keep git's GIT_CONFIG_COUNT/KEY_<n>/VALUE_<n> set whole or not at all.
+
+    The secret filter drops GIT_CONFIG_KEY_<n> (its name contains KEY)
+    but keeps GIT_CONFIG_COUNT and GIT_CONFIG_VALUE_<n>, and git refuses
+    to start on a count with missing keys ("missing config key
+    GIT_CONFIG_KEY_0"), so every git command a child runs would fail.
+    When the filter removed any part of the set, drop all of it: the
+    values can carry credentials (an http.extraheader token, say), so
+    keeping them without their keys is no better.
+    """
+    group = [name for name in source if _GIT_CONFIG_ENV_RE.match(name)]
+    if any(name not in env for name in group):
+        env = {name: value for name, value in env.items()
+               if not _GIT_CONFIG_ENV_RE.match(name)}
+    return env
 
 
 def _child_env(ctx):
