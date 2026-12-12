@@ -31,6 +31,23 @@ jobs:
       - name: Run selftest
         run: python3 -m unittest tests.selftest
 
+  selftest-macos:
+    # macOS coverage (issue #320): platform-sensitive paths (shell
+    # sessions, process groups/signals, path handling, serve_site
+    # port binding) that Linux CI cannot catch. One Python version —
+    # the Linux matrix above stays the version-coverage axis. No blanket
+    # error-swallowing: a macOS failure must be fixed or the test
+    # explicitly skipped with a stated reason.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run selftest
+        run: python3 -m unittest tests.selftest
+
   vscode-extension:
     runs-on: ubuntu-latest
     steps:
