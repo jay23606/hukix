@@ -20,4 +20,28 @@ function launchArgs(command, config, extraArgs = []) {
   return [command || "hukix"].concat(baseArgs(config), extraArgs);
 }
 
-module.exports = { baseArgs, launchArgs, shellQuote };
+function buildSelectionPrompt({ question, filePath, startLine, endLine, code }) {
+  const path = filePath == null ? "" : String(filePath);
+  const hasRange = Number.isFinite(startLine) && Number.isFinite(endLine);
+  const range =
+    startLine === endLine ? `line ${startLine}` : `lines ${startLine}-${endLine}`;
+  const where = hasRange ? `${path} (${range})` : path;
+  const selected = String(code == null ? "" : code)
+    .replace(/\r\n?/g, "\n")
+    .replace(/\n$/, "");
+  return [
+    `Please answer this question about ${where}:`,
+    "",
+    String(question == null ? "" : question),
+    "",
+    "```",
+    selected,
+    "```",
+  ].join("\n");
+}
+
+function selectionPromptArg(details, platform = process.platform) {
+  return shellQuote(buildSelectionPrompt(details), platform);
+}
+
+module.exports = { baseArgs, buildSelectionPrompt, launchArgs, selectionPromptArg, shellQuote };
