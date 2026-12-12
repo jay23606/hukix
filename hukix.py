@@ -657,6 +657,21 @@ TOOL_SPECS = [
         "required": [],
     },
     {
+        "name": "git_info",
+        "description": ("Read-only git state of the project, without shelling out. "
+                        "action 'status' lists the branch (ahead/behind its upstream) and the staged, modified "
+                        "(unstaged) and untracked files; action 'log' lists the most "
+                        "recent commits (hash, date, author, subject). Use it instead "
+                        "of run_shell for git status / git log."),
+        "properties": {
+            "action": {"type": "string", "enum": ["status", "log"],
+                       "description": "'status' (default) or 'log'"},
+            "count": {"type": "integer",
+                      "description": "For 'log': how many commits (default 10, max 50)"},
+        },
+        "required": [],
+    },
+    {
         "name": "use_skill",
         "description": ("Load a skill's full instructions by name. Skills live in "
                         "~/.hukix/skills/ or the project's .hukix/skills/ "
@@ -5397,6 +5412,90 @@ def tool_loophalt_scan(ctx, path="."):
     return "\n".join(lines)
 
 
+GIT_INFO_LOG_DEFAULT = 10
+GIT_INFO_LOG_MAX = 50
+
+
+def _git_info_run(ctx, args):
+    """Run one fixed, read-only git command in the project root.
+
+    The argument list is built by tool_git_info only — nothing the
+    model passes reaches argv except a validated integer — and there is
+    no shell. --no-optional-locks keeps `status` from rewriting the
+    index, and core.fsmonitor is forced off so a repository's own
+    config cannot make a read-only call run a hook program.
+    """
+    if shutil.which("git") is None:
+        raise ToolError("git_info needs git on PATH")
+    cmd = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false",
+           "-c", "color.ui=false"] + args
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60,
+                              cwd=str(ctx.root), env=_child_env(ctx))
+    except subprocess.TimeoutExpired:
+        raise ToolError("git %s timed out" % args[0])
+    return proc
+
+
+def tool_git_info(ctx, action="status", count=None):
+    """Read-only git status / log of the project (issue #318)."""
+    if action not in ("status", "log"):
+        raise ToolError("action must be 'status' or 'log'")
+    probe = _git_info_run(ctx, ["rev-parse", "--is-inside-work-tree"])
+    if probe.returncode != 0 or probe.stdout.strip() != "true":
+        raise ToolError("%s is not inside a git repository" % ctx.root)
+    if action == "log":
+        if count is None:
+            count = GIT_INFO_LOG_DEFAULT
+        if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+            raise ToolError("count must be a positive integer")
+        count = min(count, GIT_INFO_LOG_MAX)
+        head = _git_info_run(ctx, ["rev-parse", "--verify", "--quiet", "HEAD"])
+        if head.returncode != 0:
+            return "git log: no commits yet"
+        proc = _git_info_run(ctx, [
+            "log", "--max-count=%d" % count, "--date=short",
+            "--format=%h %ad %an: %s"])
+        if proc.returncode != 0:
+            raise ToolError("git log failed: %s" % proc.stderr.strip()[:300])
+        lines = [l for l in proc.stdout.splitlines() if l.strip()]
+        return "\n".join(["git log (last %d commit(s)):" % len(lines)] + lines)
+    proc = _git_info_run(ctx, ["status", "--porcelain=v1", "--branch",
+                               "--untracked-files=all"])
+    if proc.returncode != 0:
+        raise ToolError("git status failed: %s" % proc.stderr.strip()[:300])
+    branch = "?"
+    staged, modified, untracked, conflicted = [], [], [], []
+    for line in proc.stdout.splitlines():
+        if line.startswith("## "):
+            branch = line[3:]
+            continue
+        if len(line) < 4:
+            continue
+        x, y, path = line[0], line[1], line[3:]
+        if x == "?" and y == "?":
+            untracked.append(path)
+        elif x == "U" or y == "U" or (x == y and x in "AD"):
+            conflicted.append(path)
+        else:
+            if x not in " ?":
+                staged.append("%s %s" % (x, path))
+            if y not in " ?":
+                modified.append("%s %s" % (y, path))
+    out = ["Branch: %s" % branch]
+    if not (staged or modified or untracked or conflicted):
+        out.append("Working tree clean.")
+        return "\n".join(out)
+    for title, items in (("Staged", staged), ("Modified (not staged)", modified),
+                         ("Untracked", untracked), ("Conflicted", conflicted)):
+        if items:
+            out.append("%s (%d):" % (title, len(items)))
+            out.extend("  " + item for item in items[:200])
+            if len(items) > 200:
+                out.append("  ... and %d more" % (len(items) - 200))
+    return "\n".join(out)
+
+
 def tool_todo_write(ctx, items):
     """The agent's own visible plan (Claude Code's TodoWrite equivalent)."""
     if not isinstance(items, list):
@@ -6323,6 +6422,7 @@ TOOL_FUNCS = {
     "todo_write": tool_todo_write,
     "ask_user": tool_ask_user,
     "loophalt_scan": tool_loophalt_scan,
+    "git_info": tool_git_info,
     "spawn_agent": tool_spawn_agent,
     "spawn_agents": tool_spawn_agents,
     "use_skill": tool_use_skill,
@@ -6349,6 +6449,7 @@ READ_ONLY_TOOLS = frozenset({
     "read_file", "read_many_files", "view_image", "list_files", "repo_digest", "grep",
     "search_code", "lsp", "task_output", "read_url", "web_search", "site_info",
     "site_check", "loophalt_scan", "use_skill", "list_automations",
+    "git_info",
 })
 
 
@@ -10000,6 +10101,8 @@ def _describe_call(name, args):
         return "lsp %s %s" % (args.get("action", ""), args.get("path", ""))
     if name == "loophalt_scan":
         return "loophalt scan %s" % args.get("path", ".")
+    if name == "git_info":
+        return "git %s" % args.get("action", "status")
     if name == "list_files":
         desc = "list %s" % args.get("path", ".")
         if args.get("pattern"):

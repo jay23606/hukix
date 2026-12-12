@@ -211,6 +211,19 @@ server times out as a tool error rather than hanging the agent. It is
 a read-only tool, so it stays available in plan mode and to the
 read-only sub-agent roles.
 
+The `git_info` tool reports the project's git state without going
+through `run_shell`. `action: "status"` (the default) returns the
+branch line (with ahead/behind counts when an upstream is set) and the staged, modified (not staged), untracked and
+conflicted files, or "Working tree clean."; `action: "log"` returns
+the last `count` commits (default 10, capped at 50) as hash, date,
+author and subject. It runs a fixed argument list (no shell, nothing
+from the model reaches git except the validated `count`) in the
+project root with the scrubbed environment, with optional index locks
+and `core.fsmonitor` turned off, so a call never writes to the
+repository. Outside a git repository it returns a clear error. It is
+read-only, so it stays available in plan mode and to the read-only
+sub-agent roles.
+
 ## Configuration file (`.hukix.json`)
 
 Read from the project root (`--cwd`). Unknown keys warn; malformed

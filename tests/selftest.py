@@ -8733,6 +8733,83 @@ class TestProviderGuides(unittest.TestCase):
                          set(la.CONFIG_PROVIDERS))
 
 
+class TestGitInfo(unittest.TestCase):
+    # Read-only git_info tool (issue #318): status and log without
+    # shelling out, no way to reach other git subcommands.
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+                        GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+        self.git("init", "-q")
+        (self.root / "a.py").write_text("a = 1\n", encoding="utf-8")
+        (self.root / "b.py").write_text("b = 1\n", encoding="utf-8")
+        self.git("add", ".")
+        self.git("commit", "-qm", "first commit")
+        (self.root / "b.py").write_text("b = 2\n", encoding="utf-8")
+        self.git("commit", "-qam", "second commit")
+        self.ctx = la.Context(self.root, auto_yes=True, print_fn=lambda s: None)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def git(self, *args):
+        subprocess.run(["git", "-C", str(self.root), *args], check=True,
+                       env=self.env, capture_output=True)
+
+    def test_status_clean(self):
+        out = la.run_tool(self.ctx, "git_info", {"action": "status"})
+        self.assertIn("Working tree clean.", out)
+        self.assertIn("Branch:", out)
+
+    def test_status_modified_untracked_staged(self):
+        (self.root / "a.py").write_text("a = 2\n", encoding="utf-8")
+        (self.root / "new.py").write_text("n = 1\n", encoding="utf-8")
+        (self.root / "c.py").write_text("c = 1\n", encoding="utf-8")
+        self.git("add", "c.py")
+        out = la.run_tool(self.ctx, "git_info", {})
+        self.assertIn("Staged (1):\n  A c.py", out)
+        self.assertIn("Modified (not staged) (1):\n  M a.py", out)
+        self.assertIn("Untracked (1):\n  new.py", out)
+        self.assertNotIn("clean", out)
+
+    def test_log_returns_commits(self):
+        out = la.run_tool(self.ctx, "git_info", {"action": "log"})
+        self.assertIn("last 2 commit(s)", out)
+        self.assertLess(out.index("second commit"), out.index("first commit"))
+        one = la.run_tool(self.ctx, "git_info", {"action": "log", "count": 1})
+        self.assertIn("second commit", one)
+        self.assertNotIn("first commit", one)
+
+    def test_status_reports_ahead_of_upstream(self):
+        with tempfile.TemporaryDirectory() as clone:
+            subprocess.run(["git", "clone", "-q", str(self.root), clone],
+                           check=True, env=self.env, capture_output=True)
+            Path(clone, "a.py").write_text("a = 3\n", encoding="utf-8")
+            subprocess.run(["git", "-C", clone, "commit", "-qam", "third"],
+                           check=True, env=self.env, capture_output=True)
+            ctx = la.Context(Path(clone), auto_yes=True, print_fn=lambda s: None)
+            out = la.run_tool(ctx, "git_info", {"action": "status"})
+        self.assertIn("[ahead 1]", out)
+
+    def test_not_a_repo(self):
+        with tempfile.TemporaryDirectory() as other:
+            ctx = la.Context(Path(other), auto_yes=True, print_fn=lambda s: None)
+            out = la.run_tool(ctx, "git_info", {"action": "status"})
+        self.assertIn("is not inside a git repository", out)
+
+    def test_cannot_run_other_subcommands(self):
+        out = la.run_tool(self.ctx, "git_info", {"action": "push"})
+        self.assertIn("action must be 'status' or 'log'", out)
+        out = la.run_tool(self.ctx, "git_info",
+                          {"action": "log", "count": "1 --output=/tmp/x"})
+        self.assertIn("count must be a positive integer", out)
+        out = la.run_tool(self.ctx, "git_info",
+                          {"action": "status", "args": ["reset", "--hard"]})
+        self.assertTrue(out.startswith("error"), out)
+        self.assertIn("git_info", la.READ_ONLY_TOOLS)
+
+
 class TestReadmeToolsTable(unittest.TestCase):
     # README "Tools" table is the user-facing copy of TOOL_SPECS; if a
     # tool is added or renamed in code, this test fails until the table
