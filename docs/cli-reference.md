@@ -419,6 +419,7 @@ also listed per provider in docs/providers.md.
 | `CEREBRAS_API_KEY` | — | API key for the `cerebras` provider. |
 | `FIREWORKS_API_KEY` | — | API key for the `fireworks` provider. |
 | `ITERACOMPUTE_API_KEY` | — | API key for the `iteracompute` provider. |
+| `XAI_API_KEY` | — | API key for the `xai` (Grok) provider. |
 | `OLLAMA_BASE_URL` | `http://localhost:11434/v1` | Base URL of the local Ollama server for the `ollama` preset (no API key needed). |
 | `LMSTUDIO_BASE_URL` | `http://localhost:1234/v1` | Base URL of the LM Studio server for the `lmstudio` preset (no API key needed). |
 | `LLAMACPP_BASE_URL` | `http://localhost:8080/v1` | Base URL of the llama.cpp server for the `llamacpp` preset (no API key needed). |
