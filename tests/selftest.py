@@ -740,6 +740,40 @@ class TestPermissionRules(unittest.TestCase):
         out = la.run_tool(self.ctx, "run_shell", {"command": "echo hi"})
         self.assertIn("exit code 0", out)
 
+    def test_rule_edits_with_unchanged_mtime_take_effect(self):
+        self._write_rules([{"tool": "read_file", "action": "allow"}])
+        path = self.root / ".hukix" / "permissions.json"
+        stamp = path.stat()
+        self.assertEqual(la.check_permission(self.ctx, "read_file", {}), "allow")
+        self._write_rules([{"tool": "read_file", "action": "deny"}])
+        os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        self.assertEqual(la.check_permission(self.ctx, "read_file", {}), "deny")
+
+    def test_same_size_rule_edit_with_unchanged_mtime_takes_effect(self):
+        self._write_rules([{"tool": "read_file", "action": "deny", "args": "a"}])
+        path = self.root / ".hukix" / "permissions.json"
+        stamp = path.stat()
+        self.assertEqual(la.check_permission(self.ctx, "read_file", {"path": "a"}),
+                         "deny")
+        self._write_rules([{"tool": "read_file", "action": "deny", "args": "b"}])
+        os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        self.assertEqual(path.stat().st_size, stamp.st_size)
+        self.assertEqual(la.check_permission(self.ctx, "read_file", {"path": "a"}),
+                         "ask")
+        self.assertEqual(la.check_permission(self.ctx, "read_file", {"path": "b"}),
+                         "deny")
+
+    def test_removed_and_recreated_rules_replace_previous_decision(self):
+        self._write_rules([{"tool": "read_file", "action": "deny"}])
+        path = self.root / ".hukix" / "permissions.json"
+        stamp = path.stat()
+        self.assertEqual(la.check_permission(self.ctx, "read_file", {}), "deny")
+        path.unlink()
+        self.assertEqual(la.check_permission(self.ctx, "read_file", {}), "ask")
+        self._write_rules([{"tool": "read_file", "action": "allow"}])
+        os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        self.assertEqual(la.check_permission(self.ctx, "read_file", {}), "allow")
+
 
 class TestSearchCode(unittest.TestCase):
     """search_code tool: ripgrep wrapper with pure-Python fallback (#9)."""
@@ -12416,6 +12450,10 @@ class TestFolderTrust(unittest.TestCase):
     the untrusted path, and `hukix trust`."""
 
     def setUp(self):
+        # Interactive cases must not inherit CI=true from the test runner.
+        ci_env = patch.dict(os.environ, {"CI": ""})
+        ci_env.start()
+        self.addCleanup(ci_env.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.store = Path(self.tmp.name) / "trust.json"
