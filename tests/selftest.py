@@ -3531,6 +3531,20 @@ class TestSecretRedaction(unittest.TestCase):
         for given, expected in cases:
             self.assertEqual(la._redact_secrets(given), expected, given)
 
+    def test_authorization_header_credential_redacted_after_scheme(self):
+        cases = [
+            ("Authorization: Bearer opaque-credential-1234",
+             "Authorization: Bearer [redacted]"),
+            ("authorization: basic dXNlcjpwYXNzd29yZA==",
+             "authorization: basic [redacted]"),
+            ("Authorization: Token opaque-credential-1234",
+             "Authorization: Token [redacted]"),
+            ("Authorization: opaque-credential-1234",
+             "Authorization: [redacted]"),
+        ]
+        for given, expected in cases:
+            self.assertEqual(la._redact_secrets(given), expected, given)
+
     def test_code_with_env_get_is_left_alone(self):
         # A secret-shaped name holding code, not a value, is not a leak.
         line = 'password = os.environ.get("DB_PASSWORD")'
