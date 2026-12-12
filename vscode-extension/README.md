@@ -13,6 +13,10 @@ REPL already work exactly as designed.
   the changed files.
 - **Hukix: Build From a Prompt…** — asks for one prompt and starts a
   one-shot build session with it.
+- **Hukix: Ask About Selection…** — asks a question about the selected
+  code (or the current line when there is no selection) and starts a
+  Hukix session with the file path, line range and code in the prompt.
+  The editor context menu shows it only when there is a selection.
 
 ## Settings
 
