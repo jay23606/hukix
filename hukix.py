@@ -8304,7 +8304,9 @@ def _redact_secrets(text, extra_values=None):
     text = _SECRET_ASSIGN_RE.sub(r"\1[redacted]", text)
     text = _URL_CRED_RE.sub(r"\1[redacted]\3", text)
     text = _QUERY_SECRET_RE.sub(r"\1[redacted]", text)
-    text = re.sub(r"(Authorization:\s*)\S+", r"\1[redacted]", text, flags=re.IGNORECASE)
+    # Keep an auth scheme (Bearer, Basic, ...) and mask its credential, not the scheme word.
+    text = re.sub(r"(Authorization:\s*(?:(?:Bearer|Basic|Digest|Token)\s+)?)\S+",
+                  r"\1[redacted]", text, flags=re.IGNORECASE)
     text = re.sub(r"(Bearer\s+)\S+", r"\1[redacted]", text, flags=re.IGNORECASE)
     return text
 
