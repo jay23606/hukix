@@ -50,6 +50,7 @@ import argparse
 import base64
 import codecs
 import copy
+import csv
 import difflib
 import fnmatch
 import hashlib
@@ -225,6 +226,11 @@ DEFAULT_MAX_TOOL_OUTPUT_CHARS = 8000
 MAX_READ_LINES = 1500
 MAX_READ_FILE_BYTES = 1_048_576
 MAX_READ_MANY_FILES = 20  # files per read_many_files call
+# CSV/TSV summary caps (issue #470): a wide or long table must not
+# blow the tool-result budget; what was elided is stated.
+MAX_CSV_COLUMNS_SHOWN = 20
+MAX_CSV_SAMPLE_ROWS = 10
+MAX_CSV_CELL_CHARS = 40
 READ_FILE_CHUNK_SIZE = 8192
 # view_image (issue #19): images the model can look at. 5 MB is the
 # strictest per-image limit across providers (Anthropic); the long edge
@@ -322,7 +328,7 @@ def render_transcript(messages):
 TOOL_SPECS = [
     {
         "name": "read_file",
-        "description": "Read a text file inside the project. Returns the file with line numbers. Optionally pass start_line/end_line (1-based) for a range. A Jupyter notebook (.ipynb) is rendered cell by cell — cell outputs are summarised, never dumped; pass a line range to see the raw JSON instead.",
+        "description": "Read a text file inside the project. Returns the file with line numbers. Optionally pass start_line/end_line (1-based) for a range. A Jupyter notebook (.ipynb) is rendered cell by cell — cell outputs are summarised, never dumped; a CSV/TSV file is summarised as columns, row count and sample rows. Pass a line range to see the raw file instead.",
         "properties": {
             "path": {"type": "string", "description": "Path relative to the project root"},
             "start_line": {"type": "integer", "description": "First line to return (1-based)"},
@@ -1814,6 +1820,99 @@ def _render_notebook(p):
     return "\n".join(lines), hashlib.sha256(data).hexdigest()
 
 
+
+def _csv_cell(value):
+    """One table cell for the CSV summary: single line, length-capped."""
+    text = str(value).replace("\r\n", "\\n").replace("\n", "\\n") \
+        .replace("\r", "\\n").replace("\t", " ")
+    if len(text) > MAX_CSV_CELL_CHARS:
+        text = text[:MAX_CSV_CELL_CHARS - 1] + "…"
+    return text
+
+
+def _render_csv_table(p, encoding="utf-8"):
+    """Summarise a CSV/TSV file: columns, row count, sample rows.
+
+    Returns (text, sha256_hexdigest), or None when the file does not
+    parse as a table — the caller then falls back to the plain-text
+    read with a note, like the notebook path. The first row is treated
+    as the header. Ragged rows (missing or extra fields) are padded /
+    kept and counted, never a crash; columns, sample rows and cell
+    length are capped so a wide or long file cannot blow the
+    tool-result budget, and what was elided is stated (issue #470).
+    """
+    try:
+        data = p.read_bytes()
+    except OSError as e:
+        raise ToolError("cannot read %s: %s" % (p, e))
+    try:
+        text = data.decode("utf-8-sig" if encoding == "utf-8" else encoding)
+    except (UnicodeDecodeError, LookupError):
+        return None
+    kind = "TSV" if p.suffix.lower() == ".tsv" else "CSV"
+    if not text.strip():
+        lines = ["%s file: %s (empty — 0 columns, 0 data rows)"
+                 % (kind, p.name),
+                 "Pass start_line/end_line to read the raw lines."]
+        return "\n".join(lines), hashlib.sha256(data).hexdigest()
+    try:
+        dialect = csv.Sniffer().sniff(text[:8192], delimiters=",;\t|")
+    except csv.Error:
+        dialect = csv.excel_tab if kind == "TSV" else csv.excel
+    try:
+        rows = [row for row in csv.reader(io.StringIO(text),
+                                          dialect, strict=True) if row]
+    except csv.Error:
+        return None
+    if not rows:
+        return None
+    header, data_rows = rows[0], rows[1:]
+    n_cols = len(header)
+    ragged = sum(1 for row in data_rows if len(row) != n_cols)
+    shown_cols = min(n_cols, MAX_CSV_COLUMNS_SHOWN)
+    lines = ["%s file: %s (%d column%s, %d data row%s)"
+             % (kind, p.name, n_cols, "" if n_cols == 1 else "s",
+                len(data_rows), "" if len(data_rows) == 1 else "s"),
+             "Columns: " + ", ".join(_csv_cell(c) or "(unnamed)"
+                                     for c in header[:shown_cols])
+             + (", … (%d more column%s not shown)"
+                % (n_cols - shown_cols,
+                   "" if n_cols - shown_cols == 1 else "s")
+                if n_cols > shown_cols else "")]
+    if ragged:
+        lines.append("Note: %d row%s ha%s a different field count than "
+                     "the header (missing fields shown empty, extra "
+                     "fields kept)."
+                     % (ragged, "" if ragged == 1 else "s",
+                        "s" if ragged == 1 else "ve"))
+    if encoding != "utf-8":
+        lines.append("Note: decoded non-UTF-8 text using ISO-8859-1 "
+                     "(Latin-1).")
+    sample = data_rows[:MAX_CSV_SAMPLE_ROWS]
+    # Extra fields in a ragged sample row stay visible (up to the cap).
+    shown_cols = min(max([n_cols] + [len(r) for r in sample]),
+                     MAX_CSV_COLUMNS_SHOWN)
+    if sample:
+        lines.append("")
+        lines.append("First %d data row%s:"
+                     % (len(sample), "" if len(sample) == 1 else "s"))
+        for row in sample:
+            cells = [_csv_cell(c) for c in row[:shown_cols]]
+            cells += [""] * (min(n_cols, shown_cols) - len(cells))
+            extra = len(row) - shown_cols
+            lines.append(" | ".join(cells)
+                         + (" | … (%d more field%s)"
+                            % (extra, "" if extra == 1 else "s")
+                            if extra > 0 else ""))
+        if len(data_rows) > len(sample):
+            lines.append("… (%d more data row%s not shown)"
+                         % (len(data_rows) - len(sample),
+                            "" if len(data_rows) - len(sample) == 1
+                            else "s"))
+    lines.append("Pass start_line/end_line to read the raw lines.")
+    return "\n".join(lines), hashlib.sha256(data).hexdigest()
+
+
 def tool_read_file(ctx, path, start_line=None, end_line=None):
     p = _resolve(ctx, path)
     if not p.is_file():
@@ -1864,6 +1963,23 @@ def tool_read_file(ctx, path, start_line=None, end_line=None):
                               before.st_dev, before.st_ino, digest))
             return _truncate(text)
         prefix = ("Note: %s is not a parseable Jupyter notebook; "
+                  "showing the raw file as text.\n" % path)
+    if p.suffix.lower() in (".csv", ".tsv") and not ranged:
+        # A table is summarised (columns, row count, sample rows)
+        # instead of dumped raw (issue #470); a ranged read falls
+        # through to the plain-text path. Same read-tracking contract
+        # as the notebook branch above.
+        try:
+            before = p.stat()
+        except OSError as e:
+            raise ToolError("cannot read %s: %s" % (path, e))
+        rendered = _render_csv_table(p, encoding)
+        if rendered is not None:
+            text, digest = rendered
+            ctx.note_read(p, (before.st_mtime_ns, before.st_size,
+                              before.st_dev, before.st_ino, digest))
+            return _truncate(text)
+        prefix = ("Note: %s could not be parsed as a table; "
                   "showing the raw file as text.\n" % path)
     if not utf8_valid:
         prefix += "Note: decoded non-UTF-8 text using ISO-8859-1 (Latin-1).\n"
