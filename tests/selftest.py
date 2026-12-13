@@ -9305,6 +9305,195 @@ class TestGitInfo(unittest.TestCase):
         self.assertIn("git_info", la.READ_ONLY_TOOLS)
 
 
+class TestRunBeforeShip(unittest.TestCase):
+    # Issue #349: execute generated code before declaring done -- the
+    # run_before_ship tool plus the opt-in gate in agent_turn.
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.printed = []
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=self.printed.append)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _write(self, rel, text):
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def _python_project(self, passing=True):
+        check = "self.assertEqual(20 + 22, 42)" if passing \
+            else "self.assertEqual(20 + 22, 43)"
+        self._write("tests/test_calc.py",
+                    "import unittest\n\n\nclass T(unittest.TestCase):\n"
+                    "    def test_calc(self):\n        %s\n" % check)
+
+    def test_run_before_ship_passes_on_passing_python_project(self):
+        self._python_project(passing=True)
+        out = la.run_tool(self.ctx, "run_before_ship", {"path": "."})
+        self.assertTrue(out.startswith("run-before-ship: PASS"), out)
+        self.assertIn("exit 0", out)
+        self.assertIn("unittest discover", out)
+
+    def test_run_before_ship_reports_failure(self):
+        self._python_project(passing=False)
+        out = la.run_tool(self.ctx, "run_before_ship", {"path": "."})
+        self.assertTrue(out.startswith("run-before-ship: FAIL"), out)
+        self.assertIn("exit 1", out)
+        self.assertIn("AssertionError", out)
+
+    def test_run_before_ship_no_runnable_command_is_honest_error(self):
+        out = la.run_tool(self.ctx, "run_before_ship", {"path": "."})
+        self.assertTrue(out.startswith("error:"), out)
+        self.assertIn("no runnable", out)
+        self.assertIn("NOT verified", out)
+
+    def test_run_before_ship_explicit_command(self):
+        cmd = "%s -c \"print(40 + 2)\"" % shlex.quote(sys.executable)
+        out = la.run_tool(self.ctx, "run_before_ship", {"command": cmd})
+        self.assertTrue(out.startswith("run-before-ship: PASS"), out)
+        self.assertIn("42", out)
+
+    def test_run_before_ship_uses_config_command(self):
+        cmd = "%s -c \"print('from-config')\"" % shlex.quote(sys.executable)
+        ctx = la.Context(self.root, auto_yes=True,
+                         print_fn=self.printed.append,
+                         run_before_ship_command=cmd)
+        out = la.run_tool(ctx, "run_before_ship", {})
+        self.assertTrue(out.startswith("run-before-ship: PASS"), out)
+        self.assertIn("from-config", out)
+        self.assertIn(cmd, out)
+        self.assertIn("run_before_ship_command config", out)
+
+    def test_discover_ship_command_manifests(self):
+        node = self.root / "node"
+        node.mkdir()
+        (node / "package.json").write_text(
+            json.dumps({"scripts": {"dev": "vite", "test": "jest"}}),
+            encoding="utf-8")
+        cmd, why = la._discover_ship_command(node)
+        self.assertEqual(cmd, "npm test")  # never the dev server
+        self.assertIn("package.json", why)
+        go = self.root / "go"
+        go.mkdir()
+        (go / "go.mod").write_text("module example\n", encoding="utf-8")
+        cmd, _why = la._discover_ship_command(go)
+        self.assertEqual(cmd, "go test ./...")
+        cmd, _why = la._discover_ship_command(self.root / "empty")
+        self.assertIsNone(cmd)
+
+    def test_run_before_ship_gate_blocks_done_until_code_runs(self):
+        script = [
+            {"text": "Writing app and its test.", "tool_calls": [
+                call("1", "write_file",
+                     {"path": "app.py", "content": "VALUE = 40 + 2\n"}),
+                call("2", "write_file",
+                     {"path": "test_app.py",
+                      "content": "import unittest\nimport app\n\n\n"
+                                 "class T(unittest.TestCase):\n"
+                                 "    def test_value(self):\n"
+                                 "        self.assertEqual(app.VALUE, 42)\n"})]},
+            {"text": "done", "tool_calls": []},
+            {"text": "Running it.", "tool_calls": [
+                call("3", "run_before_ship", {"path": "."})]},
+            {"text": "verified done", "tool_calls": []},
+        ]
+        provider = ScriptedProvider(script)
+        messages = []
+        final = la.agent_turn(provider, self.ctx, messages, "add app",
+                              require_run_before_ship=True)
+        self.assertEqual(final, "verified done")
+        self.assertEqual(provider.calls, 4)
+        self.assertTrue(self.ctx.last_ship_gate_blocked)
+        self.assertFalse(self.ctx.last_ship_gate_unverified)
+        self.assertTrue(any("[run-before-ship gate]" in (m.get("content") or "")
+                            for m in messages), messages)
+        self.assertTrue(any("run-before-ship gate" in p
+                            for p in self.printed), self.printed)
+
+    def test_run_before_ship_gate_warns_and_finishes_unverified(self):
+        ctx = la.Context(self.root, auto_yes=True,
+                         print_fn=self.printed.append,
+                         require_run_before_ship=True)
+        bad = "%s -m py_compile broken.py" % shlex.quote(sys.executable)
+        script = [
+            {"text": "Writing broken code.", "tool_calls": [
+                call("1", "write_file",
+                     {"path": "broken.py", "content": "def broken(:\n"})]},
+            {"text": "Checking it.", "tool_calls": [
+                call("2", "run_before_ship", {"command": bad})]},
+            {"text": "done", "tool_calls": []},
+            {"text": "done again", "tool_calls": []},
+            {"text": "done unverified", "tool_calls": []},
+        ]
+        provider = ScriptedProvider(script)
+        final = la.agent_turn(provider, ctx, [], "add broken.py")
+        self.assertEqual(final, "done unverified")
+        self.assertEqual(provider.calls, 5)
+        self.assertTrue(ctx.last_ship_gate_blocked)
+        self.assertTrue(ctx.last_ship_gate_unverified)
+        self.assertTrue(any("treat the result as unverified" in p
+                            for p in self.printed), self.printed)
+
+    def test_run_before_ship_gate_off_by_default(self):
+        script = [
+            {"text": "Writing.", "tool_calls": [
+                call("1", "write_file",
+                     {"path": "app.py", "content": "X = 1\n"})]},
+            {"text": "done", "tool_calls": []},
+        ]
+        provider = ScriptedProvider(script)
+        final = la.agent_turn(provider, self.ctx, [], "add app.py")
+        self.assertEqual(final, "done")
+        self.assertEqual(provider.calls, 2)
+        self.assertFalse(self.ctx.last_ship_gate_blocked)
+
+    def test_run_before_ship_gate_satisfied_by_run_shell(self):
+        script = [
+            {"text": "Writing.", "tool_calls": [
+                call("1", "write_file",
+                     {"path": "app.py", "content": "print('hi')\n"})]},
+            {"text": "Running it.", "tool_calls": [
+                call("2", "run_shell",
+                     {"command": "%s app.py" % shlex.quote(sys.executable)})]},
+            {"text": "done", "tool_calls": []},
+        ]
+        provider = ScriptedProvider(script)
+        messages = []
+        final = la.agent_turn(provider, self.ctx, messages, "add app.py",
+                              require_run_before_ship=True)
+        self.assertEqual(final, "done")
+        self.assertEqual(provider.calls, 3)
+        self.assertFalse(self.ctx.last_ship_gate_blocked)
+        self.assertFalse(any("[run-before-ship gate]" in (m.get("content") or "")
+                             for m in messages))
+
+    def test_run_before_ship_config_validation(self):
+        _w, errors = la.validate_config_data(
+            {"require_run_before_ship": True,
+             "run_before_ship_command": "make test"})
+        self.assertEqual(errors, [])
+        self.assertIn("require_run_before_ship", la.CONFIG_KEYS)
+        self.assertIn("run_before_ship_command", la.CONFIG_KEYS)
+        for bad in ({"require_run_before_ship": "yes"},
+                    {"run_before_ship_command": ""},
+                    {"run_before_ship_command": 5}):
+            _w, errors = la.validate_config_data(bad)
+            self.assertEqual(len(errors), 1, bad)
+
+    def test_run_before_ship_plan_mode_and_tool_sets(self):
+        self.assertIn("run_before_ship", la.WRITE_TOOLS)
+        self.assertNotIn("run_before_ship", la.READ_ONLY_TOOLS)
+        ctx = la.Context(self.root, auto_yes=True, plan_mode=True,
+                         print_fn=self.printed.append)
+        out = la.run_tool(ctx, "run_before_ship", {"path": "."})
+        self.assertTrue(out.startswith("error:"), out)
+        self.assertIn("plan mode", out)
+
+
 class TestReadmeToolsTable(unittest.TestCase):
     # README "Tools" table is the user-facing copy of TOOL_SPECS; if a
     # tool is added or renamed in code, this test fails until the table

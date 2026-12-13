@@ -192,8 +192,8 @@ session would load. Project memory is hierarchical: a user-level file
 project, then one memory file per parent directory from the filesystem
 root down to the project root, nearer directories later so they win on
 conflicts; the loaded set and order show in the startup banner, in
-`/doctor`, and in verbose output. Each file is injected into every
-session. A memory file can split instructions across focused files with
+`/doctor`, and in verbose output. Each file is injected into every session.
+A memory file can split instructions across focused files with
 an `@path` line (e.g. `@testing.md`), resolved relative to the memory
 file; import cycles are reported and missing files warn instead of
 crashing.
@@ -242,7 +242,13 @@ a `.vsix`; settings and the command list are in
    title/meta per page, Open Graph, canonical, JSON-LD, sitemap.xml,
    robots.txt
 3. **Writes + builds** — runs the real build/tests; failures are parsed
-   and fed back into a fix loop
+   and fed back into a fix loop. With `--require-run-before-ship`
+   (or `require_run_before_ship: true` in `.hukix.json`) a turn that
+   changed code cannot declare itself done until the generated code
+   has actually run successfully since the last change — the
+   `run_before_ship` tool discovers and runs the test/build command,
+   and a would-be final answer is held back (twice, then finished with
+   an unverified warning) until it passes
 4. **Scans** — Loophalt checks the generated code; critical/high
    findings go back through the fix loop, never silently passed
 5. **SEO pass** — for site work it profiles first with `site_info`,
@@ -278,6 +284,7 @@ a `.vsix`; settings and the command list are in
 | `spawn_agent` | Delegate one self-contained sub-task to a fresh sub-agent with its own clean context (same project, same tools); returns only its final summary. Pass `agent` to run it as a named sub-agent definition (see below). Pass `isolation: worktree` to run the child in a temporary git worktree on a scratch branch, so parallel children editing the same file cannot corrupt each other; its changes come back as a patch (or are discarded with `on_complete: discard`) and the worktree is removed afterwards. For several at once, use `spawn_agents` |
 | `spawn_agents` | Run several independent sub-tasks concurrently, one sub-agent per task (configurable concurrency cap), and get one aggregated result back labelled per task; a failing child reports its error in its own slot without failing the others. Pass `isolation: worktree` to give each child its own temporary git worktree, as for `spawn_agent` |
 | `loophalt_scan` | Security-scan code with Loophalt and return findings |
+| `run_before_ship` | Execute the generated code before declaring done: run the project's test/build command (`package.json` test/build script, Makefile test/check, `go test ./...`, `cargo test`, Python unittest discovery or `main.py`, an explicit `command`, or the `run_before_ship_command` config key) and return PASS/FAIL with output. Approved like `run_shell`; with `--require-run-before-ship` (or `require_run_before_ship: true`) the turn cannot finish until such a run passes after the last code change |
 | `git_info` | Read-only git state without shelling out: `status` (branch with ahead/behind its upstream, staged, modified and untracked files) or `log` (recent commits, `count` capped at 50). Runs fixed git commands only, so it stays available in plan mode and to the read-only sub-agent roles |
 | `make_automation` | Create a scheduled automation (spec in `.hukix/automations/`) |
 | `list_automations` | List automations and their latest outcomes, or view a job's run history |
@@ -391,18 +398,18 @@ commands with their declared arguments; when a server publishes a
 new resource or prompt it notifies the client and the listings
 refresh without a restart. a crashed stdio server is restarted once
 automatically, and a server that crashes again is marked down and its
-tools withdrawn, with its stderr kept in a per-server temp log. A
-remote server that fails to connect or answers non-200 at startup is
+tools withdrawn, with its stderr kept in a per-server temp log. A remote server that fails to connect or answers non-200 at startup is
 skipped with a per-server error naming the URL and the status. Long sessions
 are protected by a context guard that trims stale tool output instead
-of dropping messages, and provider calls retry with backoff on
-429/5xx. Oversized tool results (over `max_tool_output_chars` in
-`.hukix.json`, default 8000 chars) are spilled in full to a file
-under the session directory, with only the head and tail kept in the
-transcript. The guard's budget follows the provider: 150k tokens for hosted
-models, 24k for the local presets (Ollama, LM Studio, llama.cpp, vLLM).
-If your local model is configured with a larger context, set `HUKIX_CONTEXT_BUDGET`
-to its token count; `HUKIX_DEBUG=1` prints the budget in force.
+of dropping messages, and provider calls retry with backoff on 429/5xx.
+Oversized tool results (over `max_tool_output_chars` in
+`.hukix.json`, default 8000 chars) are spilled in full to a file under
+the session directory, with only the head and tail kept in the
+transcript. The guard's budget follows the provider: 150k tokens for
+hosted models, 24k for the local presets (Ollama, LM Studio, llama.cpp,
+vLLM). If your local model is configured with a larger context, set
+`HUKIX_CONTEXT_BUDGET` to its token count; `HUKIX_DEBUG=1` prints the
+budget in force.
 
 ## The family
 
@@ -417,7 +424,7 @@ to its token count; `HUKIX_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 853 tests, no network or API key —
+python3 -m unittest tests.selftest   # 865 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```
