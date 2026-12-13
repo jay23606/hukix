@@ -2158,17 +2158,29 @@ def _glob_to_regex(pat):
             out.append("[^/]")
             i += 1
         elif c == "[":
-            j = pat.find("]", i)
+            # A "]" right after "[" or "[!" is a literal member of the
+            # class, as in fnmatch and .gitignore, not the closing bracket.
+            start = i + 1
+            if pat[start:start + 1] in ("!", "^"):
+                start += 1
+            if pat[start:start + 1] == "]":
+                start += 1
+            j = pat.find("]", start)
             if j == -1:
                 out.append(re.escape(c))
                 i += 1
             else:
                 body = pat[i + 1:j]
+                prefix = ""
                 if body.startswith("!"):
                     # Glob negation is `[!...]`; a regex class would take the `!` literally.
                     # A negated class still never matches a path separator.
-                    body = "^/" + body[1:]
-                out.append("[" + body + "]")
+                    prefix, body = "^/", body[1:]
+                elif body.startswith("^"):
+                    prefix, body = "^", body[1:]
+                # Escape "]" and "[" so the class stays one valid regex set.
+                body = body.replace("[", r"\[").replace("]", r"\]")
+                out.append("[" + prefix + body + "]")
                 i = j + 1
         else:
             out.append(re.escape(c))

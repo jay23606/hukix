@@ -3032,6 +3032,35 @@ class TestGlobCharacterClass(unittest.TestCase):
         self.assertFalse(self._rx("[ab].py").match("c.py"))
         self.assertTrue(self._rx("[^a].py").match("c.py"))
 
+    def test_leading_close_bracket_is_a_class_member(self):
+        rx = self._rx("[]a].txt")
+        self.assertTrue(rx.match("].txt"))
+        self.assertTrue(rx.match("a.txt"))
+        self.assertFalse(rx.match("b.txt"))
+        rx = self._rx("[!]]x")
+        self.assertTrue(rx.match("ax"))
+        self.assertFalse(rx.match("]x"))
+        self.assertFalse(rx.match("/x"))
+        self.assertTrue(self._rx("[^]]x").match("ax"))
+        self.assertFalse(self._rx("[^]]x").match("]x"))
+
+    def test_open_bracket_inside_class_is_literal(self):
+        rx = self._rx("[[]x")
+        self.assertTrue(rx.match("[x"))
+        self.assertFalse(rx.match("ax"))
+
+    def test_gitignore_with_leading_close_bracket_class(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            ctx = la.Context(tmp, auto_yes=True, print_fn=lambda *a: None)
+            for name in ["].log", "k.log", "a.log", "keep.md"]:
+                (Path(tmp) / name).write_text("x", encoding="utf-8")
+            (Path(tmp) / ".gitignore").write_text("[]k].log\n", encoding="utf-8")
+            out = la.run_tool(ctx, "list_files", {}).splitlines()
+            self.assertEqual(out, [".gitignore", "a.log", "keep.md"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
     def test_list_files_pattern_and_gitignore_use_negation(self):
         tmp = tempfile.mkdtemp()
         try:
