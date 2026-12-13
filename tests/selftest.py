@@ -1229,6 +1229,25 @@ class TestSearchCode(unittest.TestCase):
                           {"pattern": "x", "path": "../outside"})
         self.assertIn("escapes the project root", out)
 
+    def test_search_code_fallback_skips_file_symlink_escaping_root(self):
+        # Issue #92 confinement: the pure-Python fallback must not read
+        # through a file symlink pointing outside the root (the rg
+        # path and grep already skip it). Force the fallback, or this
+        # passes on the rg path without exercising the fix.
+        with tempfile.TemporaryDirectory() as outside:
+            secret = Path(outside) / "secret.txt"
+            secret.write_text("TOPSECRET token\n")
+            try:
+                (self.root / "leak.txt").symlink_to(secret)
+            except OSError:
+                self.skipTest("symlinks not supported here")
+            self._write("ok.txt", "hello world\n")
+            with patch.object(la.shutil, "which", return_value=None):
+                out = la.run_tool(self.ctx, "search_code",
+                                  {"pattern": "TOPSECRET|hello"})
+            self.assertNotIn("TOPSECRET", out)
+            self.assertIn("ok.txt:1: hello world", out)
+
     def test_search_code_bad_regex(self):
         out = la.run_tool(self.ctx, "search_code", {"pattern": "["})
         self.assertIn("bad regex", out)
