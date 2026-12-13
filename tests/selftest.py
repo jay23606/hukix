@@ -561,6 +561,81 @@ class ToolTest(unittest.TestCase):
         })
         self.assertIn("edited nb.ipynb", out)
 
+    def test_read_file_summarises_csv(self):
+        (self.root / "people.csv").write_text(
+            "name,age,city\nAda,36,London\nBob,41,Paris\n",
+            encoding="utf-8")
+        result = la.run_tool(self.ctx, "read_file", {"path": "people.csv"})
+        self.assertIn("CSV file: people.csv (3 columns, 2 data rows)",
+                      result)
+        self.assertIn("Columns: name, age, city", result)
+        self.assertIn("Ada | 36 | London", result)
+        self.assertIn("start_line/end_line", result)
+        (self.root / "t.tsv").write_text("a\tb\n1\t2\n",
+                                         encoding="utf-8")
+        result = la.run_tool(self.ctx, "read_file", {"path": "t.tsv"})
+        self.assertIn("TSV file: t.tsv (2 columns, 1 data row)", result)
+        self.assertIn("1 | 2", result)
+
+    def test_read_file_csv_ragged_and_quoted(self):
+        (self.root / "q.csv").write_text(
+            'id,note\n1,"hello, world"\n2,"line1\nline2"\n'
+            "3\n4,x,extra\n", encoding="utf-8")
+        result = la.run_tool(self.ctx, "read_file", {"path": "q.csv"})
+        self.assertIn("(2 columns, 4 data rows)", result)
+        self.assertIn("hello, world", result)
+        self.assertIn("line1\\nline2", result)
+        self.assertIn("2 rows have a different field count", result)
+        self.assertIn("4 | x | extra", result)
+
+    def test_read_file_csv_empty_and_header_only(self):
+        (self.root / "empty.csv").write_text("", encoding="utf-8")
+        result = la.run_tool(self.ctx, "read_file", {"path": "empty.csv"})
+        self.assertIn("empty", result)
+        self.assertIn("0 data rows", result)
+        (self.root / "head.csv").write_text("a,b,c\n", encoding="utf-8")
+        result = la.run_tool(self.ctx, "read_file", {"path": "head.csv"})
+        self.assertIn("(3 columns, 0 data rows)", result)
+        self.assertIn("Columns: a, b, c", result)
+
+    def test_read_file_csv_large_summary_stays_capped(self):
+        rows = "\n".join("%d,%s" % (i, "x" * 80) for i in range(5000))
+        (self.root / "big.csv").write_text("id,val\n" + rows + "\n",
+                                           encoding="utf-8")
+        result = la.run_tool(self.ctx, "read_file", {"path": "big.csv"})
+        self.assertIn("5000 data rows", result)
+        self.assertIn("4990 more data rows not shown", result)
+        self.assertLess(len(result), 2000)
+        wide = ",".join("c%d" % i for i in range(30))
+        (self.root / "wide.csv").write_text(
+            wide + "\n" + ",".join(str(i) for i in range(30)) + "\n",
+            encoding="utf-8")
+        result = la.run_tool(self.ctx, "read_file", {"path": "wide.csv"})
+        self.assertIn("10 more columns not shown", result)
+
+    def test_read_file_csv_range_shows_raw_lines(self):
+        (self.root / "d.csv").write_text("a,b\n1,2\n3,4\n",
+                                         encoding="utf-8")
+        result = la.run_tool(self.ctx, "read_file", {
+            "path": "d.csv", "start_line": 2, "end_line": 2,
+        })
+        self.assertEqual(result, "2\t1,2")
+
+    def test_read_file_unparseable_csv_falls_back_to_text(self):
+        (self.root / "bad.csv").write_text('a,b\n"unterminated\n',
+                                           encoding="utf-8")
+        result = la.run_tool(self.ctx, "read_file", {"path": "bad.csv"})
+        self.assertIn("could not be parsed as a table", result)
+        self.assertIn("1\ta,b", result)
+
+    def test_read_file_csv_counts_as_prior_read(self):
+        (self.root / "d.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+        la.run_tool(self.ctx, "read_file", {"path": "d.csv"})
+        out = la.run_tool(self.ctx, "edit_file", {
+            "path": "d.csv", "old_text": "1,2", "new_text": "3,4",
+        })
+        self.assertIn("edited d.csv", out)
+
     def test_edit_requires_unique_match(self):
         la.run_tool(self.ctx, "write_file", {"path": "x.py", "content": "dup\ndup\n"})
         result = la.run_tool(self.ctx, "edit_file",
