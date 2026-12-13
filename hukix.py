@@ -630,13 +630,13 @@ TOOL_SPECS = [
         "description": ("Start a new website/app from a built-in template: 'html' (static site), "
                         "'portfolio', 'blog', 'dashboard', 'docs' (static, SEO-ready), "
                         "'flask', 'fastapi', 'express', 'nextjs', 'vite-react' (Vite + React "
-                        "SPA). Writes a complete runnable "
+                        "SPA), 'sveltekit' (SvelteKit SSR). Writes a complete runnable "
                         "project skeleton into a new directory. Use this FIRST when the user asks "
                         "for a new website or app, then customise the files."),
         "input_schema": {
             "type": "object",
             "properties": {
-                "template": {"type": "string", "enum": ["html", "portfolio", "blog", "dashboard", "docs", "flask", "fastapi", "express", "nextjs", "vite-react"]},
+                "template": {"type": "string", "enum": ["html", "portfolio", "blog", "dashboard", "docs", "flask", "fastapi", "express", "nextjs", "vite-react", "sveltekit"]},
                 "name": {"type": "string", "description": "Project name, e.g. 'Sunrise Bakery'"},
                 "directory": {"type": "string", "description": "Target directory (default: slug of the name)"},
             },
@@ -5689,6 +5689,114 @@ main {
         "README.md": "# {{NAME}}\n\nVite + React single-page app scaffolded by Hukix.\n\n```bash\nnpm install\nnpm run dev\n```\n\nBuild for production with `npm run build` and preview the build with `npm run preview`.\n",
     }
 
+def _t_sveltekit(name):
+    return {
+        "package.json": """{
+  "name": "{{NAME_SLUG}}",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": { "dev": "vite dev", "build": "vite build", "preview": "vite preview" },
+  "devDependencies": { "@sveltejs/adapter-auto": "^6.0.0", "@sveltejs/kit": "^2.0.0", "@sveltejs/vite-plugin-svelte": "^5.0.0", "svelte": "^5.0.0", "vite": "^6.0.0" }
+}
+""",
+        "svelte.config.js": """import adapter from "@sveltejs/adapter-auto";
+
+/** @type {import('@sveltejs/kit').Config} */
+const config = { kit: { adapter: adapter() } };
+
+export default config;
+""",
+        "vite.config.js": """import { sveltekit } from "@sveltejs/kit/vite";
+import { defineConfig } from "vite";
+
+export default defineConfig({ plugins: [sveltekit()] });
+""",
+        "src/app.html": """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="{{NAME}} — a SvelteKit site scaffolded by Hukix.">
+<meta property="og:title" content="{{NAME}}">
+<meta property="og:description" content="{{NAME}} — a SvelteKit site scaffolded by Hukix.">
+<meta property="og:type" content="website">
+<title>{{NAME}}</title>
+%sveltekit.head%
+</head>
+<body data-sveltekit-preload-data="hover">
+<div style="display: contents">%sveltekit.body%</div>
+</body>
+</html>
+""",
+        "src/routes/+layout.svelte": """<script>
+  let { children } = $props();
+</script>
+
+<header>
+  <a href="/">{{NAME}}</a>
+  <nav><a href="/">Home</a> <a href="/about">About</a></nav>
+</header>
+
+{@render children()}
+
+<style>
+  :global(body) {
+    margin: 0;
+    font-family: system-ui, sans-serif;
+    color: #1c2430;
+    background: #fbfaf7;
+  }
+  header {
+    display: flex;
+    justify-content: space-between;
+    max-width: 720px;
+    margin: 0 auto;
+    padding: 1rem;
+  }
+</style>
+""",
+        "src/routes/+page.svelte": """<svelte:head>
+  <title>{{NAME}}</title>
+  <meta name="description" content="{{NAME}} — a SvelteKit site scaffolded by Hukix.">
+</svelte:head>
+
+<main>
+  <h1>{{NAME}}</h1>
+  <p>Your SvelteKit app is running — edit <code>src/routes/+page.svelte</code> to make it yours.</p>
+</main>
+
+<style>
+  main {
+    max-width: 720px;
+    margin: 4rem auto;
+    padding: 0 1rem;
+  }
+</style>
+""",
+        "src/routes/about/+page.svelte": """<svelte:head>
+  <title>About — {{NAME}}</title>
+  <meta name="description" content="About {{NAME}}.">
+</svelte:head>
+
+<main>
+  <h1>About {{NAME}}</h1>
+  <p>Tell visitors who you are and what this site is for.</p>
+</main>
+
+<style>
+  main {
+    max-width: 720px;
+    margin: 4rem auto;
+    padding: 0 1rem;
+  }
+</style>
+""",
+        "static/robots.txt": "User-agent: *\nAllow: /\n",
+        ".gitignore": "node_modules/\n.svelte-kit/\nbuild/\n",
+        "README.md": "# {{NAME}}\n\nSvelteKit app scaffolded by Hukix.\n\n```bash\nnpm install\nnpm run dev\n```\n\nBuild for production with `npm run build` and preview the build with `npm run preview`. The scaffold uses `@sveltejs/adapter-auto`; swap in the adapter for your host before deploying.\n",
+    }
+
 
 def _seo_head(title, description, canonical="/", og_type="website", css="styles.css"):
     """Shared <head> for the static site templates (issue #93): the same
@@ -6012,6 +6120,7 @@ TEMPLATES = {
     "express": _t_express,
     "nextjs": _t_nextjs,
     "vite-react": _t_vite_react,
+    "sveltekit": _t_sveltekit,
 }
 
 

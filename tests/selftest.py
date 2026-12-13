@@ -2672,6 +2672,53 @@ class TestV03Features(unittest.TestCase):
                 self.assertNotIn("{{NAME", page.read_text(
                     encoding="utf-8"), page)
 
+    def test_sveltekit_template_registered(self):
+        # Issue #467: sveltekit is selectable in the tool schema and
+        # present in TEMPLATES.
+        spec = [t for t in la.all_tool_specs()
+                if t["name"] == "scaffold_project"][0]
+        enum = spec["input_schema"]["properties"]["template"]["enum"]
+        self.assertIn("sveltekit", enum)
+        self.assertIn("sveltekit", la.TEMPLATES)
+
+    def test_scaffold_sveltekit(self):
+        # Issue #467: the full file set lands with name substitution,
+        # and package.json is valid JSON with the expected scripts.
+        out = la.run_tool(self.ctx, "scaffold_project",
+                          {"template": "sveltekit", "name": "My App"})
+        self.assertIn("Scaffolded", out)
+        root = Path(self.tmp) / "my-app"
+        for rel in ("package.json", "svelte.config.js", "vite.config.js",
+                    "src/app.html", "src/routes/+layout.svelte",
+                    "src/routes/+page.svelte",
+                    "src/routes/about/+page.svelte",
+                    "static/robots.txt", ".gitignore", "README.md"):
+            self.assertTrue((root / rel).is_file(), rel)
+        package = json.loads((root / "package.json").read_text(
+            encoding="utf-8"))
+        self.assertEqual(package["name"], "my-app")
+        self.assertEqual(package["scripts"]["dev"], "vite dev")
+        self.assertEqual(package["scripts"]["build"], "vite build")
+        self.assertEqual(package["scripts"]["preview"], "vite preview")
+        for dep in ("@sveltejs/kit", "svelte", "vite"):
+            self.assertIn(dep, package["devDependencies"])
+        self.assertTrue(any(dep.startswith("@sveltejs/adapter-")
+                            for dep in package["devDependencies"]))
+        app_html = (root / "src" / "app.html").read_text(encoding="utf-8")
+        self.assertIn("<title>My App</title>", app_html)
+        self.assertIn("%sveltekit.body%", app_html)
+        self.assertIn("My App", (root / "src" / "routes"
+                                 / "+page.svelte").read_text(
+                                     encoding="utf-8"))
+        for page in root.rglob("*"):
+            if page.is_file():
+                self.assertNotIn("{{NAME", page.read_text(
+                    encoding="utf-8"), page)
+        # A non-empty target is refused (existing behaviour).
+        out = la.run_tool(self.ctx, "scaffold_project",
+                          {"template": "sveltekit", "name": "My App"})
+        self.assertIn("refusing to overwrite", out)
+
     def test_binary_read_guard(self):
         p = Path(self.tmp) / "blob.bin"
         p.write_bytes(b"\x00\x01\x02binary")
