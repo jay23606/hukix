@@ -21,6 +21,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -740,6 +741,48 @@ class ToolTest(unittest.TestCase):
         self.assertIn("at least 1", out)
         out = la.run_tool(self.ctx, "repo_diagram", {"path": "nope"})
         self.assertIn("not a directory", out)
+
+    def test_repo_digest_remote_rejects_escaping_subdir_and_branch(self):
+        for url in ("https://github.com/o/r/tree/main/../../etc",
+                    "https://github.com/o/r/tree/main/%2e%2e/%2e%2e/etc",
+                    "https://github.com/o/r/tree/--upload-pack=touch",
+                    "https://github.com/../r"):
+            out = la.run_tool(self.ctx, "repo_digest", {"url": url})
+            self.assertTrue(
+                "escapes" in out or "invalid" in out,
+                "%s -> %s" % (url, out))
+
+    def test_repo_digest_remote_oversized_refused_before_download(self):
+        with patch.object(la, "_digest_github_repo_size_kb",
+                          return_value=10 ** 9) as size, \
+                patch.object(la.subprocess, "run") as run:
+            out = la.run_tool(
+                self.ctx, "repo_digest",
+                {"url": "https://github.com/big/repo"})
+        size.assert_called_once_with("big", "repo")
+        run.assert_not_called()
+        self.assertIn("refused before download", out)
+
+    def test_repo_digest_remote_404_is_clear(self):
+        error = urllib.error.HTTPError(
+            "https://api.github.com/repos/o/nope", 404, "Not Found",
+            hdrs=None, fp=None)
+        with patch.object(la.urllib.request, "urlopen",
+                          side_effect=error):
+            out = la.run_tool(
+                self.ctx, "repo_digest",
+                {"url": "https://github.com/o/nope"})
+        self.assertIn("not found or private", out)
+
+    def test_repo_digest_remote_refused_in_no_network_mode(self):
+        ctx = la.Context(self.root, auto_yes=True, no_network=True,
+                         print_fn=lambda s: None)
+        with patch.object(la, "_digest_github_repo_size_kb") as size:
+            out = la.run_tool(
+                ctx, "repo_digest",
+                {"url": "https://github.com/o/r"})
+        size.assert_not_called()
+        self.assertIn("--no-network", out)
 
     def test_shell_declined_without_approval(self):
         answers = iter(["n"])
@@ -2865,6 +2908,22 @@ class TestV03Features(unittest.TestCase):
         out = la.run_tool(ctx, "run_shell", {"command": "echo `id`"})
         self.assertEqual(out, "user declined to run this command")
 
+    def test_shell_allowlist_escaped_quote_still_prompts(self):
+        # \" is a literal quote character, not a quote opener, so the
+        # ; after it really chains a second command and must prompt
+        # even though echo is allowlisted. Same for \'.
+        answers = iter(["n", "n"])
+        ctx = la.Context(self.tmp, auto_yes=False,
+                         input_fn=lambda prompt: next(answers),
+                         print_fn=lambda s: None,
+                         allow_shell=["echo"])
+        out = la.run_tool(ctx, "run_shell",
+                          {"command": r'echo \"; echo pwned; echo \"'})
+        self.assertEqual(out, "user declined to run this command")
+        out = la.run_tool(ctx, "run_shell",
+                          {"command": r"echo \'; echo pwned; echo \'"})
+        self.assertEqual(out, "user declined to run this command")
+
     def test_shell_allowlist_quoted_separator_stays_approved(self):
         asked = []
         ctx = la.Context(self.tmp, auto_yes=False,
@@ -3819,6 +3878,95 @@ class TestSessionExport(unittest.TestCase):
             result = la.handle_repl_command("/export ghost", session)
         self.assertTrue(result)
         self.assertIn("No such saved session.", out.getvalue())
+
+    def test_render_todos_task_list(self):
+        # Issue #395: a payload carrying the saved todo plan renders
+        # it as a task list; unknown statuses read as pending and
+        # malformed entries are skipped, not crashed on.
+        payload = self._fixture()
+        payload["todos"] = [
+            {"text": "plan it", "status": "done"},
+            {"text": "build it", "status": "in_progress"},
+            {"text": "ship it", "status": "pending"},
+            {"text": "mystery", "status": "weird"},
+            {"no_text": True},
+            42,
+        ]
+        text = la.render_session_markdown(payload, name="work")
+        self.assertIn("## Todos", text)
+        self.assertIn("- [x] plan it", text)
+        self.assertIn("- [ ] build it (in progress)", text)
+        self.assertIn("- [ ] ship it", text)
+        self.assertIn("- [ ] mystery", text)
+        # The task list sits between the header and the conversation.
+        self.assertLess(text.index("## Todos"), text.index("## User"))
+        # No todos recorded: no section (old sessions unchanged).
+        self.assertNotIn("## Todos",
+                         la.render_session_markdown(self._fixture()))
+
+    def test_render_structured_content_and_image_placeholders(self):
+        # Issue #395: list content blocks render as readable text,
+        # and image payloads (block or attached tool image) become
+        # placeholders naming the media type, never the payload.
+        payload = {"messages": [
+            {"role": "user", "content": [
+                {"type": "text", "text": "hello list"},
+                {"type": "image", "source": {
+                    "type": "base64", "media_type": "image/png",
+                    "data": "BLOCKPAYLOAD123"}},
+            ]},
+            {"role": "assistant", "content": [
+                {"type": "text", "text": "plain reply"}]},
+            {"role": "tool", "name": "view_image",
+             "content": "saw the image",
+             "image": {"media_type": "image/webp",
+                       "data": "TOOLPAYLOAD456"}},
+        ]}
+        text = la.render_session_markdown(payload, name="blocks")
+        self.assertIn("hello list", text)
+        self.assertIn("plain reply", text)
+        self.assertIn("[image: image/png]", text)
+        self.assertIn("[image: image/webp]", text)
+        self.assertNotIn("BLOCKPAYLOAD123", text)
+        self.assertNotIn("TOOLPAYLOAD456", text)
+        self.assertNotIn('"type": "text"', text)
+
+    def test_cli_export_output_dirs_and_unwritable(self):
+        # Issue #395: --output creates missing parent directories,
+        # and an unwritable target is a clean exit 2, not a traceback.
+        la.save_session("work", self._fixture()["messages"],
+                        root=self.root)
+        nested = self.root / "notes" / "deep" / "out.md"
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = la.main(["sessions", "export", "work",
+                          "--output", str(nested)])
+        self.assertEqual(rc, 0)
+        self.assertIn("## User", nested.read_text(encoding="utf-8"))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = la.main(["sessions", "export", "work",
+                          "--output", str(self.root)])
+        self.assertEqual(rc, 2)
+        self.assertIn("could not write export", err.getvalue())
+
+    def test_repl_export_includes_live_todos(self):
+        # Issue #395: /export of the current session carries the
+        # live todo plan, like a saved session's payload does.
+        ctx = la.Context(self.tmp, auto_yes=True,
+                         print_fn=lambda *a: None)
+        ctx.skills = {}
+        ctx.todos = [{"text": "write the export", "status": "done"},
+                     {"text": "read it back", "status": "pending"}]
+        provider = ScriptedProvider([])
+        provider.model = "mock-model"
+        session = la.ReplSession(
+            provider, ctx, [{"role": "user", "content": "hello"}],
+            la.build_system_prompt(ctx), {}, max_steps=40)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(la.handle_repl_command("/export", session))
+        text = (self.root / "last.md").read_text(encoding="utf-8")
+        self.assertIn("- [x] write the export", text)
+        self.assertIn("- [ ] read it back", text)
 
 
 class TestSessionSearch(unittest.TestCase):
@@ -5386,13 +5534,30 @@ class TestSkills(unittest.TestCase):
         skills = la.load_skills(REPO_ROOT)
         self.assertIn("release-notes", skills)
         self.assertIn("test-writing", skills)
-        for name in ("release-notes", "test-writing"):
+        self.assertIn("backend-patterns", skills)
+        self.assertIn("self-teacher", skills)
+        for name in ("release-notes", "test-writing", "backend-patterns",
+                     "self-teacher"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
             self.assertLessEqual(len(desc), 120, name)
         self.assertIn("CHANGELOG", skills["release-notes"]["body"])
         self.assertIn("ScriptedProvider", skills["test-writing"]["body"])
+        # backend-patterns is the ECC skill adapted for Hukix: the
+        # body names its origin and the Hukix scaffolds, and carries
+        # the load-bearing patterns (layering, N+1, cache-aside)
+        # rather than the ECC Node-only code samples.
+        bp_body = skills["backend-patterns"]["body"]
+        self.assertIn("ECC", bp_body)
+        self.assertIn("scaffold_project", bp_body)
+        self.assertIn("FastAPI", bp_body)
+        self.assertIn("N+1", bp_body)
+        self.assertIn("repository", bp_body.lower())
+        self.assertIn("cache-aside", bp_body)
+        self.assertIn("loophalt_scan", bp_body)
+        self.assertLessEqual(len(bp_body), 16000)
+        self.assertIn("log_error", skills["self-teacher"]["body"])
 
     def test_shipped_examples_usable_via_use_skill(self):
         ctx = la.Context(self.tmp, print_fn=lambda s: None)
@@ -5401,13 +5566,19 @@ class TestSkills(unittest.TestCase):
         self.assertIn("git log", out)
         out = la.run_tool(ctx, "use_skill", {"name": "test-writing"})
         self.assertIn("tests/selftest.py", out)
-
+        out = la.run_tool(ctx, "use_skill", {"name": "backend-patterns"})
+        self.assertIn("N+1", out)
+        self.assertIn("Express", out)
+        out = la.run_tool(ctx, "use_skill", {"name": "self-teacher"})
+        self.assertIn("log_error", out)
+        self.assertIn("diary weekly", out)
     def test_guide_exists_and_matches_examples(self):
         guide = REPO_ROOT / "docs" / "writing-skills.md"
         self.assertTrue(guide.is_file())
         text = guide.read_text(encoding="utf-8")
         lowered = text.lower()
-        for needle in ("release-notes", "test-writing", "frontmatter",
+        for needle in ("release-notes", "test-writing", "backend-patterns",
+                       "change-impact", "frontmatter",
                        "slash command", "common mistakes", "16,000"):
             self.assertIn(needle, lowered, needle)
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
@@ -5928,6 +6099,233 @@ class TestStreaming(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+
+class TestTextToolCalls(unittest.TestCase):
+    """Text-protocol tool calling (issue #31): models without native
+    function calling get the catalogue in the prompt, emit fenced
+    tool_call JSON blocks, and have them parsed back."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="hukix-text-tools-")
+        self.out = []
+        self.ctx = la.Context(self.tmp, auto_yes=True,
+                              print_fn=self.out.append)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _text_provider(self):
+        prov = la.OpenAIProvider("k", "small-model",
+                                 "http://localhost:11434/v1")
+        prov.supports_native_tool_calls = False
+        return prov
+
+    def test_parse_blocks(self):
+        text = ("Reading it.\n```tool_call\n"
+                "{\"name\": \"read_file\", \"args\": {\"path\": \"a.py\"}}\n"
+                "```\n```tool_call\n"
+                "{\"name\": \"grep\", \"arguments\": \"{\\\"pattern\\\": \\\"x\\\"}\"}\n"
+                "```")
+        clean, calls = la._parse_text_tool_calls(text)
+        self.assertEqual(clean, "Reading it.")
+        self.assertEqual(calls, [
+            {"id": "text-0", "name": "read_file", "args": {"path": "a.py"}},
+            {"id": "text-1", "name": "grep", "args": {"pattern": "x"}}])
+        # Plain prose is untouched and calls nothing.
+        self.assertEqual(la._parse_text_tool_calls("just an answer"),
+                         ("just an answer", []))
+
+    def test_parse_malformed_blocks_become_args_error(self):
+        for raw, name in (
+                ('{"name": "read_file", "args": {bad}}', "read_file"),
+                ('{"args": {}}', "unknown"),
+                ('{"name": "grep", "args": [1]}', "grep")):
+            with self.subTest(raw=raw):
+                clean, calls = la._parse_text_tool_calls(
+                    "```tool_call\n%s\n```" % raw)
+                self.assertEqual(clean, "")
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0]["name"], name)
+                self.assertIn("args_error", calls[0])
+                self.assertEqual(calls[0]["args"], {})
+
+    def test_catalogue_and_history_rendering(self):
+        system = la._text_protocol_system("BASE")
+        self.assertTrue(system.startswith("BASE"))
+        self.assertIn("```tool_call", system)
+        self.assertIn("read_file(path: string (required)", system)
+        history = la._messages_as_text([
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": "",
+             "tool_calls": [{"id": "1", "name": "read_file",
+                             "args": {"path": "a.py"}}]},
+            {"role": "tool", "tool_call_id": "1", "name": "read_file",
+             "content": "file body"}])
+        self.assertIn('"name": "read_file"', history[1]["content"])
+        self.assertEqual(history[2], {
+            "role": "user",
+            "content": "[tool result: read_file]\nfile body"})
+
+    def test_openai_text_mode_payload_and_parse(self):
+        captured = {}
+
+        def fake_http_json(url, payload, headers, **kw):
+            captured.update(payload)
+            return {"choices": [{"message": {"content":
+                    "```tool_call\n{\"name\": \"read_file\", "
+                    "\"args\": {\"path\": \"a.py\"}}\n```"}}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 6}}
+
+        with patch.object(la, "_http_json", fake_http_json):
+            resp = self._text_provider().chat("SYS", [
+                {"role": "user", "content": "read a.py"},
+                {"role": "tool", "tool_call_id": "x", "name": "grep",
+                 "content": "earlier"}])
+        self.assertNotIn("tools", captured)
+        system = captured["messages"][0]["content"]
+        self.assertIn("tool_call", system)
+        self.assertIn("read_file(", system)
+        self.assertIn("[tool result: grep]",
+                      captured["messages"][-1]["content"])
+        self.assertEqual(resp["tool_calls"], [
+            {"id": "text-0", "name": "read_file", "args": {"path": "a.py"}}])
+        self.assertEqual(resp["text"], "")
+
+    def test_native_mode_unaffected(self):
+        captured = {}
+        block = ("```tool_call\n{\"name\": \"read_file\", "
+                 "\"args\": {}}\n```")
+
+        def fake_http_json(url, payload, headers, **kw):
+            captured.update(payload)
+            return {"choices": [{"message": {"content": block}}],
+                    "usage": {}}
+
+        with patch.object(la, "_http_json", fake_http_json):
+            resp = la.OpenAIProvider("k", "m").chat(
+                "SYS", [{"role": "user", "content": "hi"}])
+        self.assertIn("tools", captured)
+        self.assertEqual(captured["messages"][0]["content"], "SYS")
+        # A native model's text is never reinterpreted as calls.
+        self.assertEqual(resp["text"], block)
+        self.assertEqual(resp["tool_calls"], [])
+
+    def test_anthropic_and_gemini_text_mode_payloads(self):
+        captured = {}
+
+        def fake_http_json(url, payload, headers, **kw):
+            captured[url] = payload
+            if "anthropic" in url:
+                return {"content": [{"type": "text", "text":
+                        "```tool_call\n{\"name\": \"grep\", "
+                        "\"args\": {\"pattern\": \"x\"}}\n```"}],
+                        "usage": {}}
+            return {"candidates": [{"content": {"parts": [{"text":
+                    "```tool_call\n{\"name\": \"grep\", "
+                    "\"args\": {\"pattern\": \"x\"}}\n```"}]}}],
+                    "usageMetadata": {}}
+
+        anthropic = la.AnthropicProvider("k", "m")
+        anthropic.supports_native_tool_calls = False
+        gemini = la.GeminiProvider("k", "m")
+        gemini.supports_native_tool_calls = False
+        with patch.object(la, "_http_json", fake_http_json):
+            a = anthropic.chat("SYS", [{"role": "user", "content": "hi"}])
+            g = gemini.chat("SYS", [{"role": "user", "content": "hi"}])
+        for payload in captured.values():
+            self.assertNotIn("tools", payload)
+        self.assertEqual(a["tool_calls"][0]["name"], "grep")
+        self.assertEqual(g["tool_calls"][0]["name"], "grep")
+
+    def test_streaming_buffers_protocol_blocks(self):
+        events = [
+            {"choices": [{"delta": {"content": "Working.\n```tool_"}}]},
+            {"choices": [{"delta": {"content":
+                "call\n{\"name\": \"grep\", \"args\": "
+                "{\"pattern\": \"x\"}}\n```"}}]},
+        ]
+        chunks = []
+        with patch.object(la, "_http_sse", lambda *a, **kw: events):
+            resp = self._text_provider().chat_stream(
+                "SYS", [{"role": "user", "content": "hi"}], chunks.append)
+        self.assertEqual("".join(chunks), "Working.")
+        self.assertEqual(resp["text"], "Working.")
+        self.assertEqual(resp["tool_calls"][0]["name"], "grep")
+
+    def test_capability_flag_plumbing(self):
+        with patch.dict(os.environ, {"NEXVORA_TEXT_TOOL_CALLS": "1"},
+                        clear=False):
+            prov = la.make_provider("ollama")
+            self.assertFalse(prov.supports_native_tool_calls)
+            prov = la.make_provider("ollama", text_tool_calls=False)
+            self.assertTrue(prov.supports_native_tool_calls)
+        with patch.dict(os.environ, {}, clear=True):
+            prov = la.make_provider("ollama", text_tool_calls=True)
+            self.assertFalse(prov.supports_native_tool_calls)
+            prov = la.make_provider("ollama")
+            self.assertTrue(prov.supports_native_tool_calls)
+        _warnings, errors = la.validate_config_data(
+            {"text_tool_calls": "yes"}, "test")
+        self.assertTrue(any("text_tool_calls" in e for e in errors))
+        _warnings, errors = la.validate_config_data(
+            {"text_tool_calls": True}, "test")
+        self.assertEqual(errors, [])
+
+    def test_full_turn_against_fake_text_model(self):
+        # A scripted OpenAI-compatible endpoint whose model can only
+        # answer in text: first a tool_call block, then plain prose.
+        replies = [
+            "Writing the file.\n```tool_call\n"
+            "{\"name\": \"write_file\", \"args\": "
+            "{\"path\": \"hello.txt\", \"content\": \"hello text\\n\"}}\n```",
+            "Done — hello.txt written.",
+        ]
+        payloads = []
+
+        def fake_http_json(url, payload, headers, **kw):
+            payloads.append(payload)
+            return {"choices": [{"message": {
+                "content": replies.pop(0)}}], "usage": {}}
+
+        messages = []
+        with patch.object(la, "_http_json", fake_http_json):
+            final = la.agent_turn(self._text_provider(), self.ctx,
+                                  messages, "write hello.txt")
+        self.assertEqual(final, "Done — hello.txt written.")
+        self.assertEqual(Path(self.tmp, "hello.txt").read_text(),
+                         "hello text\n")
+        self.assertEqual(len(payloads), 2)
+        for payload in payloads:
+            self.assertNotIn("tools", payload)
+        # Second request carries the result back in text form.
+        rendered = json.dumps(payloads[1]["messages"])
+        self.assertIn("[tool result: write_file]", rendered)
+        self.assertIn("tool_call", rendered)
+
+    def test_malformed_block_reasks_then_recovers(self):
+        replies = [
+            "```tool_call\n{\"name\": \"write_file\", \"args\": {bad}}\n```",
+            "```tool_call\n{\"name\": \"write_file\", \"args\": "
+            "{\"path\": \"x.txt\", \"content\": \"ok\"}}\n```",
+            "Done.",
+        ]
+
+        def fake_http_json(url, payload, headers, **kw):
+            return {"choices": [{"message": {
+                "content": replies.pop(0)}}], "usage": {}}
+
+        messages = []
+        with patch.object(la, "_http_json", fake_http_json):
+            final = la.agent_turn(self._text_provider(), self.ctx,
+                                  messages, "write x.txt")
+        self.assertEqual(final, "Done.")
+        self.assertEqual(Path(self.tmp, "x.txt").read_text(), "ok")
+        self.assertEqual(self.ctx.last_turn_requeries, 1)
+        results = [m["content"] for m in messages if m["role"] == "tool"]
+        self.assertTrue(any("malformed tool call for write_file" in r
+                            for r in results), results)
+
+
 class TestGemini(unittest.TestCase):
     def setUp(self):
         self.p = la.GeminiProvider("test-key", "gemini-3-flash-preview")
@@ -6212,7 +6610,9 @@ class TestPromptCaching(unittest.TestCase):
             la.agent_turn(provider, ctx, [], "hi", system="sys",
                           stats=stats)
             line = " ".join(shown)
-            self.assertIn("[tokens: 100 in (80 cached) / 5 out]", line)
+            self.assertIn("[tokens: 100 in (80 cached) / 5 out"
+                          " \u00b7 est. cost unknown (some usage unpriced)]",
+                          line)
             self.assertEqual(stats["usage"], {"input": 100, "output": 5,
                                               "cached_input": 80})
             self.assertEqual(ctx.usage_cached_input, 80)
@@ -6226,7 +6626,8 @@ class TestPromptCaching(unittest.TestCase):
                 [{"text": "done",
                   "usage": {"input": 100, "output": 5}}])
             la.agent_turn(provider2, ctx2, [], "hi", system="sys")
-            self.assertIn("[tokens: 100 in / 5 out]", " ".join(shown))
+            self.assertIn("[tokens: 100 in / 5 out \u00b7 est. cost unknown"
+                          " (some usage unpriced)]", " ".join(shown))
             self.assertNotIn("cached", " ".join(shown))
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
@@ -9422,6 +9823,161 @@ class TestGitInfo(unittest.TestCase):
         self.assertIn("git_info", la.READ_ONLY_TOOLS)
 
 
+class TestReadPdf(unittest.TestCase):
+    # read_pdf tool (issue #317): text out of a local PDF with the
+    # standard library only; what it cannot read is said, not guessed.
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ctx = la.Context(self.root, auto_yes=True, print_fn=lambda s: None)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    @staticmethod
+    def build_pdf(pages, fonts=None, trailer_extra=b""):
+        """A small PDF from raw syntax: one Flate content stream per page.
+
+        `pages` holds each page's content stream; `fonts` maps a font
+        resource name to its dictionary body (a ToUnicode CMap may
+        follow it as the next object, referenced as `{cmap}`).
+        """
+        objects = []
+
+        def add(body):
+            objects.append(body)
+            return len(objects)
+
+        font_refs = {}
+        for name, (font, cmap) in (fonts or {}).items():
+            num = add(None)
+            if cmap is not None:
+                data = zlib.compress(cmap)
+                cmap_num = add(b"<< /Length %d /Filter /FlateDecode >>\nstream\n"
+                               % len(data) + data + b"\nendstream")
+                font = font.replace(b"{cmap}", b"%d 0 R" % cmap_num)
+            objects[num - 1] = font
+            font_refs[name] = num
+        font_dict = b" ".join(b"/%s %d 0 R" % (n.encode(), num)
+                              for n, num in font_refs.items())
+        pages_num = add(None)
+        kids = []
+        for content in pages:
+            data = zlib.compress(content)
+            stream = add(b"<< /Length %d /Filter /FlateDecode >>\nstream\n"
+                         % len(data) + data + b"\nendstream")
+            kids.append(add(b"<< /Type /Page /Parent %d 0 R /Contents %d 0 R >>"
+                            % (pages_num, stream)))
+        objects[pages_num - 1] = (
+            b"<< /Type /Pages /Resources << /Font << %s >> >> /Kids [%s] "
+            b"/Count %d >>" % (font_dict, b" ".join(b"%d 0 R" % k for k in kids),
+                               len(kids)))
+        root = add(b"<< /Type /Catalog /Pages %d 0 R >>" % pages_num)
+        out = bytearray(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n")
+        offsets = []
+        for i, body in enumerate(objects, 1):
+            offsets.append(len(out))
+            out += b"%d 0 obj\n" % i + body + b"\nendobj\n"
+        xref = len(out)
+        out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
+        for off in offsets:
+            out += b"%010d 00000 n \n" % off
+        out += (b"trailer\n<< /Size %d /Root %d 0 R %s>>\nstartxref\n%d\n%%%%EOF\n"
+                % (len(objects) + 1, root, trailer_extra, xref))
+        return bytes(out)
+
+    HELVETICA = (b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica "
+                 b"/Encoding /WinAnsiEncoding >>", None)
+
+    def write(self, name, data):
+        (self.root / name).write_bytes(data)
+
+    def test_extracts_known_text_page_by_page(self):
+        self.write("spec.pdf", self.build_pdf(
+            [b"BT /F1 12 Tf 72 720 Td (Invoice \\(draft\\) n\\351 42) Tj "
+             b"0 -14 Td [(Total) -300 (due)] TJ ET",
+             b"BT /F1 12 Tf 72 720 Td (Second page) Tj ET"],
+            {"F1": self.HELVETICA}))
+        out = la.run_tool(self.ctx, "read_pdf", {"path": "spec.pdf"})
+        self.assertIn("spec.pdf: 2 page(s)", out)
+        self.assertIn("--- page 1 ---\nInvoice (draft) n\u00e9 42\nTotal due", out)
+        self.assertIn("--- page 2 ---\nSecond page", out)
+        out = la.run_tool(self.ctx, "read_pdf", {"path": "spec.pdf",
+                                                 "start_page": 2})
+        self.assertIn("showing pages 2-2", out)
+        self.assertNotIn("Invoice", out)
+        out = la.run_tool(self.ctx, "read_pdf", {"path": "spec.pdf",
+                                                 "start_page": 3})
+        self.assertIn("past the last page (2)", out)
+
+    def test_two_byte_font_is_read_through_its_tounicode_cmap(self):
+        cmap = (b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n"
+                b"1 begincodespacerange <0000> <FFFF> endcodespacerange\n"
+                b"2 beginbfchar <0003> <0020> <0010> <00E9> endbfchar\n"
+                b"1 beginbfrange <0024> <0026> <0043> endbfrange\n"
+                b"endcmap CMapName currentdict /CMap defineresource pop end end")
+        font = (b"<< /Type /Font /Subtype /Type0 /BaseFont /ABCDEF+Sans "
+                b"/Encoding /Identity-H /ToUnicode {cmap} >>", cmap)
+        self.write("cid.pdf", self.build_pdf(
+            [b"BT /F2 10 Tf 1 0 0 1 72 720 Tm <0024002500260003002400100026> Tj ET"],
+            {"F2": font}))
+        out = la.run_tool(self.ctx, "read_pdf", {"path": "cid.pdf"})
+        self.assertIn("CDE C\u00e9E", out)
+
+    def test_two_byte_font_without_mapping_is_reported_not_guessed(self):
+        font = (b"<< /Type /Font /Subtype /Type0 /BaseFont /ABCDEF+Sans "
+                b"/Encoding /Identity-H >>", None)
+        self.write("nomap.pdf", self.build_pdf(
+            [b"BT /F2 10 Tf 72 720 Td <00240025> Tj ET"], {"F2": font}))
+        out = la.run_tool(self.ctx, "read_pdf", {"path": "nomap.pdf"})
+        self.assertIn("no extractable text", out)
+        self.assertIn("no Unicode mapping", out)
+        self.assertNotIn("\x00", out)
+
+    def test_page_without_text_says_so(self):
+        self.write("scan.pdf", self.build_pdf([b"q 100 0 0 100 0 0 cm Q"]))
+        out = la.run_tool(self.ctx, "read_pdf", {"path": "scan.pdf"})
+        self.assertIn("no extractable text", out)
+        self.assertIn("scanned images", out)
+
+    def test_encrypted_garbage_and_non_pdf_give_clear_errors(self):
+        self.write("locked.pdf", self.build_pdf(
+            [b"BT /F1 12 Tf (x) Tj ET"], {"F1": self.HELVETICA},
+            trailer_extra=b"/Encrypt << /Filter /Standard /V 2 >> "))
+        out = la.run_tool(self.ctx, "read_pdf", {"path": "locked.pdf"})
+        self.assertIn("encrypted", out)
+        self.write("junk.pdf", b"%PDF-1.4\n" + bytes(range(256)) * 40)
+        out = la.run_tool(self.ctx, "read_pdf", {"path": "junk.pdf"})
+        self.assertIn("no pages found", out)
+        self.assertNotIn("Traceback", out)
+        self.write("notes.pdf", b"just some text")
+        out = la.run_tool(self.ctx, "read_pdf", {"path": "notes.pdf"})
+        self.assertIn("not a PDF file", out)
+        damaged = self.build_pdf([b"BT /F1 12 Tf (x) Tj ET"],
+                                 {"F1": self.HELVETICA})
+        damaged = damaged.replace(b"/FlateDecode", b"/LZWDecode")
+        self.write("lzw.pdf", damaged)
+        out = la.run_tool(self.ctx, "read_pdf", {"path": "lzw.pdf"})
+        self.assertIn("/LZWDecode is not supported", out)
+
+    def test_path_outside_the_project_root_is_refused(self):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        target = Path(outside.name) / "secret.pdf"
+        target.write_bytes(self.build_pdf([b"BT /F1 12 Tf (secret) Tj ET"],
+                                          {"F1": self.HELVETICA}))
+        out = la.run_tool(self.ctx, "read_pdf", {"path": str(target)})
+        self.assertIn("escapes the project root", out)
+        self.assertNotIn("secret)", out)
+        self.assertIn("read_pdf", la.READ_ONLY_TOOLS)
+
+    def test_read_file_points_at_read_pdf(self):
+        self.write("doc.pdf", self.build_pdf([b"BT /F1 12 Tf (x) Tj ET"],
+                                             {"F1": self.HELVETICA}))
+        out = la.run_tool(self.ctx, "read_file", {"path": "doc.pdf"})
+        self.assertIn("Use read_pdf", out)
+
+
 class TestReadmeToolsTable(unittest.TestCase):
     # README "Tools" table is the user-facing copy of TOOL_SPECS; if a
     # tool is added or renamed in code, this test fails until the table
@@ -9434,18 +9990,19 @@ class TestReadmeToolsTable(unittest.TestCase):
 
 
 class TestReadmeSelftestCount(unittest.TestCase):
-    # README advertises how many tests the selftest has; adding a test
-    # must update that number (issue #215).
-    def test_readme_count_matches_suite(self):
+    # The README must NOT pin a selftest count: every PR adding a
+    # test used to edit that same line (and the guard test forced
+    # it), so every merge conflicted with every other open PR.
+    # The suite size is whatever unittest reports; nobody edits a
+    # shared number to keep it true.
+    def test_readme_does_not_pin_suite_count(self):
         text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         block = text[text.index("## Development"):
                      text.index("### Continuous integration")]
-        match = re.search(r"# (\d+) tests", block)
-        self.assertIsNotNone(match, "README has no selftest count")
-        source = (REPO_ROOT / "tests" / "selftest.py").read_text(
-            encoding="utf-8")
-        count = len(re.findall(r"^    def test_", source, re.MULTILINE))
-        self.assertEqual(int(match.group(1)), count)
+        self.assertIsNone(
+            re.search(r"# \d+ tests", block),
+            "README pins a selftest count again; remove the number "
+            "instead of updating it (see CONTRIBUTING.md)")
 
 
 class TestCiWorkflow(unittest.TestCase):
@@ -10389,7 +10946,8 @@ class TestStructuredStopReasons(unittest.TestCase):
     def test_stop_reasons_are_exactly_the_enumerated_set(self):
         self.assertEqual(la.STOP_REASONS, frozenset({
             "completed", "step_cap", "provider_error", "interrupted",
-            "malformed_call", "budget_cap", "token_limit"}))
+            "malformed_call", "budget_cap", "token_limit",
+            "loop_detected"}))
         with self.assertRaises(ValueError):
             la.TurnResult("x", stop_reason="error")
 
@@ -11093,7 +11651,8 @@ class TestSessionTokenBudget(unittest.TestCase):
              "usage": {"input": 10, "output": 5}},
         ])
         la.agent_turn(provider, self.ctx, [], "go")
-        self.assertIn("[tokens: 10 in / 5 out]", self.printed)
+        self.assertIn("[tokens: 10 in / 5 out \u00b7 est. cost unknown"
+                      " (some usage unpriced)]", self.printed)
         self.assertNotIn("token budget", "\n".join(self.printed))
 
     def test_token_limit_exit_code_3_and_json(self):
@@ -11215,6 +11774,366 @@ class TestSessionTokenBudget(unittest.TestCase):
         self.assertEqual(provider.calls, 2)
 
 
+class _EditThenFailProvider:
+    """Scripted provider: reads, edits, then dies like a provider
+    outage on the next call (fixes #80)."""
+    name = "mock"
+    model = "mock-1"
+
+    def chat(self, system, messages):
+        calls = sum(1 for m in messages if m.get("role") == "assistant")
+        if calls == 0:
+            return {"text": "", "tool_calls": [
+                call("c1", "read_file", {"path": "hello.txt"})]}
+        if calls == 1:
+            return {"text": "", "tool_calls": [
+                call("c2", "write_file",
+                     {"path": "hello.txt", "content": "changed\n"})]}
+        raise la.ProviderError("unavailable", "provider down")
+
+
+class _EditThenInterruptProvider:
+    """Scripted provider: reads, edits, then raises KeyboardInterrupt
+    like a Ctrl-C mid-turn (fixes #80)."""
+    name = "mock"
+    model = "mock-1"
+
+    def chat(self, system, messages):
+        calls = sum(1 for m in messages if m.get("role") == "assistant")
+        if calls == 0:
+            return {"text": "", "tool_calls": [
+                call("c1", "read_file", {"path": "hello.txt"})]}
+        if calls == 1:
+            return {"text": "", "tool_calls": [
+                call("c2", "write_file",
+                     {"path": "hello.txt", "content": "changed\n"})]}
+        raise KeyboardInterrupt
+
+
+class TestRunReport(unittest.TestCase):
+    # Issue #80: partial-work preservation — on any abnormal
+    # termination Hukix writes a run report (task, stop reason, files
+    # changed with diff summary, last known todo state) next to the
+    # session, and the next resume surfaces it. Normal completions
+    # write no failure report.
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        (self.root / "hello.txt").write_text("hello\n", encoding="utf-8")
+        self._old_home = os.environ.get("HOME")
+        os.environ["HOME"] = self.tmp.name
+
+    def tearDown(self):
+        if self._old_home is not None:
+            os.environ["HOME"] = self._old_home
+        else:
+            os.environ.pop("HOME", None)
+        self.tmp.cleanup()
+
+    def _run_main(self, provider, argv):
+        with patch.object(la, "make_provider", return_value=provider):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = la.main(["--cwd", str(self.root)] + argv)
+        return rc, out.getvalue(), err.getvalue()
+
+    def _report_path(self):
+        return Path(self.tmp.name) / ".hukix" / "sessions" / "last.run-report.json"
+
+    def _report(self):
+        return json.loads(self._report_path().read_text(encoding="utf-8"))
+
+    def _edit_script(self, extra_steps):
+        """Read, edit hello.txt, set a todo, then `extra_steps`."""
+        steps = [
+            {"text": "", "tool_calls": [
+                call("c1", "read_file", {"path": "hello.txt"})]},
+            {"text": "", "tool_calls": [
+                call("c2", "write_file",
+                     {"path": "hello.txt", "content": "changed\n"})]},
+            {"text": "", "tool_calls": [
+                call("c3", "todo_write", {"items": [
+                    {"text": "finish the thing",
+                     "status": "in_progress"}]})]},
+        ]
+        return steps + extra_steps
+
+    def test_step_cap_writes_report(self):
+        # Three different kills, first way: the step cap.
+        looping = {"text": "", "tool_calls": [
+            call("cx", "read_file", {"path": "hello.txt"})]}
+        provider = ScriptedProvider(self._edit_script([looping, looping]))
+        provider.model = "mock-1"
+        rc, _out, _err = self._run_main(
+            provider, ["--max-steps", "5", "rewrite the thing"])
+        self.assertEqual(rc, 3)
+        report = self._report()
+        self.assertEqual(report["stop_reason"], "step_cap")
+        self.assertIn("rewrite the thing", report["task"])
+        self.assertEqual(report["session"], "last")
+        files = report["files_changed"]
+        self.assertEqual(len(files), 1)
+        self.assertEqual(files[0]["path"], "hello.txt")
+        self.assertEqual(files[0]["change"], "modified")
+        self.assertEqual((files[0]["lines_added"],
+                          files[0]["lines_removed"]), (1, 1))
+        self.assertIn("-hello", files[0]["diff"])
+        self.assertIn("+changed", files[0]["diff"])
+        self.assertEqual(report["todos"], [
+            {"text": "finish the thing", "status": "in_progress"}])
+        # The transcript survives too: resume has the turn to pick up.
+        data = la.load_session_data("last")
+        self.assertIsNotNone(data)
+        self.assertTrue(any(m.get("role") == "user"
+                            and "rewrite the thing" in str(m.get("content"))
+                            for m in data["messages"]))
+
+    def test_provider_error_writes_report(self):
+        # Second way: the provider dies mid-turn (outage).
+        rc, _out, err = self._run_main(_EditThenFailProvider(),
+                                       ["rewrite the thing"])
+        self.assertEqual(rc, 1)
+        self.assertIn("provider down", err)
+        report = self._report()
+        self.assertEqual(report["stop_reason"], "provider_error")
+        self.assertIn("provider down", report["detail"])
+        self.assertIn("rewrite the thing", report["task"])
+        self.assertEqual(report["files_changed"][0]["path"], "hello.txt")
+        self.assertIn("+changed", report["files_changed"][0]["diff"])
+        self.assertIsNotNone(la.load_session_data("last"))
+
+    def test_interrupt_writes_report(self):
+        # Third way: Ctrl-C mid-turn.
+        rc, _out, err = self._run_main(_EditThenInterruptProvider(),
+                                       ["rewrite the thing"])
+        self.assertEqual(rc, 130)
+        self.assertIn("(interrupted)", err)
+        report = self._report()
+        self.assertEqual(report["stop_reason"], "interrupted")
+        self.assertEqual(report["files_changed"][0]["change"], "modified")
+        self.assertIsNotNone(la.load_session_data("last"))
+
+    def test_malformed_call_writes_report(self):
+        # A fourth kill: the model keeps emitting malformed calls.
+        # (_GarbageThenValidProvider takes a list of tool-call lists.)
+        script = [
+            [call("c1", "read_file", {"path": "hello.txt"})],
+            [call("c2", "write_file",
+                  {"path": "hello.txt", "content": "changed\n"})],
+            [call("c3", "todo_write", {"items": [
+                {"text": "finish the thing", "status": "in_progress"}]})],
+            [_garbage_call("g1")],
+            [_garbage_call("g2")],
+            [_garbage_call("g3")],
+        ]
+        rc, _out, _err = self._run_main(_GarbageThenValidProvider(script),
+                                        ["rewrite the thing"])
+        self.assertEqual(rc, 1)
+        report = self._report()
+        self.assertEqual(report["stop_reason"], "malformed_call")
+        self.assertEqual(report["files_changed"][0]["path"], "hello.txt")
+
+    def test_normal_completion_writes_no_report_and_clears_stale(self):
+        rc, _out, _err = self._run_main(_CompletingProvider(), ["do it"])
+        self.assertEqual(rc, 0)
+        self.assertFalse(self._report_path().exists())
+        # A stale report from an earlier abnormal run is cleared.
+        la.save_run_report("last", {"version": 1, "stop_reason": "step_cap",
+                                    "task": "old", "files_changed": [],
+                                    "todos": []})
+        self.assertTrue(self._report_path().exists())
+        rc, _out, _err = self._run_main(_CompletingProvider(), ["do it"])
+        self.assertEqual(rc, 0)
+        self.assertFalse(self._report_path().exists())
+
+    def test_json_mode_reports_path_on_failure(self):
+        looping = {"text": "", "tool_calls": [
+            call("cx", "read_file", {"path": "hello.txt"})]}
+        provider = ScriptedProvider(self._edit_script([looping, looping]))
+        provider.model = "mock-1"
+        rc, out, _err = self._run_main(
+            provider, ["--json", "--max-steps", "5", "rewrite the thing"])
+        self.assertEqual(rc, 3)
+        data = json.loads(out)
+        self.assertEqual(data["outcome"], "step_cap")
+        self.assertTrue(str(data["run_report"]).endswith(
+            "last.run-report.json"))
+
+    def test_json_mode_reports_null_on_success(self):
+        rc, out, _err = self._run_main(_CompletingProvider(),
+                                       ["--json", "do it"])
+        self.assertEqual(rc, 0)
+        self.assertIsNone(json.loads(out)["run_report"])
+
+    def test_resume_surfaces_report(self):
+        looping = {"text": "", "tool_calls": [
+            call("cx", "read_file", {"path": "hello.txt"})]}
+        provider = ScriptedProvider(self._edit_script([looping, looping]))
+        provider.model = "mock-1"
+        rc, _out, _err = self._run_main(
+            provider, ["--max-steps", "5", "rewrite the thing"])
+        self.assertEqual(rc, 3)
+        rc, out, _err = self._run_main(_CompletingProvider(),
+                                       ["--resume", "last", "finish it"])
+        self.assertEqual(rc, 0)
+        self.assertIn("Last run ended abnormally (step_cap)", out)
+        self.assertIn("run report available", out)
+        self.assertIn("Task: rewrite the thing", out)
+        self.assertIn("Files changed: hello.txt (modified)", out)
+        self.assertIn("Still to do: finish the thing [in_progress]", out)
+        # The completing run cleared the report afterwards.
+        self.assertFalse(self._report_path().exists())
+
+    def test_repl_resume_surfaces_report(self):
+        la.save_session("last", [{"role": "user", "content": "hi"}],
+                        root=self.root)
+        la.save_run_report("last", {"version": 1,
+                                    "stop_reason": "provider_error",
+                                    "task": "rewrite the thing",
+                                    "files_changed": [
+                                        {"path": "hello.txt",
+                                         "change": "modified"}],
+                                    "todos": []})
+        ctx = la.Context(self.tmp.name, auto_yes=True,
+                         print_fn=lambda *a: None)
+        ctx.skills = {}
+        session = la.ReplSession(_CompletingProvider(), ctx, [],
+                                 la.build_system_prompt(ctx), {}, 40)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            result = la.handle_repl_command("/resume last", session)
+        self.assertTrue(result)
+        self.assertIn("Last run ended abnormally (provider_error)",
+                      out.getvalue())
+        self.assertIn("run report available", out.getvalue())
+
+    def test_build_report_diff_variants(self):
+        ctx = la.Context(self.tmp.name, auto_yes=True,
+                         require_prior_read=False,
+                         print_fn=lambda *a: None)
+        la.tool_write_file(ctx, "new.txt", "fresh\n")
+        (self.root / "gone.txt").write_text("bye\n", encoding="utf-8")
+        la.tool_read_file(ctx, "gone.txt")
+        la.tool_delete_file(ctx, "gone.txt")
+        la.tool_write_file(ctx, "hello.txt", "changed\n")
+        ctx.todos = [{"text": "done thing", "status": "done"},
+                     {"text": "open thing", "status": "pending"}]
+        report = la.build_run_report(ctx, "do the work", "step_cap")
+        by_path = {f["path"]: f for f in report["files_changed"]}
+        self.assertEqual(by_path["new.txt"]["change"], "created")
+        self.assertIn("+fresh", by_path["new.txt"]["diff"])
+        self.assertEqual(by_path["gone.txt"]["change"], "deleted")
+        self.assertIn("-bye", by_path["gone.txt"]["diff"])
+        self.assertEqual(by_path["hello.txt"]["change"], "modified")
+        self.assertEqual(report["todos"][1]["status"], "pending")
+        # Binary content never lands in a diff.
+        change, _a, _r, diff = la._run_report_diff(b"\x00\x01", b"\x00\x02",
+                                                   "x.bin")
+        self.assertEqual(change, "modified")
+        self.assertIn("binary file", diff)
+
+    def test_provisional_report_covers_unobserved_kill(self):
+        ctx = la.Context(self.tmp.name, auto_yes=True,
+                         print_fn=lambda *a: None)
+        ctx.session_name = "last"
+        path = la.begin_run_report(ctx, "last", "half-done work")
+        self.assertIsNotNone(path)
+        report = self._report()
+        self.assertEqual(report["stop_reason"], "in_progress")
+        self.assertIn("half-done work", report["task"])
+        # ... and a normal finish replaces it with nothing.
+        self.assertIsNone(la.finalise_run_report(
+            ctx, "last", "half-done work", "completed"))
+        self.assertFalse(self._report_path().exists())
+
+    def test_report_redacts_secrets(self):
+        secret = "REPORT-TEST-SECRET-12345"
+        with patch.dict(os.environ, {"REPORT_TEST_API_KEY": secret}):
+            ctx = la.Context(self.tmp.name, auto_yes=True,
+                             print_fn=lambda *a: None)
+            la.save_run_report("last", la.build_run_report(
+                ctx, "use key %s please" % secret, "step_cap"))
+        text = self._report_path().read_text(encoding="utf-8")
+        self.assertNotIn(secret, text)
+        self.assertIn("[redacted]", text)
+
+    def test_missing_or_corrupt_report_is_none(self):
+        self.assertIsNone(la.load_run_report("last"))
+        self._report_path().parent.mkdir(parents=True, exist_ok=True)
+        self._report_path().write_text("{not json", encoding="utf-8")
+        self.assertIsNone(la.load_run_report("last"))
+
+    @unittest.skipUnless(hasattr(signal, "SIGKILL"),
+                         "SIGKILL is Unix-only")
+    def test_sigkill_leaves_provisional_report(self):
+        # The kill no handler can observe: a real subprocess run is
+        # SIGKILLed mid-turn (after its edit) and the provisional
+        # report — refreshed after every tool step — still holds the
+        # task, the edit and its diff.
+        driver = self.root / "driver.py"
+        driver.write_text(
+            "import sys, time\n"
+            "sys.path.insert(0, %r)\n"
+            "import hukix as la\n"
+            "class SlowProvider:\n"
+            "    name = 'mock'\n"
+            "    model = 'mock-1'\n"
+            "    def __init__(self):\n"
+            "        self.calls = 0\n"
+            "    def chat(self, system, messages):\n"
+            "        self.calls += 1\n"
+            "        if self.calls == 1:\n"
+            "            return {'text': '', 'tool_calls': ["
+            "                {'id': 'c1', 'name': 'read_file',\n"
+            "                 'args': {'path': 'hello.txt'}}]}\n"
+            "        if self.calls == 2:\n"
+            "            return {'text': '', 'tool_calls': ["
+            "                {'id': 'c2', 'name': 'write_file',\n"
+            "                 'args': {'path': 'hello.txt',\n"
+            "                        'content': 'changed\\n'}}]}\n"
+            "        time.sleep(30)\n"
+            "        return {'text': 'done', 'tool_calls': []}\n"
+            "la.make_provider = lambda *a, **k: SlowProvider()\n"
+            "sys.exit(la.main(['--cwd', %r, '--max-steps', '40',\n"
+            "                  'rewrite the thing']))\n"
+            % (str(REPO_ROOT), str(self.root)), encoding="utf-8")
+        env = dict(os.environ, HOME=self.tmp.name)
+        proc = subprocess.Popen(
+            [sys.executable, str(driver)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env=env)
+        try:
+            # Wait until the edit has landed in the provisional report,
+            # then kill mid-turn; fail loudly if the run never got there.
+            deadline = time.time() + 15
+            while time.time() < deadline:
+                if self._report_path().is_file():
+                    try:
+                        report = self._report()
+                    except (OSError, ValueError):
+                        report = {}
+                    if any(f.get("path") == "hello.txt"
+                           for f in report.get("files_changed") or []):
+                        break
+                time.sleep(0.2)
+            else:
+                self.fail("driver never reached the edit")
+            proc.send_signal(signal.SIGKILL)
+            proc.wait(timeout=10)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)
+            proc.stdout.close()
+            proc.stderr.close()
+        self.assertEqual(proc.returncode, -signal.SIGKILL)
+        report = self._report()
+        self.assertEqual(report["stop_reason"], "in_progress")
+        self.assertIn("rewrite the thing", report["task"])
+        self.assertEqual(report["files_changed"][0]["path"], "hello.txt")
+        self.assertIn("+changed", report["files_changed"][0]["diff"])
+
 class _GarbageThenValidProvider:
     """Scripted provider: each step is a list of tool calls. Records the
     messages it was sent so tests can check the correction it received."""
@@ -11288,6 +12207,188 @@ class TestMalformedToolCallRequery(unittest.TestCase):
         self.assertEqual(ctx.last_turn_requeries, la.MAX_REQUERIES)
         self.assertEqual(len(provider.seen), 3)
 
+
+
+class TestLoopDetection(unittest.TestCase):
+    """Loop detection (fixes #7): identical (tool, arguments) calls are
+    counted per run; the 3rd repeat carries a corrective observation,
+    the 5th stops the run, and sub-agent runs count independently."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        (self.root / "hello.txt").write_text("hi there\n", encoding="utf-8")
+        (self.root / "other.txt").write_text("other\n", encoding="utf-8")
+        self.printed = []
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=self.printed.append)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _tool_results(self, messages):
+        return [m["content"] for m in messages if m["role"] == "tool"]
+
+    def test_warning_injected_at_third_repeat(self):
+        # key order varies between repeats: canonicalisation must still
+        # recognise them as the identical call
+        script = [
+            {"text": "", "tool_calls": [
+                call("c1", "grep", {"pattern": "hi", "path": "."})]},
+            {"text": "", "tool_calls": [
+                call("c2", "grep", {"path": ".", "pattern": "hi"})]},
+            {"text": "", "tool_calls": [
+                call("c3", "grep", {"pattern": "hi", "path": "."})]},
+            {"text": "changing approach, done", "tool_calls": []},
+        ]
+        provider = ScriptedProvider(script)
+        messages = []
+        final = la.agent_turn(provider, self.ctx, messages, "search it")
+        results = self._tool_results(messages)
+        self.assertEqual(len(results), 3)
+        self.assertNotIn("loop detected", results[0])
+        self.assertNotIn("loop detected", results[1])
+        # the 3rd repeat still executed, and its result — the message
+        # the model reads next — carries the corrective observation
+        self.assertIn("hello.txt", results[2])
+        self.assertIn("loop detected", results[2])
+        self.assertIn("change approach", results[2])
+        self.assertEqual(final, "changing approach, done")
+        self.assertEqual(self.ctx.last_turn_outcome, "completed")
+
+    def test_run_stops_at_fifth_repeat(self):
+        step = {"text": "", "tool_calls": [
+            call("c", "read_file", {"path": "hello.txt"})]}
+        provider = ScriptedProvider([dict(step) for _ in range(10)])
+        messages = []
+        final = la.agent_turn(provider, self.ctx, messages, "read it",
+                              max_steps=40)
+        # stopped by loop detection, not by the step cap: the model was
+        # asked exactly 5 times and the 5th call never executed
+        self.assertEqual(provider.calls, 5)
+        results = self._tool_results(messages)
+        self.assertEqual(len(results), 5)
+        self.assertIn("hi there", results[3])       # 4th still ran
+        self.assertIn("loop detected", results[3])  # ...with a warning
+        self.assertIn("not executed", results[4])
+        self.assertNotIn("hi there", results[4])
+        self.assertEqual(self.ctx.last_turn_outcome, "loop_detected")
+        self.assertIn("stopped: loop detected", final)
+        self.assertTrue(any("stopped: loop detected" in line
+                            for line in self.printed))
+
+    def test_batch_crossing_stop_keeps_results_paired(self):
+        # six identical calls in ONE response: the first four execute,
+        # the 5th stops the run, and the 6th still gets a paired
+        # not-executed result — no orphan tool call in the transcript
+        provider = ScriptedProvider([{"text": "", "tool_calls": [
+            call("c%d" % i, "read_file", {"path": "hello.txt"})
+            for i in range(6)]}])
+        messages = []
+        la.agent_turn(provider, self.ctx, messages, "read it six times")
+        self.assertEqual(provider.calls, 1)
+        results = self._tool_results(messages)
+        self.assertEqual(len(results), 6)
+        self.assertIn("hi there", results[3])
+        self.assertIn("not executed", results[4])
+        self.assertIn("not executed", results[5])
+        self.assertEqual(self.ctx.last_turn_outcome, "loop_detected")
+
+    def test_distinct_calls_do_not_trigger(self):
+        # same tool with different arguments, and a different tool with
+        # the same arguments, are different signatures — none of these
+        # six calls is a repeat, so no warning and no stop
+        script = [
+            {"text": "", "tool_calls": [call("c1", "read_file",
+                                             {"path": "hello.txt"})]},
+            {"text": "", "tool_calls": [call("c2", "read_file",
+                                             {"path": "other.txt"})]},
+            {"text": "", "tool_calls": [call("c3", "grep",
+                                             {"pattern": "hi"})]},
+            {"text": "", "tool_calls": [call("c4", "grep",
+                                             {"pattern": "other"})]},
+            {"text": "", "tool_calls": [call("c5", "list_files",
+                                             {"path": "."})]},
+            {"text": "", "tool_calls": [call("c6", "read_file",
+                                             {"path": "hello.txt",
+                                              "offset": 1})]},
+            {"text": "all distinct, done", "tool_calls": []},
+        ]
+        provider = ScriptedProvider(script)
+        messages = []
+        final = la.agent_turn(provider, self.ctx, messages, "look around")
+        self.assertEqual(final, "all distinct, done")
+        self.assertEqual(self.ctx.last_turn_outcome, "completed")
+        for result in self._tool_results(messages):
+            self.assertNotIn("loop detected", result)
+
+    def test_interleaved_calls_still_accumulate(self):
+        # counts are per run and are not reset by different calls in
+        # between: A/B/A/B/A warns on the 3rd A
+        a = lambda cid: {"text": "", "tool_calls": [
+            call(cid, "read_file", {"path": "hello.txt"})]}
+        b = lambda cid: {"text": "", "tool_calls": [
+            call(cid, "read_file", {"path": "other.txt"})]}
+        provider = ScriptedProvider(
+            [a("c1"), b("c2"), a("c3"), b("c4"), a("c5"),
+             {"text": "done", "tool_calls": []}])
+        messages = []
+        la.agent_turn(provider, self.ctx, messages, "alternate")
+        results = self._tool_results(messages)
+        self.assertNotIn("loop detected", results[2])  # 2nd A
+        self.assertIn("loop detected", results[4])     # 3rd A
+        self.assertEqual(self.ctx.last_turn_outcome, "completed")
+
+    def test_signature_canonicalisation(self):
+        sig = la._tool_call_signature
+        # dict ordering does not matter, at any depth
+        self.assertEqual(sig("t", {"a": 1, "b": {"x": 1, "y": 2}}),
+                         sig("t", {"b": {"y": 2, "x": 1}, "a": 1}))
+        # tool name and argument values/types do matter
+        self.assertNotEqual(sig("t", {"a": 1}), sig("u", {"a": 1}))
+        self.assertNotEqual(sig("t", {"a": 1}), sig("t", {"a": "1"}))
+        self.assertNotEqual(sig("t", {"a": 1}), sig("t", {"a": True}))
+        self.assertNotEqual(sig("t", {"a": 1}), sig("t", {"a": 1.0}))
+        # non-JSON values canonicalise safely instead of raising
+        self.assertEqual(sig("t", {"a": (1, 2)}), sig("t", {"a": [1, 2]}))
+        self.assertEqual(sig("t", {"a": {1, 2}}), sig("t", {"a": {2, 1}}))
+        self.assertEqual(sig("t", {"a": b"x"}), sig("t", {"a": b"x"}))
+        self.assertEqual(sig("t", {"a": float("nan")}),
+                         sig("t", {"a": float("nan")}))
+        cyclic = {}
+        cyclic["self"] = cyclic
+        self.assertEqual(sig("t", cyclic), sig("t", cyclic))
+
+    def test_sub_agent_counters_are_independent(self):
+        # Each child repeats the identical read 4 times (warning at its
+        # 3rd, but no stop) and then answers. The parent spawns the
+        # identical sub-task twice. If counters were shared with the
+        # parent or across children, the second child's reads would
+        # reach the stop threshold and it would never produce its
+        # summary; with per-run counters both children finish.
+        def child_script():
+            steps = [{"text": "", "tool_calls": [
+                call("k%d" % i, "read_file", {"path": "hello.txt"})]}
+                for i in range(4)]
+            steps.append({"text": "child summary", "tool_calls": []})
+            return steps
+
+        spawn = {"text": "", "tool_calls": [
+            call("s", "spawn_agent", {"task": "read hello"})]}
+        script = ([dict(spawn)] + child_script()
+                  + [dict(spawn)] + child_script()
+                  + [{"text": "parent done", "tool_calls": []}])
+        provider = ScriptedProvider(script)
+        messages = []
+        final = la.agent_turn(provider, self.ctx, messages, "delegate twice")
+        self.assertEqual(final, "parent done")
+        self.assertEqual(self.ctx.last_turn_outcome, "completed")
+        results = self._tool_results(messages)
+        self.assertEqual(len(results), 2)
+        for result in results:
+            self.assertIn("[sub-agent result]", result)
+            self.assertIn("child summary", result)
+            self.assertNotIn("stopped: loop detected", result)
 
 
 class TestConversationCheckpoints(unittest.TestCase):
@@ -11446,6 +12547,89 @@ class TestConversationCheckpoints(unittest.TestCase):
         self.assertIn("next", out.getvalue())
         self.assertIn("Rewound to checkpoint", out.getvalue())
         self.assertEqual(messages, [{"role": "user", "content": "hello"}])
+
+    def test_undo_last_task_reverts_whole_task_and_steps_back(self):
+        # Issue #383: one call reverts every file change of the last
+        # task (edit + creation + delete), earlier tasks stay put, and
+        # a second call steps back one more task.
+        (self.root / "a.txt").write_text("v1", encoding="utf-8")
+        (self.root / "c.txt").write_text("keep", encoding="utf-8")
+        self.ctx.snapshot_conversation([], "first task")
+        la.run_tool(self.ctx, "read_file", {"path": "a.txt"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "a.txt", "content": "v2"})
+        self.ctx.snapshot_conversation([], "second task")
+        la.run_tool(self.ctx, "read_file", {"path": "a.txt"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "a.txt", "content": "v3"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "b.txt", "content": "new"})
+        la.run_tool(self.ctx, "delete_file", {"path": "c.txt"})
+        result = self.ctx.undo_last_task()
+        self.assertEqual(result["checkpoint"]["label"], "second task")
+        self.assertEqual(len(result["undone"]), 3)
+        self.assertEqual((self.root / "a.txt").read_text(encoding="utf-8"),
+                         "v2")
+        self.assertFalse((self.root / "b.txt").exists())
+        self.assertEqual((self.root / "c.txt").read_text(encoding="utf-8"),
+                         "keep")
+        result = self.ctx.undo_last_task()
+        self.assertEqual(result["checkpoint"]["label"], "first task")
+        self.assertEqual(len(result["undone"]), 1)
+        self.assertEqual((self.root / "a.txt").read_text(encoding="utf-8"),
+                         "v1")
+        self.assertEqual(self.ctx.checkpoints, [])
+
+    def test_undo_last_task_no_changes_and_no_task(self):
+        # Issue #383: no task yet, and a task that changed no files,
+        # both report cleanly and touch nothing; the no-change task is
+        # consumed so the next call reaches the task before it.
+        result = self.ctx.undo_last_task()
+        self.assertIsNone(result["checkpoint"])
+        self.assertEqual(result["undone"], [])
+        (self.root / "a.txt").write_text("v1", encoding="utf-8")
+        self.ctx.snapshot_conversation([], "changing task")
+        la.run_tool(self.ctx, "read_file", {"path": "a.txt"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "a.txt", "content": "v2"})
+        self.ctx.snapshot_conversation([], "read-only task")
+        result = self.ctx.undo_last_task()
+        self.assertEqual(result["checkpoint"]["label"], "read-only task")
+        self.assertEqual(result["undone"], [])
+        self.assertEqual((self.root / "a.txt").read_text(encoding="utf-8"),
+                         "v2")
+        result = self.ctx.undo_last_task()
+        self.assertEqual(result["checkpoint"]["label"], "changing task")
+        self.assertEqual((self.root / "a.txt").read_text(encoding="utf-8"),
+                         "v1")
+
+    def test_repl_undo_task_keeps_conversation(self):
+        # Issue #383: /undo-task reverts the files but, unlike
+        # /rewind, leaves the messages exactly as they are.
+        provider = ScriptedProvider([])
+        provider.model = "mock-model"
+        (self.root / "a.txt").write_text("v1", encoding="utf-8")
+        messages = [{"role": "user", "content": "hello"}]
+        self.ctx.snapshot_conversation(messages, "change a")
+        la.run_tool(self.ctx, "read_file", {"path": "a.txt"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "a.txt", "content": "v2"})
+        messages.append({"role": "user", "content": "change a"})
+        session = la.ReplSession(provider, self.ctx, messages,
+                                 la.build_system_prompt(self.ctx), {},
+                                 max_steps=40)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertTrue(la.handle_repl_command("/undo-task", session))
+            self.assertTrue(la.handle_repl_command("/undo-task", session))
+        self.assertIn("Undid 'change a': 1 file change(s) reverted",
+                      out.getvalue())
+        self.assertIn("Nothing to undo", out.getvalue())
+        self.assertEqual((self.root / "a.txt").read_text(encoding="utf-8"),
+                         "v1")
+        self.assertEqual(messages, [{"role": "user", "content": "hello"},
+                                    {"role": "user",
+                                     "content": "change a"}])
 
     def test_diff_empty_session(self):
         self.assertEqual(la.format_session_diff(self.ctx),
@@ -12751,8 +13935,11 @@ class TestShellCompletions(unittest.TestCase):
     def test_bash_completes_subcommands_providers_and_sessions(self):
         self.assertEqual(
             self._bash_complete(["hukix", ""], 1),
-            ["completions", "config", "doctor", "mcp", "plugins",
+            ["completions", "config", "diary", "doctor", "mcp", "plugins",
              "run", "runs", "sessions", "skills", "trust"])
+        self.assertEqual(
+            self._bash_complete(["hukix", "diary", ""], 2),
+            ["list", "add", "weekly"])
         self.assertEqual(
             self._bash_complete(["hukix", "plugins", ""], 2),
             ["list", "validate"])
@@ -13297,6 +14484,381 @@ class TestAutoMemory(unittest.TestCase):
         self.assertIn("plan mode", result)
         self.assertEqual(la.load_auto_memory(self.root), [])
 
+class TestIntentDrift(unittest.TestCase):
+    """Intent drift alarm (issue #346): INTENT.md rules warn, not block."""
+
+    INTENT = ("# Intent\n\n"
+              "We keep auth mandatory and secrets out of the repo.\n\n"
+              "## Do not touch\n"
+              "- secrets/**\n"
+              "- config/prod.json\n\n"
+              "## Must keep\n"
+              "- src/auth.py contains \"require_login\"\n"
+              "- src/auth.py must not contain \"debug_bypass\"\n"
+              "- LICENSE exists\n")
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.printed = []
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=self.printed.append)
+        (self.root / "src").mkdir(parents=True)
+        (self.root / "src" / "auth.py").write_text(
+            "def require_login():\n    pass\n", encoding="utf-8")
+        (self.root / "LICENSE").write_text("MIT\n", encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _write_intent(self, text=None):
+        (self.root / "INTENT.md").write_text(
+            self.INTENT if text is None else text, encoding="utf-8")
+
+    def test_parse_sections_and_prefixes(self):
+        rules = la.parse_intent(self.INTENT)
+        self.assertEqual(rules["forbidden"],
+                         ["secrets/**", "config/prod.json"])
+        self.assertEqual(rules["required"], [
+            {"path": "src/auth.py", "kind": "contains",
+             "text": "require_login"},
+            {"path": "src/auth.py", "kind": "absent",
+             "text": "debug_bypass"},
+            {"path": "LICENSE", "kind": "exists", "text": ""}])
+        prefixed = la.parse_intent(
+            "- forbid: vendor/**\n"
+            "- require: src/auth.py contains require_login\n"
+            "- a prose bullet that is not a rule\n")
+        self.assertEqual(prefixed["forbidden"], ["vendor/**"])
+        self.assertEqual(prefixed["required"][0]["text"], "require_login")
+        self.assertIsNone(la.load_intent(self.root))
+
+    def test_no_intent_file_no_alarm(self):
+        out = la.run_tool(self.ctx, "write_file",
+                          {"path": "secrets/key.txt", "content": "x"})
+        self.assertNotIn("intent drift", out)
+        self.assertEqual(la.intent_warnings(self.root), [])
+
+    def test_forbidden_write_warns_and_keeps_change(self):
+        self._write_intent()
+        out = la.run_tool(self.ctx, "write_file",
+                          {"path": "secrets/key.txt", "content": "x"})
+        self.assertIn("wrote secrets/key.txt", out)
+        self.assertIn("[intent drift alarm]", out)
+        self.assertIn("secrets/**", out)
+        self.assertTrue((self.root / "secrets" / "key.txt").is_file())
+        self.assertTrue(any("intent drift" in line
+                            for line in self.printed), self.printed)
+
+    def test_required_contains_removed_by_edit_warns(self):
+        self._write_intent()
+        la.run_tool(self.ctx, "read_file", {"path": "src/auth.py"})
+        out = la.run_tool(self.ctx, "edit_file",
+                          {"path": "src/auth.py",
+                           "old_text": "require_login",
+                           "new_text": "renamed"})
+        self.assertIn("[intent drift alarm]", out)
+        self.assertIn("require_login", out)
+
+    def test_must_not_contain_introduced_warns(self):
+        self._write_intent()
+        la.run_tool(self.ctx, "read_file", {"path": "src/auth.py"})
+        out = la.run_tool(self.ctx, "edit_file",
+                          {"path": "src/auth.py",
+                           "old_text": "pass\n",
+                           "new_text": "pass  # debug_bypass\n"})
+        self.assertIn("[intent drift alarm]", out)
+        self.assertIn("debug_bypass", out)
+
+    def test_required_exists_deleted_warns(self):
+        self._write_intent()
+        out = la.run_tool(self.ctx, "delete_file", {"path": "LICENSE"})
+        self.assertIn("[intent drift alarm]", out)
+        self.assertIn("LICENSE", out)
+        self.assertFalse((self.root / "LICENSE").exists())
+
+    def test_move_into_forbidden_warns(self):
+        self._write_intent()
+        out = la.run_tool(self.ctx, "move_file",
+                          {"src": "LICENSE", "dst": "secrets/LICENSE"})
+        self.assertIn("[intent drift alarm]", out)
+
+    def test_unrelated_change_does_not_realarm(self):
+        self._write_intent()
+        # Pre-existing drift on a required file: an unrelated write
+        # must stay quiet instead of re-alarming on it every time.
+        (self.root / "src" / "auth.py").write_text(
+            "def renamed():\n    pass\n", encoding="utf-8")
+        out = la.run_tool(self.ctx, "write_file",
+                          {"path": "notes.txt", "content": "hi"})
+        self.assertNotIn("intent drift", out)
+
+    def test_editing_intent_itself_does_not_alarm(self):
+        self._write_intent("- forbid: INTENT.md\n")
+        la.run_tool(self.ctx, "read_file", {"path": "INTENT.md"})
+        out = la.run_tool(self.ctx, "edit_file",
+                          {"path": "INTENT.md",
+                           "old_text": "forbid: INTENT.md",
+                           "new_text": "forbid: other/**"})
+        self.assertNotIn("intent drift", out)
+
+    def test_prose_only_intent_produces_no_warnings(self):
+        self._write_intent("# Intent\n\nShip small changes.\n\n"
+                           "- be kind to reviewers\n")
+        out = la.run_tool(self.ctx, "write_file",
+                          {"path": "notes.txt", "content": "hi"})
+        self.assertNotIn("intent drift", out)
+        self.assertEqual(la.intent_warnings(self.root), [])
+
+    def test_intent_loads_as_memory_but_not_untrusted(self):
+        self._write_intent()
+        labels = [label for label, _ in la.load_memory_files(self.root)]
+        self.assertIn("INTENT.md", labels)
+        _name, text = la.load_memory(self.root)
+        self.assertIn("Do not touch", text)
+        labels = [label for label, _ in la.load_memory_files(
+            self.root, include_project=False)]
+        self.assertNotIn("INTENT.md", labels)
+
+    def test_doctor_reports_current_drift_only_with_intent(self):
+        def _intent_check():
+            checks = la.run_doctor_checks(self.ctx, check_endpoint=False)
+            found = [c for c in checks if c["name"] == "Intent (INTENT.md)"]
+            return found[0] if found else None
+
+        self.assertIsNone(_intent_check())
+        self._write_intent()
+        check = _intent_check()
+        self.assertEqual(check["status"], "pass")
+        (self.root / "LICENSE").unlink()
+        check = _intent_check()
+        self.assertEqual(check["status"], "warn")
+        self.assertIn("LICENSE", check["detail"])
+        # Drift warns; it never fails the checkup by itself.
+        self.assertNotEqual(check["status"], "fail")
+
+class TestErrorDiary(unittest.TestCase):
+    """Self Teacher (issue #362): error diary + weekly review."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ctx = la.Context(self.root)
+        self.ctx.session_name = "last"
+        self.today = datetime(2026, 12, 13)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_log_error_records_entry_with_lesson(self):
+        result = la.tool_log_error(
+            self.ctx, "Run Shell", "make test failed: missing FOO",
+            "export FOO before running tests")
+        self.assertIn("logged in .hukix/error-diary.md", result)
+        entries = la.load_error_diary(self.root)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["category"], "run-shell")
+        self.assertEqual(entries[0]["summary"],
+                         "make test failed: missing FOO")
+        self.assertEqual(entries[0]["lesson"],
+                         "export FOO before running tests")
+        self.assertEqual(entries[0]["source"], "session last")
+        self.assertEqual(entries[0]["date"],
+                         datetime.now().strftime("%Y-%m-%d"))
+        text = (self.root / ".hukix" / "error-diary.md").read_text(
+            encoding="utf-8")
+        self.assertIn("[run-shell] make test failed: missing FOO -> "
+                      "export FOO before running tests", text)
+
+    def test_failed_tool_call_auto_recorded(self):
+        result = la.run_tool(self.ctx, "read_file",
+                             {"path": "missing.txt"})
+        self.assertTrue(result.startswith("error:"), result)
+        # A repeat failure is a second entry: repetitions are the
+        # weekly review's signal, so auto-records never dedupe.
+        la.run_tool(self.ctx, "read_file", {"path": "missing.txt"})
+        entries = la.load_error_diary(self.root)
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(entries[0]["category"], "read_file")
+        self.assertIn("missing.txt", entries[0]["summary"])
+        self.assertEqual(entries[0]["lesson"], "")
+        self.assertEqual(entries[0]["source"], "tool read_file")
+        # Auto-records must not pollute the /undo checkpoint stack.
+        self.assertNotIn(
+            "error-diary.md",
+            " ".join(path for _seq, path, _old in self.ctx.checkpoints))
+
+    def test_secrets_refused_and_auto_record_skips(self):
+        for summary in ("password is hunter2hunter2",
+                        "deploy failed token=abcdefgh12345678"):
+            with self.assertRaises(la.ToolError, msg=summary):
+                la.tool_log_error(self.ctx, "tests", summary)
+        la._record_tool_error(self.ctx, "run_shell",
+                              "error: token=abcdefgh12345678 blew up")
+        self.assertEqual(la.load_error_diary(self.root), [])
+        self.assertFalse(
+            (self.root / ".hukix" / "error-diary.md").exists())
+
+    def test_duplicate_manual_entry_not_stored_twice(self):
+        kwargs = dict(category="tests", summary="suite needs FOO set",
+                      lesson="export FOO first", when="2026-12-13")
+        first = la.record_error_entry(self.root, **kwargs)
+        again = la.record_error_entry(self.root, **kwargs)
+        self.assertEqual(first, again)
+        self.assertEqual(len(la.load_error_diary(self.root)), 1)
+        with self.assertRaises(la.ToolError):
+            la.record_error_entry(self.root, "tests", "   ")
+        with self.assertRaises(la.ToolError):
+            la.record_error_entry(self.root, "tests", "x" * 301)
+
+    def test_parse_handwritten_plain_bullet(self):
+        store = self.root / ".hukix" / "error-diary.md"
+        store.parent.mkdir(parents=True)
+        store.write_text("# notes\n\n- ran an old build by hand\n"
+                         "- 2026-12-12 [tests] suite timed out -> "
+                         "raise the timeout (source: tool run_shell)\n",
+                         encoding="utf-8")
+        entries = la.load_error_diary(self.root)
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(entries[0]["category"], "general")
+        self.assertEqual(entries[0]["date"], "")
+        self.assertEqual(entries[1]["lesson"], "raise the timeout")
+        self.assertEqual(entries[1]["source"], "tool run_shell")
+
+    def test_weekly_review_groups_recurring_and_window(self):
+        entries = [
+            {"date": "2026-12-13", "category": "run_shell",
+             "summary": "make test failed: missing FOO",
+             "lesson": "export FOO before running tests",
+             "source": "tool run_shell"},
+            {"date": "2026-12-12", "category": "run_shell",
+             "summary": "make test failed: missing FOO",
+             "lesson": "", "source": "tool run_shell"},
+            {"date": "2026-12-13", "category": "edit_file",
+             "summary": "edited before reading the file",
+             "lesson": "read the file before editing it",
+             "source": "session last"},
+            {"date": "2026-12-01", "category": "run_shell",
+             "summary": "old failure", "lesson": "old lesson",
+             "source": ""},
+            {"date": "", "category": "general",
+             "summary": "undated note", "lesson": "", "source": ""},
+        ]
+        review = la.weekly_error_review(entries, today=self.today)
+        self.assertEqual(review["start"], "2026-12-07")
+        self.assertEqual(review["end"], "2026-12-13")
+        self.assertEqual(review["total"], 3)
+        self.assertEqual(review["by_category"],
+                         {"run_shell": 2, "edit_file": 1})
+        self.assertEqual(len(review["recurring"]), 1)
+        self.assertEqual(review["recurring"][0]["count"], 2)
+        self.assertEqual(review["recurring"][0]["lesson"],
+                         "export FOO before running tests")
+        # The recurring lesson promotes once (not again as a single),
+        # plus the one-off recorded lesson.
+        self.assertEqual(len(review["lessons"]), 2)
+        self.assertIn("export FOO before running tests",
+                      review["lessons"][0])
+        self.assertIn("read the file before editing it",
+                      review["lessons"][1])
+        rendered = la.format_weekly_review(review)
+        self.assertIn("[run_shell] x2 make test failed", rendered)
+
+    def test_weekly_promotion_writes_auto_memory_once(self):
+        la.record_error_entry(
+            self.root, "run_shell", "make test failed: missing FOO",
+            lesson="export FOO before running tests",
+            source="tool run_shell", when="2026-12-13")
+        la.record_error_entry(
+            self.root, "run_shell", "make test failed: missing FOO",
+            source="tool run_shell", when="2026-12-12")
+        review, promoted, already = la.promote_weekly_lessons(
+            self.root, today=self.today)
+        self.assertEqual(len(promoted), 1)
+        self.assertEqual(already, [])
+        facts = la.load_auto_memory(self.root)
+        self.assertEqual(len(facts), 1)
+        self.assertIn("export FOO before running tests", facts[0]["fact"])
+        self.assertIn("error diary weekly review", facts[0]["source"])
+        _review2, promoted2, already2 = la.promote_weekly_lessons(
+            self.root, today=self.today)
+        self.assertEqual(promoted2, [])
+        self.assertEqual(len(already2), 1)
+        self.assertEqual(len(la.load_auto_memory(self.root)), 1)
+        # Promoted lessons load into later sessions like any fact.
+        _name, mem_text = la.load_memory(self.root)
+        self.assertIn("export FOO before running tests", mem_text)
+
+    def test_diary_repl_commands(self):
+        la.tool_log_error(self.ctx, "tests", "suite timed out",
+                          "raise the test timeout")
+        printed = []
+        session = la.ReplSession(None, self.ctx, [], "", {}, 40)
+        with patch("builtins.print", printed.append):
+            self.assertTrue(la.handle_repl_command("/diary", session))
+            self.assertTrue(la.handle_repl_command(
+                "/diary add edit_file edited before reading", session))
+            self.assertTrue(
+                la.handle_repl_command("/diary weekly", session))
+            self.assertTrue(la.handle_repl_command("/diary bogus",
+                                                   session))
+        out = "\n".join(str(p) for p in printed)
+        self.assertIn("suite timed out", out)
+        self.assertIn("[edit_file] edited before reading", out)
+        self.assertIn("weekly review", out.lower())
+        self.assertIn("error: /diary takes no argument", out)
+        entries = la.load_error_diary(self.root)
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(entries[1]["category"], "edit_file")
+
+    def test_diary_cli_add_list_weekly(self):
+        printed = []
+        rc = la.run_diary_command(
+            "add", cwd=str(self.root), category="tests",
+            summary="suite timed out", lesson="raise the test timeout",
+            print_fn=printed.append)
+        self.assertEqual(rc, 0)
+        rc = la.run_diary_command("add", cwd=str(self.root),
+                                  summary="  ",
+                                  print_fn=printed.append)
+        self.assertEqual(rc, 2)
+        rc = la.run_diary_command("list", cwd=str(self.root),
+                                  print_fn=printed.append)
+        self.assertEqual(rc, 0)
+        rc = la.run_diary_command("weekly", cwd=str(self.root),
+                                  promote=False, today=self.today,
+                                  print_fn=printed.append)
+        self.assertEqual(rc, 0)
+        out = "\n".join(str(p) for p in printed)
+        self.assertIn("logged in .hukix/error-diary.md", out)
+        self.assertIn("suite timed out", out)
+        self.assertEqual(la.load_auto_memory(self.root), [])
+        # Through main(): flags before the REMAINDER summary words.
+        with patch("builtins.print", printed.append):
+            rc = la.main(["diary", "add", "--cwd", str(self.root),
+                          "--category", "run_shell", "--lesson",
+                          "export FOO first", "make", "test", "failed"])
+        self.assertEqual(rc, 0)
+        entries = la.load_error_diary(self.root)
+        self.assertEqual(entries[-1]["category"], "run_shell")
+        self.assertEqual(entries[-1]["summary"], "make test failed")
+        self.assertEqual(entries[-1]["lesson"], "export FOO first")
+        # --cwd before the subcommand is honoured, not reset to ".".
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = la.main(["diary", "--cwd", str(self.root), "list"])
+        self.assertEqual(rc, 0)
+        self.assertIn("make test failed", out.getvalue())
+
+    def test_log_error_is_a_write_tool(self):
+        self.assertIn("log_error", la.WRITE_TOOLS)
+        self.assertNotIn("log_error", la.READ_ONLY_TOOLS)
+        self.ctx.plan_mode = True
+        result = la.run_tool(self.ctx, "log_error",
+                             {"category": "tests", "summary": "x broke"})
+        self.assertIn("plan mode", result)
+        self.assertEqual(la.load_error_diary(self.root), [])
+
 class TestFolderTrust(unittest.TestCase):
     """Folder trust (issue #86): first-run prompt, remembered trust,
     the untrusted path, and `hukix trust`."""
@@ -13696,7 +15258,16 @@ class TestLspTool(unittest.TestCase):
 
     def test_validation_errors_never_start_a_server(self):
         (self.root / "notes.txt").write_text("hi\n", encoding="utf-8")
-        for args in ({"action": "hover", "path": "main.py"},
+        for args in ({"action": "bogus", "path": "main.py"},
+                     {"action": "hover", "path": "main.py"},
+                     {"action": "rename", "path": "main.py",
+                      "line": 3, "character": 7},
+                     {"action": "rename", "path": "main.py",
+                      "line": 3, "character": 7,
+                      "new_name": "not an identifier"},
+                     {"action": "rename", "path": "main.py",
+                      "line": 3, "character": 7,
+                      "new_name": "class"},
                      {"action": "definition", "path": "main.py"},
                      {"action": "definition", "path": "main.py",
                       "line": 0, "character": 1},
@@ -13722,6 +15293,70 @@ class TestLspTool(unittest.TestCase):
         # The hung client is evicted, so the next call starts fresh.
         self.assertEqual(self.ctx.lsp_clients, {})
 
+    def test_hover_returns_server_text(self):
+        result = la.run_tool(self.ctx, "lsp", {
+            "action": "hover", "path": "main.py",
+            "line": 3, "character": 7})
+        self.assertIn("hover for main.py:3:7", result)
+        self.assertIn("def greet(name):", result)
+        self.assertIn("Fake hover for `greet`", result)
+
+    def test_rename_applies_across_files_and_undoes(self):
+        result = la.run_tool(self.ctx, "lsp", {
+            "action": "rename", "path": "main.py",
+            "line": 3, "character": 7, "new_name": "salute"})
+        self.assertIn("renamed to salute: 4 edit(s) in 2 file(s)",
+                      result)
+        self.assertIn("def salute(name):",
+                      (self.root / "helper.py").read_text(
+                          encoding="utf-8"))
+        main = (self.root / "main.py").read_text(encoding="utf-8")
+        self.assertIn("from helper import salute", main)
+        self.assertIn('print(salute("a"))', main)
+        self.assertNotIn("greet", main)
+        # One checkpoint per touched file: /undo twice restores both.
+        self.assertEqual(len(self.ctx.checkpoints), 2)
+        self.ctx.undo_last()
+        self.ctx.undo_last()
+        self.assertIn("def greet(name):",
+                      (self.root / "helper.py").read_text(
+                          encoding="utf-8"))
+        self.assertIn('print(greet("a"))',
+                      (self.root / "main.py").read_text(
+                          encoding="utf-8"))
+
+    def test_rename_outside_root_refused_nothing_written(self):
+        with patch.dict(os.environ,
+                        {"FAKE_LSP_RENAME_OUTSIDE": "1"}):
+            result = la.run_tool(self.ctx, "lsp", {
+                "action": "rename", "path": "main.py",
+                "line": 3, "character": 7, "new_name": "salute"})
+        self.assertTrue(result.startswith("error:"), result)
+        self.assertIn("outside the project root", result)
+        self.assertIn("nothing was written", result)
+        self.assertIn("def greet(name):",
+                      (self.root / "helper.py").read_text(
+                          encoding="utf-8"))
+        self.assertIn('print(greet("a"))',
+                      (self.root / "main.py").read_text(
+                          encoding="utf-8"))
+        self.assertEqual(self.ctx.checkpoints, [])
+
+    def test_rename_blocked_in_plan_mode_hover_still_works(self):
+        self.ctx.plan_mode = True
+        result = la.run_tool(self.ctx, "lsp", {
+            "action": "rename", "path": "main.py",
+            "line": 3, "character": 7, "new_name": "salute"})
+        self.assertTrue(result.startswith("error:"), result)
+        self.assertIn("rename", result)
+        self.assertIn("def greet(name):",
+                      (self.root / "helper.py").read_text(
+                          encoding="utf-8"))
+        hover = la.run_tool(self.ctx, "lsp", {
+            "action": "hover", "path": "main.py",
+            "line": 3, "character": 7})
+        self.assertIn("Fake hover for `greet`", hover)
+
     def test_lsp_is_read_only_and_works_in_plan_mode(self):
         self.assertIn("lsp", la.READ_ONLY_TOOLS)
         self.assertNotIn("lsp", la.WRITE_TOOLS)
@@ -13730,6 +15365,573 @@ class TestLspTool(unittest.TestCase):
             "action": "definition", "path": "main.py",
             "line": 3, "character": 7})
         self.assertIn("helper.py:1:5", result)
+
+
+class TestRepoStyle(unittest.TestCase):
+    """Selftests for the repo_style tool (issue #345)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ctx = la.Context(self.root, auto_yes=True, print_fn=lambda s: None)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_repo_style_empty_repo(self):
+        """Empty repo produces no summary from repo_style tool."""
+        result = la.run_tool(self.ctx, "repo_style", {})
+        self.assertEqual(result, "")
+
+    def test_repo_style_with_python_files(self):
+        """Repo with Python files infers naming conventions."""
+        (self.root / "app.py").write_text(
+            "def calculate_total(items):\n    return sum(items)\n"
+            "MAX_ITEMS = 100\n"
+            "def process_data(name):\n    return name.strip()\n")
+        (self.root / "utils.py").write_text(
+            "CONFIG_VERSION = \"1.0.0\"\n"
+            "def helper_function():\n    pass\n")
+        (self.root / "tests").mkdir()
+        (self.root / "tests" / "test_app.py").write_text(
+            "def test_calculate():\n    pass\n")
+
+        result = la.run_tool(self.ctx, "repo_style", {})
+        self.assertIn("Naming", result)
+        self.assertIn("snake_case", result.lower())
+        self.assertIn("UPPER_SNAKE_CASE", result)
+        self.assertIn("Tests:", result)
+
+    def test_repo_style_with_editorconfig(self):
+        """Repo with .editorconfig detects formatting conventions."""
+        (self.root / ".editorconfig").write_text(
+            "root = true\n\n[*]\nindent_style = space\nindent_size = 4\n"
+            "end_of_line = lf\n[Python]\nindent_style = space\nindent_size = 4\n")
+        (self.root / "app.py").write_text("def foo():\n    pass\n")
+
+        result = la.run_tool(self.ctx, "repo_style", {})
+        self.assertIn("editorconfig", result.lower())
+
+    def test_repo_style_with_pyproject_formatting(self):
+        """Repo with Black/Ruff in pyproject.toml detects formatting tools."""
+        (self.root / "pyproject.toml").write_text(
+            '[project]\nname = "demo"\n'
+            '[tool.black]\nline-length = 88\n'
+            '[tool.ruff]\n'
+        )
+        (self.root / "app.py").write_text("def bar():\n    pass\n")
+
+        result = la.run_tool(self.ctx, "repo_style", {})
+        self.assertIn("Black", result)
+        self.assertIn("Ruff", result)
+
+    def test_repo_style_with_github_workflows(self):
+        """Repo with CI workflows detects conventions."""
+        (self.root / ".github").mkdir(parents=True)
+        (self.root / ".github" / "workflows").mkdir(parents=True)
+        (self.root / ".github" / "workflows" / "ci.yml").write_text(
+            "name: CI\non: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: python -m pytest\n")
+        (self.root / "app.py").write_text("def baz():\n    pass\n")
+
+        result = la.run_tool(self.ctx, "repo_style", {})
+        self.assertIn("CI:", result)
+        self.assertIn("workflows", result.lower())
+
+    def test_repo_style_build_system_prompt_integration(self):
+        """repo_style summary appears in build_system_prompt."""
+        (self.root / "app.py").write_text(
+            "def calculate_total():\n    pass\n"
+        )
+        # build_system_prompt calls tool_repo_style internally
+        # We verify it doesn't crash and includes the summary
+        from hukix import build_system_prompt
+        ctx = la.Context(self.root, auto_yes=True, print_fn=lambda s: None)
+        prompt = build_system_prompt(ctx)
+        self.assertIn("Repo style conventions", prompt)
+        self.assertIn("Naming", prompt)
+
+
+def _default_root():
+    return Path(__file__).resolve().parent.parent
+class TestEvalHarness(unittest.TestCase):
+    """Task-success evals (fixes #13): discovery, the no-op-fails
+    checker property for every starter task, and runner reporting
+    driven by a scripted fake agent (no provider, no network)."""
+
+    STARTER_TASKS = ["add-a-function", "fix-the-bug", "follow-the-spec",
+                     "rename-across-files", "write-a-test"]
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "run_evals", REPO_ROOT / "evals" / "run_evals.py")
+        cls.evals = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.evals)
+        cls.tasks = {t.name: t for t in cls.evals.discover_tasks()}
+
+    def solve(self, name, workdir):
+        """Apply a scripted correct solution for task `name` in workdir."""
+        workdir = Path(workdir)
+        if name == "fix-the-bug":
+            p = workdir / "calc.py"
+            p.write_text(p.read_text().replace(
+                "sum(numbers) / len(numbers) + 1",
+                "sum(numbers) / len(numbers)"))
+        elif name == "add-a-function":
+            with open(workdir / "textutils.py", "a") as f:
+                f.write(
+                    "\n\ndef word_count(text):\n"
+                    "    counts = {}\n"
+                    "    for word in re.findall(r\"[A-Za-z0-9']+\","
+                    " text.lower()):\n"
+                    "        counts[word] = counts.get(word, 0) + 1\n"
+                    "    return counts\n")
+        elif name == "rename-across-files":
+            for p in workdir.rglob("*.py"):
+                p.write_text(p.read_text().replace("hello_user",
+                                                   "greet_user"))
+        elif name == "write-a-test":
+            (workdir / "test_pricing.py").write_text(
+                "import unittest\n\n"
+                "from pricing import discount\n\n\n"
+                "class TestDiscount(unittest.TestCase):\n"
+                "    def test_normal(self):\n"
+                "        self.assertEqual(discount(200, 25), 150)\n\n"
+                "    def test_zero_percent(self):\n"
+                "        self.assertEqual(discount(80, 0), 80)\n\n"
+                "    def test_hundred_percent(self):\n"
+                "        self.assertEqual(discount(80, 100), 0)\n\n"
+                "    def test_invalid(self):\n"
+                "        with self.assertRaises(ValueError):\n"
+                "            discount(80, 101)\n")
+        elif name == "follow-the-spec":
+            (workdir / "config.py").write_text(
+                "DEFAULT_TIMEOUT = 30\n"
+                "MAX_RETRIES = 3\n\n\n"
+                "def endpoint_url(host, secure=True):\n"
+                "    host = host.strip().rstrip('/')\n"
+                "    if not host:\n"
+                "        raise ValueError('empty host')\n"
+                "    scheme = 'https' if secure else 'http'\n"
+                "    return '%s://%s/api/v1' % (scheme, host)\n")
+        else:  # pragma: no cover - guards against a renamed task
+            raise AssertionError("no scripted solution for %s" % name)
+
+    def fresh_copy(self, task):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        workdir = Path(tmp.name) / "project"
+        shutil.copytree(task.fixture_dir, workdir)
+        return workdir
+
+    def test_discovers_five_starter_tasks(self):
+        self.assertEqual(sorted(self.tasks), self.STARTER_TASKS)
+        for task in self.tasks.values():
+            self.assertTrue(task.instruction(), task.name)
+            self.assertTrue(task.checker.is_file(), task.name)
+            self.assertTrue(any(task.fixture_dir.iterdir()), task.name)
+
+    def test_every_checker_fails_on_untouched_fixture(self):
+        # The rename lesson, applied to all tasks: a no-op agent must
+        # never score a pass.
+        for name in self.STARTER_TASKS:
+            task = self.tasks[name]
+            passed, output = self.evals.run_checker(
+                task, self.fresh_copy(task))
+            self.assertFalse(passed,
+                             "%s checker passed on untouched fixture: %s"
+                             % (name, output))
+
+    def test_every_checker_passes_on_solved_fixture(self):
+        for name in self.STARTER_TASKS:
+            task = self.tasks[name]
+            workdir = self.fresh_copy(task)
+            self.solve(name, workdir)
+            passed, output = self.evals.run_checker(task, workdir)
+            self.assertTrue(passed, "%s checker failed on solved "
+                            "fixture: %s" % (name, output))
+
+    def fake_agent(self, script_body):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        script = Path(tmp.name) / "fake_agent.py"
+        script.write_text(script_body)
+        return [sys.executable, str(script), "{workdir}", "{instruction}"]
+
+    def test_runner_reports_pass_with_solving_fake_agent(self):
+        agent = self.fake_agent(
+            "import sys\n"
+            "from pathlib import Path\n"
+            "p = Path(sys.argv[1]) / 'calc.py'\n"
+            "p.write_text(p.read_text().replace(' + 1', ''))\n")
+        lines = []
+        results = self.evals.run_evals(
+            [self.tasks["fix-the-bug"]], agent_cmd=agent,
+            print_fn=lines.append)
+        self.assertEqual([r["passed"] for r in results], [True])
+        self.assertTrue(lines[0].startswith("PASS fix-the-bug"), lines)
+        self.assertEqual(lines[-1], "1/1 tasks passed")
+
+    def test_runner_reports_fail_for_noop_agent(self):
+        agent = self.fake_agent("import sys\nsys.exit(0)\n")
+        lines = []
+        results = self.evals.run_evals(
+            [self.tasks["rename-across-files"]], agent_cmd=agent,
+            print_fn=lines.append)
+        self.assertEqual([r["passed"] for r in results], [False])
+        self.assertIn("hello_user", results[0]["reason"])
+        self.assertTrue(lines[0].startswith("FAIL rename-across-files"),
+                        lines)
+        self.assertEqual(lines[-1], "0/1 tasks passed")
+
+    def test_runner_exit_codes_and_list(self):
+        noop = self.fake_agent("import sys\nsys.exit(0)\n")
+        import shlex
+        template = " ".join(shlex.quote(a) for a in noop)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            code = self.evals.main(["--list"])
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(out.getvalue().split()),
+                         self.STARTER_TASKS)
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = self.evals.main(["--task", "fix-the-bug",
+                                    "--agent-cmd", template])
+        self.assertEqual(code, 1)  # no-op agent fails the checker
+        with contextlib.redirect_stderr(io.StringIO()):
+            code = self.evals.main(["--task", "no-such-task"])
+        self.assertEqual(code, 2)
+
+
+
+class TestCostAccounting(unittest.TestCase):
+    # Issue #35: session cost accounting — a built-in price table
+    # (overridable in config) converts usage to an estimated USD
+    # figure; the per-turn line and the session summary show tokens
+    # and cost side by side; spend accumulates across compaction and
+    # sub-agent runs.
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.root = Path(self.tmp)
+        self._old_home = os.environ.get("HOME")
+        os.environ["HOME"] = self.tmp
+
+    def tearDown(self):
+        if self._old_home is not None:
+            os.environ["HOME"] = self._old_home
+        else:
+            os.environ.pop("HOME", None)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_anthropic_arithmetic_with_cached_tokens(self):
+        # 1M in (100k cached) + 500k out on Sonnet 4.5 ($3/$15,
+        # cached $0.30): (900k*3 + 100k*0.30 + 500k*15) / 1M.
+        cost = la.estimate_cost(
+            "anthropic", "claude-sonnet-4-5",
+            {"input": 1_000_000, "output": 500_000, "cached_input": 100_000})
+        self.assertAlmostEqual(cost, 10.23)
+
+    def test_openai_arithmetic_with_cached_tokens(self):
+        # gpt-4.1 ($2/$8, cached $0.50): (800k*2 + 200k*0.50 + 250k*8) / 1M.
+        cost = la.estimate_cost(
+            "openai", "gpt-4.1",
+            {"input": 1_000_000, "output": 250_000, "cached_input": 200_000})
+        self.assertAlmostEqual(cost, 3.70)
+
+    def test_gemini_arithmetic_with_cached_tokens(self):
+        # gemini-2.5-flash ($0.30/$2.50, cached $0.03).
+        cost = la.estimate_cost(
+            "gemini", "gemini-2.5-flash",
+            {"input": 2_000_000, "output": 1_000_000, "cached_input": 1_000_000})
+        self.assertAlmostEqual(cost, 2.83)
+
+    def test_other_providers_and_local_models_are_free(self):
+        self.assertAlmostEqual(la.estimate_cost(
+            "groq", "openai/gpt-oss-120b",
+            {"input": 1_000_000, "output": 1_000_000}), 0.90)
+        self.assertAlmostEqual(la.estimate_cost(
+            "moonshot", "kimi-k3",
+            {"input": 1_000_000, "output": 1_000_000, "cached_input": 500_000}),
+            2.875)
+        self.assertAlmostEqual(la.estimate_cost(
+            "mistral", "codestral-latest",
+            {"input": 1_000_000, "output": 1_000_000}), 0.80)
+        for provider in ("ollama", "lmstudio", "llamacpp", "vllm"):
+            self.assertEqual(la.estimate_cost(
+                provider, "whatever-is-loaded",
+                {"input": 1_000_000, "output": 1_000_000}), 0.0)
+
+    def test_unknown_model_cost_is_none(self):
+        self.assertIsNone(la.estimate_cost(
+            "anthropic", "claude-not-a-model",
+            {"input": 1000, "output": 1000}))
+        self.assertIsNone(la.estimate_cost(
+            "openrouter", "some-vendor/some-model",
+            {"input": 1000, "output": 1000}))
+        self.assertIsNone(la.estimate_cost(
+            "openai-compatible", "unknown-model",
+            {"input": 1000, "output": 1000}))
+        # OpenRouter ":free" models cost nothing.
+        self.assertEqual(la.estimate_cost(
+            "openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free",
+            {"input": 1000, "output": 1000}), 0.0)
+
+    def test_config_override_wins(self):
+        pricing = {"anthropic/claude-sonnet-4-5":
+                   {"input": 10.0, "output": 20.0, "cached_input": 1.0}}
+        self.assertAlmostEqual(la.estimate_cost(
+            "anthropic", "claude-sonnet-4-5",
+            {"input": 1_000_000, "output": 0}, pricing), 10.0)
+        # A provider-wide override prices every model of that provider.
+        pricing = {"openai": {"input": 1.0, "output": 1.0}}
+        self.assertAlmostEqual(la.estimate_cost(
+            "openai", "gpt-4.1",
+            {"input": 1_000_000, "output": 1_000_000}, pricing), 2.0)
+        # An override can also price a model the table does not know.
+        pricing = {"mock/mock-model": {"input": 1.0, "output": 2.0}}
+        self.assertAlmostEqual(la.estimate_cost(
+            "mock", "mock-model",
+            {"input": 1_000_000, "output": 1_000_000}, pricing), 3.0)
+
+    def test_cached_tokens_clamped_to_input(self):
+        # A provider reporting more cached than input tokens must not
+        # produce a negative full-price count.
+        cost = la.estimate_cost(
+            "anthropic", "claude-sonnet-4-5",
+            {"input": 100, "output": 0, "cached_input": 500})
+        self.assertAlmostEqual(cost, 100 * 0.30 / 1_000_000)
+
+    def test_dated_model_id_prices_as_undated(self):
+        self.assertAlmostEqual(la.estimate_cost(
+            "anthropic", "claude-sonnet-4-5-20250929",
+            {"input": 1_000_000, "output": 0}), 3.0)
+
+    def test_anthropic_chat_reports_cached_input(self):
+        payload = {"content": [{"type": "text", "text": "hi"}],
+                   "usage": {"input_tokens": 1000, "output_tokens": 200,
+                             "cache_read_input_tokens": 400}}
+        with patch.object(la, "_http_json", return_value=payload):
+            out = la.AnthropicProvider("k", "claude-sonnet-4-5").chat("sys", [])
+        self.assertEqual(out["usage"],
+                         {"input": 1000, "output": 200, "cached_input": 400})
+
+    def test_openai_chat_reports_cached_input(self):
+        payload = {"choices": [{"message": {"content": "hi"}}],
+                   "usage": {"prompt_tokens": 1000, "completion_tokens": 200,
+                             "prompt_tokens_details": {"cached_tokens": 400}}}
+        with patch.object(la, "_http_json", return_value=payload):
+            out = la.OpenAIProvider("k", "gpt-4.1").chat("sys", [])
+        self.assertEqual(out["usage"],
+                         {"input": 1000, "output": 200, "cached_input": 400})
+
+    def test_gemini_parse_reports_cached_input(self):
+        data = {"candidates": [{"content": {"parts": [{"text": "hi"}]}}],
+                "usageMetadata": {"promptTokenCount": 1000,
+                                  "candidatesTokenCount": 200,
+                                  "cachedContentTokenCount": 400}}
+        out = la.GeminiProvider("k", "gemini-2.5-flash")._parse(data)
+        self.assertEqual(out["usage"],
+                         {"input": 1000, "output": 200, "cached_input": 400})
+
+    def test_anthropic_stream_reports_cached_input(self):
+        events = [
+            {"type": "message_start",
+             "message": {"usage": {"input_tokens": 1000,
+                                   "cache_read_input_tokens": 400}}},
+            {"type": "content_block_start", "content_block": {"type": "text"}},
+            {"type": "content_block_delta",
+             "delta": {"type": "text_delta", "text": "hi"}},
+            {"type": "content_block_stop"},
+            {"type": "message_delta", "usage": {"output_tokens": 200}},
+        ]
+        out = la.AnthropicProvider("k", "m")._parse_stream(events, lambda t: None)
+        self.assertEqual(out["usage"],
+                         {"input": 1000, "output": 200, "cached_input": 400})
+
+    def test_openai_stream_reports_cached_input(self):
+        events = [
+            {"choices": [{"delta": {"content": "hi"}}]},
+            {"choices": [], "usage": {"prompt_tokens": 1000,
+                                      "completion_tokens": 200,
+                                      "prompt_tokens_details": {"cached_tokens": 400}}},
+        ]
+        out = la.OpenAIProvider("k", "m")._parse_stream(events, lambda t: None)
+        self.assertEqual(out["usage"],
+                         {"input": 1000, "output": 200, "cached_input": 400})
+
+    def _priced_provider(self, usage):
+        provider = ScriptedProvider(
+            [{"text": "ok", "tool_calls": [], "usage": usage}])
+        provider.name = "anthropic"
+        provider.model = "claude-sonnet-4-5"
+        return provider
+
+    def test_agent_turn_line_shows_tokens_and_cost(self):
+        lines = []
+        ctx = la.Context(self.tmp, print_fn=lines.append)
+        la.agent_turn(self._priced_provider(
+            {"input": 100, "output": 10, "cached_input": 40}),
+            ctx, [], "hello")
+        self.assertEqual(lines, ["ok", "[tokens: 100 in (40 cached) / 10 out"
+                                       " · est. cost $0.0003]"])
+        self.assertEqual((ctx.usage_input, ctx.usage_output,
+                          ctx.usage_cached_input), (100, 10, 40))
+        self.assertAlmostEqual(ctx.usage_cost_usd, 0.000342)
+
+    def test_agent_turn_line_shows_unknown_cost(self):
+        lines = []
+        ctx = la.Context(self.tmp, print_fn=lines.append)
+        provider = ScriptedProvider(
+            [{"text": "ok", "tool_calls": [],
+              "usage": {"input": 11, "output": 4}}])
+        la.agent_turn(provider, ctx, [], "hello")
+        self.assertIn("[tokens: 11 in / 4 out · est. cost unknown"
+                      " (some usage unpriced)]", lines)
+        self.assertIsNone(ctx.usage_cost_usd)
+        self.assertEqual(ctx.usage_unpriced, 1)
+
+    def test_sub_agent_spend_rolls_into_parent(self):
+        lines = []
+        ctx = la.Context(self.tmp, print_fn=lines.append)
+        ctx.provider = self._priced_provider(
+            {"input": 1000, "output": 200, "cached_input": 400})
+        result = la._run_child_agent(ctx, "do the thing", 5)
+        self.assertEqual(result, "ok")
+        self.assertEqual((ctx.usage_input, ctx.usage_output,
+                          ctx.usage_cached_input), (1000, 200, 400))
+        # (600*3 + 400*0.30 + 200*15) / 1M.
+        self.assertAlmostEqual(ctx.usage_cost_usd, 0.00492)
+
+    def test_compaction_spend_is_counted(self):
+        lines = []
+        ctx = la.Context(self.tmp, print_fn=lines.append)
+        provider = ScriptedProvider(
+            [{"text": "summary", "tool_calls": [],
+              "usage": {"input": 500, "output": 100, "cached_input": 200}}])
+        provider.name = "anthropic"
+        provider.model = "claude-sonnet-4-5"
+        messages = [{"role": "user", "content": "message %d" % i}
+                    for i in range(15)]
+        self.assertTrue(la._compact_context(provider, "sys", messages,
+                                            budget=0, ctx=ctx))
+        self.assertEqual(len(messages), 13)
+        self.assertEqual((ctx.usage_input, ctx.usage_output,
+                          ctx.usage_cached_input), (500, 100, 200))
+        self.assertAlmostEqual(ctx.usage_cost_usd, 0.00246)
+
+    def test_cost_command_and_session_summary(self):
+        ctx = la.Context(self.tmp, print_fn=lambda *a: None)
+        self.assertIsNone(la.session_usage_line(ctx))
+        ctx.usage_input, ctx.usage_output = 1000, 500
+        ctx.usage_cached_input = 100
+        ctx.usage_cost_usd = 0.011
+        self.assertEqual(
+            la.session_usage_line(ctx),
+            "Session: 1000 in (100 cached) / 500 out · est. cost $0.0110")
+        provider = ScriptedProvider([])
+        provider.model = "mock-model"
+        session = la.ReplSession(provider, ctx, [], "sys", {}, 40)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertTrue(la.handle_repl_command("/cost", session))
+        self.assertIn("Session: 1000 in (100 cached) / 500 out"
+                      " · est. cost $0.0110", out.getvalue())
+        fresh = la.Context(self.tmp, print_fn=lambda *a: None)
+        session2 = la.ReplSession(provider, fresh, [], "sys", {}, 40)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertTrue(la.handle_repl_command("/cost", session2))
+        self.assertIn("No usage recorded yet", out.getvalue())
+
+    def test_save_restore_roundtrip_keeps_cost(self):
+        ctx = la.Context(self.tmp, print_fn=lambda *a: None)
+        ctx.note_usage("anthropic", "claude-sonnet-4-5",
+                       {"input": 1000, "output": 200, "cached_input": 400})
+        la.save_session("costed", [{"role": "user", "content": "hi"}],
+                        root=self.root, provider="anthropic",
+                        model="claude-sonnet-4-5",
+                        usage={"input": ctx.usage_input,
+                               "output": ctx.usage_output,
+                               "cached_input": ctx.usage_cached_input,
+                               "cost_usd": ctx.usage_cost_usd})
+        data = la.load_session_data("costed")
+        self.assertEqual(data["usage"]["cached_input"], 400)
+        self.assertAlmostEqual(data["usage"]["cost_usd"], 0.00492)
+        restored = la.Context(self.tmp, print_fn=lambda *a: None)
+        la.restore_session_checkpoints(restored, data)
+        self.assertEqual((restored.usage_input, restored.usage_output,
+                          restored.usage_cached_input), (1000, 200, 400))
+        self.assertAlmostEqual(restored.usage_cost_usd, 0.00492)
+
+    def test_export_shows_recorded_and_estimated_cost(self):
+        text = la.render_session_markdown(
+            {"saved_at": "2026-12-09T08:00:00", "provider": "anthropic",
+             "model": "claude-sonnet-4-5", "root": str(self.root),
+             "usage": {"input": 1000, "output": 200, "cached_input": 400,
+                       "cost_usd": 0.00492},
+             "messages": [{"role": "user", "content": "hi"}]}, name="work")
+        self.assertIn("- Usage: 1000 input tokens (400 cached),"
+                      " 200 output tokens", text)
+        self.assertIn("- Cost: $0.0049 estimated (recorded during"
+                      " the session)", text)
+        # No recorded cost: price the recorded usage from the table.
+        text = la.render_session_markdown(
+            {"provider": "anthropic", "model": "claude-sonnet-4-5",
+             "usage": {"input": 1_000_000, "output": 0},
+             "messages": []}, name="old")
+        self.assertIn("- Cost: $3.00 estimated (from recorded usage"
+                      " at list prices)", text)
+        # Unpriced usage still says so plainly.
+        text = la.render_session_markdown(
+            {"provider": "mock", "model": "mock-model",
+             "usage": {"input": 120, "output": 45, "cost_unknown": True},
+             "messages": []}, name="unpriced")
+        self.assertIn("- Cost: not recorded (some usage has no price)", text)
+
+    def test_pricing_config_validation(self):
+        _w, errors = la.validate_config_data(
+            {"pricing": {"anthropic/claude-sonnet-4-5":
+                         {"input": 3.0, "output": 15.0, "cached_input": 0.30},
+                         "openai": {"input": 2, "output": 8}}})
+        self.assertEqual(errors, [])
+        for bad in ({"pricing": "nope"},
+                    {"pricing": {"anthropic/x": {"input": -1, "output": 1}}},
+                    {"pricing": {"anthropic/x": {"input": 1}}},
+                    {"pricing": {"anthropic/x": {"input": 1, "output": "free"}}},
+                    {"pricing": {"anthropic/x": {"input": 1, "output": 2,
+                                                 "cached_input": -0.1}}}):
+            _w, errors = la.validate_config_data(bad)
+            self.assertTrue(errors, bad)
+        warnings, errors = la.validate_config_data(
+            {"pricing": {"nope/x": {"input": 1, "output": 1}}})
+        self.assertEqual(errors, [])
+        self.assertTrue(warnings)
+        (self.root / ".hukix.json").write_text(json.dumps(
+            {"pricing": {"mock/mock-model": {"input": 1.0, "output": 2.0}}}),
+            encoding="utf-8")
+        cfg = la.load_config(self.root)
+        self.assertEqual(cfg["pricing"],
+                         {"mock/mock-model": {"input": 1.0, "output": 2.0}})
+
+    def test_main_threads_pricing_into_context(self):
+        (self.root / ".hukix.json").write_text(json.dumps(
+            {"pricing": {"mock/mock-model": {"input": 1.0, "output": 2.0}}}),
+            encoding="utf-8")
+        seen = {}
+
+        def fake_turn(provider, ctx, messages, prompt, **kwargs):
+            seen["ctx"] = ctx
+            return "done"
+
+        provider = _CompletingProvider()
+        with patch.object(la, "make_provider", return_value=provider), \
+                patch.object(la, "agent_turn", fake_turn):
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                rc = la.main(["--cwd", str(self.root), "do it"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen["ctx"].pricing,
+                         {"mock/mock-model": {"input": 1.0, "output": 2.0}})
 
 
 if __name__ == "__main__":
