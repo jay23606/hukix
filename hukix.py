@@ -18661,6 +18661,128 @@ def run_commit_command(ctx, provider, hint="", input_fn=None,
 
 
 # --------------------------------------------------------------------------
+# /translate — same intent in Python, JS and Rust (issue #359)
+# --------------------------------------------------------------------------
+
+_TRANSLATE_LANGS = {
+    "python": ("Python", ".py"), "py": ("Python", ".py"),
+    "javascript": ("JavaScript", ".js"), "js": ("JavaScript", ".js"),
+    "rust": ("Rust", ".rs"), "rs": ("Rust", ".rs"),
+}
+_TRANSLATE_SOURCE_EXTS = {".py": "Python", ".js": "JavaScript",
+                          ".mjs": "JavaScript", ".rs": "Rust"}
+_TRANSLATE_MAX_CHARS = 60000
+
+_TRANSLATE_SYSTEM = """You translate code between programming languages.
+Given a source file and a target language, reply with ONLY the translated
+code: no code fences, no commentary. Preserve the intent exactly — same
+behaviour, same public names, same comments (translated where they are
+prose) — but write idiomatic target-language code rather than a word-for-
+word transliteration. Where something has no direct equivalent, use the
+closest idiomatic approach and note the difference in a short comment."""
+
+
+def run_translate_command(ctx, provider, arg="", print_fn=print):
+    """The /translate REPL command (issue #359).
+
+    ``/translate <file> <python|javascript|rust> [--write]`` asks the
+    provider (the small model when one is configured) for the same code
+    in the target language and prints it. With ``--write`` the result
+    goes to the sibling file with the target extension instead, and an
+    existing file is never overwritten. The source must be a .py, .js,
+    .mjs or .rs file inside the project root.
+    """
+    parts = arg.split()
+    write = "--write" in parts
+    parts = [p for p in parts if p != "--write"]
+    if len(parts) != 2:
+        print_fn("usage: /translate <file> <python|javascript|rust> "
+                 "[--write]")
+        return
+    src_name, lang_key = parts[0], parts[1].lower()
+    if lang_key not in _TRANSLATE_LANGS:
+        print_fn("error: unsupported target language %r — use python, "
+                 "javascript or rust" % parts[1])
+        return
+    target, ext = _TRANSLATE_LANGS[lang_key]
+    root = Path(ctx.root).resolve()
+    src = Path(src_name)
+    if not src.is_absolute():
+        src = root / src
+    src = src.resolve()
+    try:
+        rel = src.relative_to(root)
+    except ValueError:
+        print_fn("error: %s is outside the project root" % src_name)
+        return
+    if not src.is_file():
+        print_fn("error: no such file: %s" % src_name)
+        return
+    source_lang = _TRANSLATE_SOURCE_EXTS.get(src.suffix.lower())
+    if source_lang is None:
+        print_fn("error: %s is not a Python, JavaScript or Rust file "
+                 "(.py, .js, .mjs, .rs)" % src_name)
+        return
+    if source_lang == target:
+        print_fn("error: %s is already %s" % (src_name, target))
+        return
+    try:
+        text = src.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        print_fn("error: could not read %s: %s" % (src_name, e))
+        return
+    if not text.strip():
+        print_fn("error: %s is empty — nothing to translate" % src_name)
+        return
+    if len(text) > _TRANSLATE_MAX_CHARS:
+        print_fn("error: %s is %d characters; /translate handles up to "
+                 "%d — split the file first"
+                 % (src_name, len(text), _TRANSLATE_MAX_CHARS))
+        return
+    dest = src.with_suffix(ext)
+    if write and dest.exists():
+        print_fn("error: %s already exists — not overwriting it; run "
+                 "without --write to see the translation"
+                 % dest.relative_to(root))
+        return
+    prompt = "Translate this %s file (%s) to %s:\n\n%s" % (
+        source_lang, rel, target, text)
+    translator = _provider_for_model(provider, _resolve_small_model(ctx))
+    try:
+        resp = translator.chat(_TRANSLATE_SYSTEM,
+                               [{"role": "user", "content": prompt}])
+        code = (resp.get("text") or "").strip()
+    except Exception as e:
+        print_fn("error: could not translate %s: %s" % (src_name, e))
+        return
+    # Models sometimes wrap the code in a fence despite instructions.
+    if code.startswith("```"):
+        code = "\n".join(
+            line for line in code.splitlines()
+            if not line.startswith("```")).strip()
+    if not code:
+        print_fn("error: the model returned an empty translation")
+        return
+    if not code.endswith("\n"):
+        code += "\n"
+    if write:
+        try:
+            dest.write_text(code, encoding="utf-8")
+        except OSError as e:
+            print_fn("error: could not write %s: %s"
+                     % (dest.relative_to(root), e))
+            return
+        print_fn("Wrote %s (%s -> %s, %d lines)"
+                 % (dest.relative_to(root), source_lang, target,
+                    code.count("\n")))
+    else:
+        print_fn("%s translated to %s:" % (rel, target))
+        print_fn(code.rstrip("\n"))
+        print_fn("(re-run with --write to save it as %s)"
+                 % dest.relative_to(root))
+
+
+# --------------------------------------------------------------------------
 # Reviewing a pull request (issue #100)
 # --------------------------------------------------------------------------
 # --review also accepts a PR number or a github.com PR URL for the
@@ -20206,6 +20328,7 @@ REPL_COMMANDS = [
                                "changes (optionally against a base ref, "
                                "e.g. /friendly-review main)"),
     ("/commit [hint]", "draft a commit message from the session diff and commit the session-changed files after confirmation"),
+    ("/translate <file> <python|javascript|rust> [--write]", "translate a Python, JavaScript or Rust file to another of those languages, keeping the same intent (--write saves the sibling file, never overwriting)"),
     ("/copy [code]", "copy the last response to the clipboard via OSC 52 "
                      "(with `code`, copy the last fenced code block)"),
     ("/rewind [id]", "list conversation checkpoints, or rewind messages and files to one"),
@@ -20621,6 +20744,10 @@ def handle_repl_command(line, session, input_fn=None):
         run_commit_command(ctx, session.provider,
                            hint=line[len("/commit"):].strip(),
                            input_fn=input_fn)
+        return True
+    if line == "/translate" or line.startswith("/translate "):
+        run_translate_command(ctx, session.provider,
+                              arg=line[len("/translate"):].strip())
         return True
     if line == "/rewind" or line.startswith("/rewind "):
         arg = line[len("/rewind"):].strip()
