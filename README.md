@@ -96,6 +96,7 @@ cd your-project
 hukix                                       # interactive session
 hukix "build a landing page for a bakery"   # one-shot: plan → scaffold → build → scan
 hukix --plan "redesign the checkout flow"   # plan mode: read-only, no writes
+hukix --dry-run "rename the auth module"    # dry-run: preview plan + diffs, write nothing
 hukix --allowed-tools read_file,grep,list_files "explain the auth flow"   # exploration run, no writes or shell
 hukix --disallowed-tools web_search,read_url "update the API docs"        # drop web tools (MCP: full name, e.g. mcp__docs__search)
 hukix --resume my-session                   # pick a saved session back up

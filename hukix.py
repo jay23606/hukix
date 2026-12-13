@@ -1218,7 +1218,8 @@ class Context:
                  shell_env_allowlist=None, no_network=False,
                  interactive=False, trusted=True, small_model=None,
                  fallback_providers=None,
-                 shell_session_idle_timeout=900, pricing=None):
+                 shell_session_idle_timeout=900, pricing=None,
+                 dry_run=False):
         self.root = Path(root).resolve()
         self.auto_yes = auto_yes
         self.scanner = scanner  # explicit path to loophalt.py, or None
@@ -1232,6 +1233,14 @@ class Context:
         self.interactive = bool(interactive)
         self.shell_timeout = shell_timeout
         self.plan_mode = plan_mode
+        # Dry-run mode (issue #413): mutating tools are intercepted in
+        # run_tool and previewed (plan + unified diff) instead of
+        # executed, so a run shows exactly what it would change while
+        # writing nothing. Unlike plan mode the model still works
+        # through the change step by step; each preview's first line
+        # lands in dry_run_log for the end-of-run summary.
+        self.dry_run = bool(dry_run)
+        self.dry_run_log = []
         self.allow_shell = list(allow_shell or [])
         # run_shell hardening (issue #14): exact env names the user
         # allowlisted past the secret scrub, and the --no-network
@@ -9976,6 +9985,7 @@ def _run_child_agent(ctx, task, steps, index=None, agent=None,
     child = Context(child_root, auto_yes=ctx.auto_yes, scanner=ctx.scanner,
                     input_fn=ctx.input_fn, print_fn=child_print,
                     shell_timeout=ctx.shell_timeout, plan_mode=ctx.plan_mode,
+                    dry_run=getattr(ctx, "dry_run", False),
                     allow_shell=list(ctx.allow_shell), hooks=dict(ctx.hooks),
                     depth=ctx.depth + 1, provider=child_provider,
                     require_prior_read=ctx.require_prior_read,
@@ -10834,6 +10844,122 @@ def run_lifecycle_hook(ctx, event, payload):
     return {"blocked": False, "reason": "", "output": "\n".join(outputs)}
 
 
+
+# Dry-run mode (issue #413): show the plan and the diffs without
+# writing. Plan mode refuses writes outright; dry-run lets the model
+# work through the change, but every mutating tool call is intercepted
+# in run_tool and answered with a preview — a unified diff for file
+# writes/edits/deletes, a would-run line for shell/scaffold/spawn and
+# the rest — and nothing is executed, created, or deleted. Reads run
+# normally, so the preview is computed against the real tree.
+DRY_RUN_TOOLS = WRITE_TOOLS | {"spawn_agent", "spawn_agents",
+                               "serve_site", "task_stop"}
+_DRY_RUN_DIFF_MAX_CHARS = 4000
+
+
+def _dry_run_diff(old_text, new_text, path):
+    """Capped unified diff for a dry-run preview ('' when identical)."""
+    diff = "".join(difflib.unified_diff(
+        old_text.splitlines(keepends=True),
+        new_text.splitlines(keepends=True),
+        fromfile="a/" + path, tofile="b/" + path))
+    if len(diff) > _DRY_RUN_DIFF_MAX_CHARS:
+        diff = (diff[:_DRY_RUN_DIFF_MAX_CHARS]
+                + "\n... (diff truncated at %d chars)\n"
+                % _DRY_RUN_DIFF_MAX_CHARS)
+    return diff
+
+
+def _dry_run_read_text(p):
+    try:
+        return p.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _dry_run_preview(ctx, name, args):
+    """The would-have-happened report for a mutating call in dry-run.
+
+    Raises ToolError for calls that would have failed anyway (missing
+    file, non-unique old_text, path escape), so the model gets the
+    same feedback a real run would give it.
+    """
+    args = args or {}
+    if name == "write_file":
+        path = args.get("path", "")
+        content = args.get("content", "")
+        p = _resolve(ctx, path)
+        old = _dry_run_read_text(p) if p.is_file() else None
+        kind = "overwrite" if p.is_file() else "create"
+        head = ("dry-run: would %s %s (%d bytes) — nothing written"
+                % (kind, path, len(content.encode("utf-8"))))
+        if old is None and p.is_file():
+            return head + "\n(existing file is not UTF-8 text; no diff)"
+        diff = _dry_run_diff(old or "", content, path)
+        return head + ("\n" + diff if diff else "\n(no change)")
+    if name == "edit_file":
+        path = args.get("path", "")
+        old_text = args.get("old_text", "")
+        new_text = args.get("new_text", "")
+        p = _resolve(ctx, path)
+        if not p.is_file():
+            raise ToolError("no such file: %s" % path)
+        text = _dry_run_read_text(p)
+        if text is None:
+            return ("dry-run: would edit %s — nothing written\n"
+                    "(file is not UTF-8 text; no diff)" % path)
+        count = text.count(old_text)
+        if count == 0:
+            raise ToolError("old_text not found in %s. %s"
+                            % (path, _closest_region_hint(text, old_text)))
+        if count > 1:
+            raise ToolError(
+                "old_text appears %d times in %s — include more "
+                "context to make it unique" % (count, path))
+        head = "dry-run: would edit %s — nothing written" % path
+        diff = _dry_run_diff(text, text.replace(old_text, new_text), path)
+        return head + ("\n" + diff if diff else "\n(no change)")
+    if name == "delete_file":
+        path = args.get("path", "")
+        p = _resolve(ctx, path)
+        if p == ctx.root:
+            raise ToolError("refusing to delete the project root")
+        if not p.is_file():
+            raise ToolError("no such file: %s" % path)
+        head = "dry-run: would delete %s — nothing deleted" % path
+        old = _dry_run_read_text(p)
+        if old is None:
+            return head
+        diff = _dry_run_diff(old, "", path)
+        return head + ("\n" + diff if diff else "")
+    if name == "move_file":
+        src, dst = args.get("src", ""), args.get("dst", "")
+        src_p = _resolve(ctx, src)
+        dst_p = _resolve(ctx, dst)
+        if not src_p.exists():
+            raise ToolError("no such file or directory: %s" % src)
+        if dst_p.exists():
+            raise ToolError("destination already exists: %s" % dst)
+        return ("dry-run: would move %s to %s — nothing moved"
+                % (src, dst))
+    if name == "remember":
+        fact = _redact_secrets(str(args.get("fact", "")))[:200]
+        return ("dry-run: would remember %r — nothing saved" % fact)
+    return ("dry-run: would run %s — not executed in dry-run mode"
+            % _describe_call(name, args))
+
+
+def format_dry_run_summary(ctx):
+    """End-of-run dry-run summary: every previewed change, in order."""
+    log = getattr(ctx, "dry_run_log", [])
+    if not log:
+        return "Dry-run summary: no changes were previewed; nothing was written."
+    lines = ["Dry-run summary: %d change(s) previewed, nothing was written:"
+             % len(log)]
+    lines.extend("  %d. %s" % (i, entry) for i, entry in enumerate(log, 1))
+    return "\n".join(lines)
+
+
 def run_tool(ctx, name, args):
     debug_log("tool", _describe_call(name, args or {}))
     # Named sub-agent restriction (issue #58): when this context runs as
@@ -10862,8 +10988,12 @@ def run_tool(ctx, name, args):
     if check_permission(ctx, name, args) == "deny":
         return ("error: denied by permission rule in "
                 ".hukix/permissions.json: %s is not allowed here" % name)
-    pre = run_lifecycle_hook(ctx, "PreToolUse",
-                             {"tool_name": name, "tool_input": args or {}})
+    # Dry-run (issue #413): tool hooks are shell commands too, so they
+    # do not run either — a preview must not write through a hook.
+    pre = {"blocked": False, "reason": "", "output": ""} \
+        if getattr(ctx, "dry_run", False) else run_lifecycle_hook(
+            ctx, "PreToolUse",
+            {"tool_name": name, "tool_input": args or {}})
     if pre["blocked"]:
         return ("error: blocked by PreToolUse hook: %s"
                 % (pre["reason"] or "hook exited %d"
@@ -10894,6 +11024,10 @@ def run_tool(ctx, name, args):
         if ctx.plan_mode:
             return ("error: plan mode is ON — MCP tools are blocked too, since "
                     "an external tool may change state outside the project.")
+        if getattr(ctx, "dry_run", False):
+            return ("dry-run: would call MCP tool %s — not executed in "
+                    "dry-run mode, since an external tool may change "
+                    "state outside the project." % name)
         server, remote = MCP_DISPATCH[name]
         try:
             result = server.call(remote, args or {})
@@ -10923,6 +11057,14 @@ def run_tool(ctx, name, args):
             return ("error: plan mode is ON — %s is blocked. Present your plan to the user; "
                     "writes, edits, shell commands and scaffolding unlock when the user "
                     "approves the plan (they toggle plan mode off)." % name)
+        if getattr(ctx, "dry_run", False) and name in DRY_RUN_TOOLS:
+            try:
+                result = _dry_run_preview(ctx, name, args)
+            except ToolError as e:
+                return "error: %s" % e
+            ctx.dry_run_log.append(result.splitlines()[0])
+            ctx.print_fn("[dry-run] " + result)
+            return result
         # An "allow" rule skips the tool's own prompt (run_shell asks first):
         # auto_yes is restored afterwards so one rule never leaks into the
         # next call.
@@ -10960,9 +11102,11 @@ def run_tool(ctx, name, args):
         # error diary (best-effort; early refusals above - plan mode,
         # permissions, hooks - are not agent mistakes and stay out).
         _record_tool_error(ctx, name, result)
-    post = run_lifecycle_hook(ctx, "PostToolUse",
-                               {"tool_name": name, "tool_input": args or {},
-                                "tool_response": result})
+    post = {"blocked": False, "reason": "", "output": ""} \
+        if getattr(ctx, "dry_run", False) else run_lifecycle_hook(
+            ctx, "PostToolUse",
+            {"tool_name": name, "tool_input": args or {},
+             "tool_response": result})
     if post["output"]:
         result += "\n[hook PostToolUse exit 0] %s" % post["output"][:800]
     return result
@@ -20522,6 +20666,7 @@ REPL_COMMANDS = [
     ("/model [name]", "show the current model (local presets also list "
                       "discovered models), or switch to a named model"),
     ("/plan", "toggle plan mode (read-only until a plan is approved)"),
+    ("/dry-run", "toggle dry-run mode (preview plan and diffs, write nothing)"),
     ("/undo", "revert the last file change"),
     ("/undo-task", "revert every file change from the last task (conversation kept; repeat to step back further)"),
     ("/diff", "show everything this session has changed"),
@@ -20905,6 +21050,12 @@ def handle_repl_command(line, session, input_fn=None):
         ctx.plan_mode = not ctx.plan_mode
         print("Plan mode %s." % ("ON — I can only look, not touch" if ctx.plan_mode
                                  else "OFF — writes unlocked"))
+        return True
+    if line == "/dry-run":
+        ctx.dry_run = not ctx.dry_run
+        print("Dry-run mode %s." % ("ON — changes are previewed as diffs, "
+                                    "nothing is written" if ctx.dry_run
+                                    else "OFF — writes unlocked"))
         return True
     if line == "/undo":
         print(ctx.undo_last())
@@ -21726,6 +21877,7 @@ def _build_main_parser():
     ap.add_argument("--allow-shell-env", action="append", default=[], metavar="NAME",
                     help="let shell commands see the named environment variable even though it looks secret (repeatable; adds to shell_env_allowlist in .hukix.json). Secret-looking variables are scrubbed from child processes by default")
     ap.add_argument("--plan", action="store_true", help="start in plan mode (read-only until you approve a plan)")
+    ap.add_argument("--dry-run", action="store_true", help="dry-run mode: preview the plan and diffs for every change without writing anything (mutating tools, shell commands, MCP tools and tool hooks do not run; reads still work)")
     resume_group = ap.add_mutually_exclusive_group()
     resume_group.add_argument("--resume", default=None, help="resume a saved session by name (default name: last)")
     resume_group.add_argument("--continue", dest="continue_session", action="store_true", help="resume the most recent session for this project directory")
@@ -22827,6 +22979,7 @@ def main(argv=None):
                   shell_session_idle_timeout=int(
                       cfg.get("shell_session_idle_timeout") or 900),
                   plan_mode=bool(ns.plan),
+                  dry_run=bool(ns.dry_run),
                   allow_shell=cfg.get("allow_shell") or [],
                   hooks=cfg.get("hooks") or {},
                   system_prompt=system_prompt,
@@ -22975,10 +23128,11 @@ def main(argv=None):
         print("error: %s" % e, file=sys.stderr)
         return 2
 
-    print("Hukix %s — provider %s, model %s, project %s%s%s%s"
+    print("Hukix %s — provider %s, model %s, project %s%s%s%s%s"
           % (VERSION, provider.name, provider.model, ctx.root,
              ", memory: " + mem_name if mem_name else "",
              ", PLAN MODE" if ctx.plan_mode else "",
+             ", DRY RUN" if ctx.dry_run else "",
              ", NO-NETWORK" if ctx.no_network else ""),
           file=sys.stderr if machine_mode else sys.stdout)
     notice = intent_notice(ctx.root, include_project=trusted)
@@ -23204,6 +23358,8 @@ def main(argv=None):
             print("error: model kept emitting malformed tool calls after %d requeries "
                   "(stop_reason: %s)" % (MAX_REQUERIES, outcome),
                   file=sys.stderr)
+        if ctx.dry_run and ctx.dry_run_log:
+            print(format_dry_run_summary(ctx), file=sys.stderr)
         return exit_code
 
     session = ReplSession(
@@ -23267,6 +23423,9 @@ def main(argv=None):
             finalise_run_report(ctx, "last", line,
                                 getattr(ctx, "last_turn_outcome",
                                         TURN_COMPLETED))
+            if ctx.dry_run:
+                print(format_dry_run_summary(ctx))
+                ctx.dry_run_log = []
         except ToolError as e:
             print("error: %s" % e)
             finish_background_tasks(ctx, session.messages)
