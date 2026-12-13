@@ -33,6 +33,8 @@ hukix sessions rename draft final           # rename a saved session (refuses an
 hukix sessions delete old-run               # delete one saved session (see below)
 hukix skills install https://github.com/me/my-skills  # clone a skill pack into ~/.hukix/skills/ (--project for this project)
 hukix skills list                           # list installed skill packs and their source URLs (update / remove manage them)
+hukix diary                                 # list the error diary (issue #362; see below)
+hukix diary weekly                          # weekly review: promote recurring lessons to auto-memory
 ```
 
 Run `hukix --help` for the same flag list from the shell. This
@@ -66,6 +68,7 @@ interactive session.
 | `--max-budget-usd` | number (USD) | none | Hard spending cap for the session: the run stops cleanly with outcome `budget_cap` (exit 3) when estimated spend reaches it. Overrides the `max_budget_usd` config key. |
 | `--session-token-budget` | positive integer (tokens) | none | Hard cap on cumulative session input+output tokens: the user is warned at the warn threshold (default 80%, shown in the per-turn tokens line) and the run stops cleanly with outcome `token_limit` (exit 3) when usage reaches the budget; the saved session stays resumable. Overrides the `session_token_budget` config key. |
 | `--token-budget-warn-threshold` | number, greater than 0 and less than 1 | `0.8` | Fraction of the session token budget at which to warn. Overrides the `token_budget_warn_threshold` config key. |
+| `--text-tool-calls` | — | off | The model has no native function calling: tools are presented in the system prompt as a documented text protocol (one fenced `tool_call` JSON block per call) and calls are parsed back from its replies; history and results are rendered in the same text form. Same effect as `text_tool_calls: true` in `.hukix.json` or `HUKIX_TEXT_TOOL_CALLS=1`. Native-tool models are unaffected. |
 | `--shell-timeout` | integer (seconds) | `300` | Shell command timeout in seconds. Overrides the `shell_timeout` config key. |
 | `--scanner` | path | auto-detected | Path to `loophalt.py` for the built-in security scan. Overrides `LOOPHALT_SCANNER`. |
 | `--system-prompt` | `TEXT` | built-in prompt | Replace the built-in system prompt with `TEXT` (project memory, skills and any appended prompt still follow it). Mutually exclusive with `--system-prompt-file`. |
@@ -94,7 +97,7 @@ interactive session.
 | `hukix runs logs <id>` | `--cwd PATH` (default `.`), `--tail` `N` | Print a run's log — the same events the REPL shows. `--tail` `N` prints only the last `N` lines. Exit 2 for an unknown run id. |
 | `hukix runs attach <id>` | `--cwd PATH` (default `.`) | Print a run's log and follow it until the run finishes, then print the stop reason and the session name. Ctrl-C stops following; the run keeps going. Exit 2 for an unknown run id. |
 | `hukix runs stop <id>` | `--cwd PATH` (default `.`) | Stop a running detached run (signals its whole process group). Stopping a finished run just reports its status. Exit 2 for an unknown run id. |
-| `hukix sessions export [name]` | `--output PATH` | Render a saved session (default `last`) as a Markdown transcript to stdout, or to `PATH` with `--output`. Exit 2 when no such saved session exists. See Session export below. |
+| `hukix sessions export [name]` | `--output PATH` | Render a saved session (default `last`) as a Markdown transcript to stdout, or to `PATH` with `--output` (parent directories are created). Exit 2 when no such saved session exists or `PATH` cannot be written. See Session export below. |
 | `hukix completions <shell>` | — | Print an installable completion script for `bash`, `zsh` or `fish` (exit 2 for any other shell). It completes subcommands, flags, provider names (`--provider`) and saved session names (`--resume`, `sessions export`), reading session names from `~/.hukix/sessions` at completion time; it completes both `hukix` and `hukix`. Install with `eval "$(hukix completions bash)"` (bash), after `compinit` (zsh — or save the output as `_hukix` on `$fpath`), or `hukix completions fish | source` (fish — or save it to `~/.config/fish/completions/hukix.fish`). |
 | `hukix mcp login <server>` | `--cwd PATH` (default `.`), `--no-browser` | Run the OAuth authorisation-code flow (PKCE) for a remote MCP server whose `.hukix.json` entry has an `oauth` block (`client_id`, `authorization_url`, `token_url`, optional `scope`, `client_secret_env`, `redirect_port`). Opens the authorisation page in the browser (`--no-browser` prints the URL instead) and waits on a loopback redirect. The token is stored in `~/.hukix/credentials.json` (mode 0600, never in project config) and sent as a Bearer header; a 401 triggers one refresh attempt, then a clear "run `hukix mcp login <server>` again" error. Exit 0 on success, 1 when login fails, 2 for an unknown server or missing `oauth` config. |
 | `hukix mcp logout <server>` | `--cwd PATH` (default `.`) | Remove the stored OAuth token for a remote MCP server. Exit 0 whether or not a token was stored. |
@@ -112,6 +115,9 @@ interactive session.
 | `hukix sessions search <query...>` | `--limit N` (default 20) | Search message text across saved sessions (case-insensitive; every query word must appear in a session). Prints matching session names with context snippets and the `--resume` command that reopens each one. See Session search below. |
 | `hukix sessions delete <name>` | — | Delete exactly the named saved session's file; other sessions are untouched. Exit 2 with an error when no such session exists or the name is invalid. See Session delete and rename below. |
 | `hukix sessions rename <old> <new>` | — | Rename a saved session so `--resume <new>` finds it. Exit 2 when `<old>` is missing, when `<new>` already names a session (nothing is overwritten), or when either name is invalid. See Session delete and rename below. |
+| `hukix diary` / `hukix diary list` | `--cwd PATH` (default `.`) | List the error diary (`.hukix/error-diary.md`): every recorded failure with its date, category, lesson and origin. Exit 0, even when the diary is empty. See Error diary below. |
+| `hukix diary add <summary...>` | `--category` `NAME` (default `general`), `--lesson` `LESSON`, `--cwd PATH` (default `.`) | Record one failure by hand (flags come before the summary words). The `log_error` tool does the same from inside a session. Exit 2 when the summary is missing or looks like a secret. |
+| `hukix diary weekly` | `--no-promote`, `--cwd PATH` (default `.`) | Review the past seven days of the diary: per-category counts, recurring errors (the same category and summary at least twice), and the lesson candidates. By default the lessons are promoted into auto-memory (`.hukix/memory.md`); `--no-promote` only shows the review. Exit 0. |
 
 
 ## Plugin bundles
@@ -176,6 +182,7 @@ session itself.
 | `/model [name]` | Show the current model (with a local preset — `ollama`, `lmstudio`, `llamacpp`, `vllm` — also list the models the runtime reports from `GET /models`), or switch to a named model. |
 | `/plan` | Toggle plan mode (read-only until a plan is approved). |
 | `/undo` | Revert the last file change. |
+| `/undo-task` | Revert every file change from the last task in one command (creations removed, edits/deletes restored, moves moved back). The conversation is kept, unlike `/rewind`; repeat to step back one more task. |
 | `/diff` | Show everything this session has changed (unified diff per file, with added/removed line counts). |
 | `/commit [hint]` | Draft a conventional commit message from the session diff (small model when configured), show it, and — only after confirmation — stage and commit just the session-changed files. Unrelated dirty files are listed and never included. |
 | `/copy [code]` | Copy the last assistant response (plain text) to the clipboard using the OSC 52 terminal escape, which also works over SSH. With `code`, copy the last fenced code block instead; if there is none, print a message and copy nothing. Your terminal must allow OSC 52 clipboard writes. |
@@ -185,6 +192,7 @@ session itself.
 | `/skills` | List project skills. |
 | `/agents` | List sub-agent definitions (`.hukix/agents/*.md`, user-level `~/.hukix/agents/*.md`; legacy `.hukix/agents/` also works) with their tool restrictions and source. |
 | `/memory` | List auto-memory facts (`.hukix/memory.md`) and their origin. |
+| `/diary [weekly\|add <category> <summary>]` | List the error diary; with `weekly`, run the weekly review and promote recurring lessons to auto-memory; with `add`, record one error under a category. |
 | `/init` | Scan the project (layout, stack signals, test/build commands, conventions found in existing config) and draft a starter memory file. Shows the draft and writes `HUKIX.md` only after confirmation; when a memory file already exists, proposes additions to it instead of overwriting. See Project memory and `/init` below. |
 | `/scan [path]` | Run the Loophalt security scan on a path. |
 | `/save [name]` | Save the session (default name: `last`). |
@@ -227,6 +235,23 @@ repository. Outside a git repository it returns a clear error. It is
 read-only, so it stays available in plan mode and to the read-only
 sub-agent roles.
 
+The `read_pdf` tool extracts the text of a local PDF (a spec, an
+invoice, a paper) without adding a dependency. It reads the objects
+of the file (including compressed object streams), inflates
+FlateDecode streams with `zlib` (ASCII85 and ASCIIHex too), and
+decodes the text-showing operators (`Tj`, `TJ`, `'`, `"`) of each
+page through the font's `ToUnicode` CMap, or its single-byte
+encoding when there is none. The result is the page count and one
+`--- page N ---` section per page; `start_page`/`end_page` pick a
+range, at most 50 pages come back per call, and the usual tool-result
+size bound applies. The path is confined to the project root like
+`read_file`, and files over 20 MB are refused. An encrypted PDF, a
+stream filter it does not support, a PDF with only scanned images,
+or fonts with no Unicode mapping produce an error that names the
+limitation, never undecoded bytes presented as text. It is
+read-only, so it stays available in plan mode and to the read-only
+sub-agent roles.
+
 ## Configuration file (`.hukix.json`)
 
 Read from the project root (`--cwd`). Unknown keys warn; malformed
@@ -240,6 +265,7 @@ file with `hukix config validate`.
 | `small_model` | non-empty string | the main model | Cheap model for compaction summaries and sub-agent turns. The `--small-model` flag overrides it. |
 | `fallback_models` | array of strings | `[]` | Ordered fallback models tried in order when the primary provider fails with a rate-limit, network, model-not-found or other transient error; auth errors never fall back, and every switch is printed. Each entry is `"provider:model"` or a bare model name (same provider as the primary). Entries that cannot be constructed (e.g. a missing API key) warn and are skipped. |
 | `max_steps` | positive integer | `40` | Max model/tool steps per turn. The `--max-steps` flag overrides it. |
+| `text_tool_calls` | boolean | `false` | Mark the model as having no native function calling; use the text tool-calling protocol (see `--text-tool-calls`). |
 | `max_budget_usd` | positive number (USD) | none | Hard spending cap for the session, priced from the session's token usage. The `--max-budget-usd` flag overrides it. |
 | `session_token_budget` | positive integer (tokens) | none | Hard cap on cumulative session input+output tokens (restored on resume, so a resumed session keeps counting against it). The `--session-token-budget` flag overrides it. |
 | `token_budget_warn_threshold` | number, greater than 0 and less than 1 | `0.8` | Fraction of `session_token_budget` at which the user is warned. The `--token-budget-warn-threshold` flag overrides it. |
@@ -289,6 +315,7 @@ also listed per provider in docs/providers.md.
 | `LOOPHALT_AGENT_MODEL` | — | Fallback model name, used when `HUKIX_MODEL` is unset. |
 | `HUKIX_SMALL_MODEL` | the main model | Cheap model for compaction summaries and sub-agent turns when neither `--small-model` nor the `small_model` config key is set. |
 | `LOOPHALT_AGENT_SMALL_MODEL` | — | Fallback small-model name, used when `HUKIX_SMALL_MODEL` is unset. |
+| `HUKIX_TEXT_TOOL_CALLS` | unset | Set to `1` to use the text tool-calling protocol for models without native function calling (see `--text-tool-calls`). |
 | `HUKIX_CONTEXT_BUDGET` | `150000` (or the provider's own budget) | Token budget the context guard enforces; a positive integer overrides the default. |
 | `HUKIX_CREDENTIALS_FILE` | `~/.hukix/credentials.json` | Where MCP OAuth tokens are stored (see `hukix mcp login`). |
 | `HUKIX_TRUST_FILE` | `~/.hukix/trusted-folders.json` | Where folder trust is stored (see Folder trust below). |
@@ -374,7 +401,12 @@ counts toward the rule total there).
 `hukix sessions export <name>` renders a saved session as a clean
 Markdown transcript instead of the raw session JSON: a header (date,
 provider, model, project, token usage), then user turns, assistant
-text, tool calls with their arguments, and tool results. Long tool
+text, tool calls with their arguments, and tool results. A session
+with a recorded todo plan gets a task-list section (`- [x]` done,
+`- [ ]` pending or in progress) between the header and the turns.
+Structured content blocks render as their text, and image payloads
+become `[image: <media-type>]` placeholders naming the type without
+embedding the image data. Long tool
 results and arguments are truncated with a note saying how much was
 cut. Secrets are redacted with the same redactor the debug log uses
 (environment values whose names look secret, plus `Authorization` /
@@ -385,7 +417,8 @@ same way the terminal display strips them.
   Prints the transcript to stdout; exit 2 when no such saved session
   exists.
 - `--output PATH` — write the transcript to `PATH` instead of
-  stdout.
+  stdout, creating parent directories as needed; exit 2 with a clean
+  error (no traceback) when `PATH` cannot be written.
 - `/export [name]` in the REPL — writes `<name>.md` into the project
   root and prints the path. With no name it exports the current live
   session as `last.md`; with a name it exports that saved session.
@@ -528,6 +561,34 @@ Each failing check prints a `fix:` line with the concrete next step.
 Exit 0 when every check passes (warnings allowed); exit 1 when any
 check fails, so `hukix doctor` can gate scripts.
 
+## Error diary and weekly review
+
+The error diary (`.hukix/error-diary.md`, plain Markdown you can read,
+edit or delete lines from) is the Self Teacher ledger of mistakes:
+one line per failure, dated and categorised, with the lesson learned
+when there is one.
+
+- Failed tool calls are recorded automatically (category: the tool
+  name, source: the tool), best-effort, without touching the `/undo`
+  stack. Plan-mode blocks, permission refusals and hook blocks are
+  not agent mistakes and are not recorded.
+- `log_error` (tool) and `hukix diary add` (shell) record a failure
+  together with its lesson. Secret-looking text (the same denylist
+  and redactor as auto-memory) is refused on these paths and skipped
+  on the automatic one; nothing secret is stored.
+- `/diary` and `hukix diary` list the diary. `/diary add <category>
+  <summary>` records one entry in the REPL.
+- `hukix diary weekly` (or `/diary weekly`) reviews the past seven
+  days: counts by category, recurring errors (same category and
+  summary at least twice), and lesson candidates. It then promotes
+  those lessons into auto-memory under the usual remember rules
+  (duplicates are skipped, secrets refused, the store cap applies),
+  so the next session loads the lesson instead of re-learning it.
+  `--no-promote` shows the review without saving anything. Running
+  `hukix diary weekly` from cron once a week is the intended rhythm;
+  the shipped `self-teacher` skill (`.hukix/skills/self-teacher/`)
+  tells the agent when to log an error and how to phrase the lesson.
+
 ## Folder trust
 
 Cloning a stranger's repo and running Hukix in it used to execute that
@@ -643,6 +704,9 @@ it lists the checkpoints, prompts for an id when none is given,
 undoes the file changes made after it, and saves the rewound state
 as a new `fork-<id>-<timestamp>` session — continue from there with
 `--resume fork-<id>-<timestamp>`. The original session is untouched.
+`/undo-task` is the lighter form: it reverts only the files the last
+task changed, keeps the conversation as it is, and each repeat steps
+back one more task.
 
 ## Run reports
 
