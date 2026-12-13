@@ -753,6 +753,33 @@ TOOL_SPECS = [
         "required": [],
     },
     {
+        "name": "cost_lens",
+        "description": ("Estimate what building a feature will cost to RUN, before building it: "
+                        "given the feature description and expected usage (calls per day, input "
+                        "and output tokens per call, optional cached-input share), price one "
+                        "call, a day, a month and a year on the current provider/model (or a "
+                        "named provider/model) using the same price table and .hukix.json "
+                        "pricing overrides as the session cost meter. Use it when the user asks "
+                        "what a feature will cost, or before building anything that calls a "
+                        "model per user/request. Token counts may be omitted: they are then "
+                        "estimated from the description length and labelled as a rough guess. "
+                        "An unpriced model reports the token volumes and says the cost is "
+                        "unknown instead of inventing a figure."),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "feature": {"type": "string", "description": "What the feature does, in a sentence or two"},
+                "calls_per_day": {"type": "number", "description": "Expected model calls per day (default 100)"},
+                "input_tokens_per_call": {"type": "integer", "description": "Input tokens per call; omit to estimate from the description"},
+                "output_tokens_per_call": {"type": "integer", "description": "Output tokens per call; omit to estimate from the description"},
+                "cached_input_share": {"type": "number", "description": "Share of input tokens served from cache, 0-1 (default 0)"},
+                "provider": {"type": "string", "description": "Provider to price on (default: the session provider)"},
+                "model": {"type": "string", "description": "Model to price on (default: the session model)"},
+            },
+            "required": ["feature"],
+        },
+    },
+    {
         "name": "todo_write",
         "description": ("Record your visible plan for the current task: a list of steps with statuses "
                         "(pending / in_progress / done). Use it at the start of any multi-step task and "
@@ -7692,6 +7719,147 @@ def tool_site_check(ctx, path="."):
     return "\n".join(lines)
 
 
+# Cost Lens (issue #355): estimate a feature's running cost before
+# building it, priced by the same table/overrides as the session cost
+# meter (estimate_cost/_price_for, defined with the pricing table
+# further down and resolved at call time, like Context.note_usage).
+_COST_LENS_DAYS_PER_MONTH = 30
+_COST_LENS_DAYS_PER_YEAR = 365
+
+
+def _cost_lens_token_guess(feature):
+    """Rough (input, output) tokens per call from a description.
+
+    Only a fallback for when the caller gives no token counts: a
+    base prompt/context allowance plus ~4 chars/token of description
+    on the input side, and a typical short reply on the output side.
+    Always labelled a guess in the report — never presented as a
+    measurement.
+    """
+    desc_tokens = max(1, len(feature or "") // 4)
+    return 1000 + desc_tokens, 500
+
+
+def cost_lens_estimate(feature, calls_per_day=100,
+                       input_tokens_per_call=None,
+                       output_tokens_per_call=None,
+                       cached_input_share=0.0,
+                       provider_name=None, model=None, pricing=None):
+    """Price a feature's running cost; returns a report dict.
+
+    Per-call usage is priced with estimate_cost, so config pricing
+    overrides, cached-input rates, local-runtime $0 and the
+    unknown-model-stays-unknown rule all match the session meter.
+    Costs are None when the model is unpriced; token volumes are
+    always reported so the estimate is still useful.
+    """
+    feature = (feature or "").strip()
+    if not feature:
+        raise ToolError("cost_lens needs a feature description")
+    try:
+        calls = float(calls_per_day)
+    except (TypeError, ValueError):
+        raise ToolError("cost_lens calls_per_day must be a number")
+    if calls <= 0:
+        raise ToolError("cost_lens calls_per_day must be positive")
+    try:
+        share = float(cached_input_share or 0.0)
+    except (TypeError, ValueError):
+        raise ToolError("cost_lens cached_input_share must be 0-1")
+    if not 0.0 <= share <= 1.0:
+        raise ToolError("cost_lens cached_input_share must be 0-1")
+    guessed = input_tokens_per_call is None or output_tokens_per_call is None
+    guess_in, guess_out = _cost_lens_token_guess(feature)
+    input_n = guess_in if input_tokens_per_call is None else _usage_int(input_tokens_per_call)
+    output_n = guess_out if output_tokens_per_call is None else _usage_int(output_tokens_per_call)
+    cached_n = int(round(input_n * share))
+    usage = {"input": input_n, "output": output_n, "cached_input": cached_n}
+    per_call = estimate_cost(provider_name, model, usage, pricing)
+    rates = _price_for(provider_name, model, pricing)
+    def scale(days):
+        return None if per_call is None else per_call * calls * days
+    return {
+        "feature": feature,
+        "provider": (provider_name or "").strip().lower() or None,
+        "model": (model or "").strip() or None,
+        "calls_per_day": calls,
+        "input_tokens_per_call": input_n,
+        "output_tokens_per_call": output_n,
+        "cached_input_tokens_per_call": cached_n,
+        "tokens_guessed": guessed,
+        "rates_usd_per_million": rates,
+        "cost_per_call_usd": per_call,
+        "cost_per_day_usd": scale(1),
+        "cost_per_month_usd": scale(_COST_LENS_DAYS_PER_MONTH),
+        "cost_per_year_usd": scale(_COST_LENS_DAYS_PER_YEAR),
+        "tokens_per_day": int(round((input_n + output_n) * calls)),
+        "tokens_per_month": int(round((input_n + output_n) * calls
+                                      * _COST_LENS_DAYS_PER_MONTH)),
+    }
+
+
+def format_cost_lens(report):
+    """Human-readable Cost Lens report; dollars always labelled est."""
+    who = "/".join(x for x in (report["provider"], report["model"]) if x) \
+        or "current provider/model"
+    calls = report["calls_per_day"]
+    calls_txt = ("%g" % calls)
+    lines = ["Cost Lens: %s" % report["feature"],
+             "Priced on %s · %s call(s)/day · %d input + %d output "
+             "tokens/call%s"
+             % (who, calls_txt, report["input_tokens_per_call"],
+                report["output_tokens_per_call"],
+                (" (%d cached)" % report["cached_input_tokens_per_call"])
+                if report["cached_input_tokens_per_call"] else "")]
+    if report["tokens_guessed"]:
+        lines.append("Token counts are a rough guess from the "
+                     "description — pass input/output_tokens_per_call "
+                     "for a firmer estimate.")
+    if report["cost_per_call_usd"] is None:
+        lines.append("Cost unknown: no price is known for %s, so no "
+                     "figure is invented. Volume: %d tokens/day, "
+                     "%d tokens/month. Add a 'pricing' override in "
+                     ".hukix.json to price it."
+                     % (who, report["tokens_per_day"],
+                        report["tokens_per_month"]))
+        return "\n".join(lines)
+    rates = report["rates_usd_per_million"]
+    lines.append("Rates (USD per 1M tokens): input %g · cached %g · "
+                 "output %g" % (rates[0], rates[2], rates[1]))
+    lines.append("Est. cost: %s/call · %s/day · %s/month · %s/year"
+                 % (_format_usd(report["cost_per_call_usd"]),
+                    _format_usd(report["cost_per_day_usd"]),
+                    _format_usd(report["cost_per_month_usd"]),
+                    _format_usd(report["cost_per_year_usd"])))
+    lines.append("Volume: %d tokens/day · %d tokens/month. Estimate "
+                 "only — actual spend depends on the provider's "
+                 "current pricing and caching."
+                 % (report["tokens_per_day"], report["tokens_per_month"]))
+    return "\n".join(lines)
+
+
+def tool_cost_lens(ctx, feature, calls_per_day=100,
+                   input_tokens_per_call=None, output_tokens_per_call=None,
+                   cached_input_share=0.0, provider=None, model=None):
+    """Estimate a feature's running cost before building it (#355).
+
+    Defaults to the session provider/model and the session's pricing
+    overrides, so the estimate matches what /cost would later meter.
+    Read-only: prices numbers, changes nothing.
+    """
+    session_provider = getattr(ctx, "provider", None)
+    provider_name = provider or getattr(session_provider, "name", None)
+    model_name = model or getattr(session_provider, "model", None)
+    report = cost_lens_estimate(
+        feature, calls_per_day=calls_per_day,
+        input_tokens_per_call=input_tokens_per_call,
+        output_tokens_per_call=output_tokens_per_call,
+        cached_input_share=cached_input_share,
+        provider_name=provider_name, model=model_name,
+        pricing=getattr(ctx, "pricing", None))
+    return format_cost_lens(report)
+
+
 def _shell_first_word(command):
     """First shell word of command, or None when it cannot be parsed."""
     try:
@@ -9794,6 +9962,7 @@ TOOL_FUNCS = {
     "site_info": tool_site_info,
     "site_check": tool_site_check,
     "serve_site": tool_serve_site,
+    "cost_lens": tool_cost_lens,
     "todo_write": tool_todo_write,
     "ask_user": tool_ask_user,
     "loophalt_scan": tool_loophalt_scan,
@@ -9825,7 +9994,7 @@ READ_ONLY_TOOLS = frozenset({
     "read_file", "read_many_files", "view_image", "read_pdf", "list_files",
     "repo_digest", "repo_diagram", "ownership_map", "setup_manual", "grep",
     "search_code", "lsp", "task_output", "read_url", "web_search", "site_info",
-    "site_check", "loophalt_scan", "use_skill", "list_automations",
+    "site_check", "loophalt_scan", "use_skill", "list_automations", "cost_lens",
     "git_info",
 })
 
