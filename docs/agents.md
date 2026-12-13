@@ -130,3 +130,10 @@ a failing child still reports its disposition in its result slot.
 Worktree isolation needs a git repository; outside one it is a clean
 error, and the default (no `isolation`) keeps the old shared-tree
 behaviour.
+
+The detached-run counterpart is `hukix run --detach --worktree`
+(issue #391): a background run gets the same kind of temporary
+worktree (branch `hukix/run-<id>`), and its changes come back as
+`.hukix/runs/<id>/changes.patch` when it finishes instead of being
+left in the main checkout. See "Detached background runs" in
+[cli-reference.md](cli-reference.md).

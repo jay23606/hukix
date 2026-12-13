@@ -18,6 +18,7 @@ hukix --review 123 --post                   # review PR #123 and post the review
 hukix --automate "check PRs every 15m"      # design + save an automation
 hukix --run-automations                     # run every due automation once (for cron)
 hukix run --detach "refactor the auth module" # start a task in the background and return its run id (see below)
+hukix run --detach --worktree "fix the failing tests" # same, isolated in its own git worktree for parallel runs (see below)
 hukix runs list                             # list detached background runs (logs / attach / stop)
 hukix config validate                       # check every config layer without starting a session
 hukix config show                           # print the effective config with each value's source layer
@@ -98,7 +99,7 @@ interactive session.
 | `hukix doctor` | `--cwd PATH` (default `.`) | Run the setup checkup without starting a session (see Doctor below). Exit 0 when every check passes (warnings allowed); exit 1 when any check fails, so it can gate scripts. |
 | `hukix dream` | `--cwd PATH` (default `.`), `--path PATH` (default `.`), `--limit N` (default `10`), `--output PATH` | Build the nightly repo improvement list (Dreaming Agent, issue #361): stale TODO/FIXME/HACK/XXX markers, Python modules no test file mentions, and files over 500 lines, ranked markers first (see Dream below). Prints the Markdown report; with `--output` also writes it to `PATH`. Exit 0 on success, 2 for a bad path or limit. |
 | `hukix wiki [build\|ask\|status]` | `--cwd PATH` (default `.`) | Generate the repo wiki (issue #299): index the tree, manifests, entry points and per-directory summaries, cached under `.hukix/wiki/` keyed by git HEAD, and write `.hukix/wiki/overview.md` plus `.hukix/wiki/modules/<module>.md` (one page per top-level module, with a mermaid architecture diagram from the import graph). Steering in `.hukix/wiki.json` excludes paths (`exclude` globs) and forces top-level pages (`top_level` paths). `ask <question>` answers from the index, citing real file paths (and lines for symbols); an answer with no matching source is labelled inference. `status` reports whether the cached index matches the current HEAD. Exit 0 on success, 2 for a usage error. |
-| `hukix run <task...>` | `--detach`, `--cwd PATH` (default `.`) | Run one task: in the foreground exactly like a bare one-shot prompt, or detached in the background with `--detach` (see Detached background runs below). Exit 2 when no provider can be built. |
+| `hukix run <task...>` | `--detach`, `--worktree`, `--cwd PATH` (default `.`) | Run one task: in the foreground exactly like a bare one-shot prompt, or detached in the background with `--detach` (see Detached background runs below). `--worktree` only applies with `--detach` (using it in the foreground is a usage error, exit 2). Exit 2 when no provider can be built. |
 | `hukix runs list` | `--cwd PATH` (default `.`) | List detached background runs, newest first, with status, start time and task. |
 | `hukix runs logs <id>` | `--cwd PATH` (default `.`), `--tail` `N` | Print a run's log — the same events the REPL shows. `--tail` `N` prints only the last `N` lines. Exit 2 for an unknown run id. |
 | `hukix runs attach <id>` | `--cwd PATH` (default `.`) | Print a run's log and follow it until the run finishes, then print the stop reason and the session name. Ctrl-C stops following; the run keeps going. Exit 2 for an unknown run id. |
@@ -726,6 +727,28 @@ you do something else.
   (the `--yes` semantics — a run that stopped to ask would wait
   forever) and `ask_user` takes its no-user fallback. Run ids look
   like `run-20261209-091500-a1b2`.
+- `--worktree` (issue #391) isolates parallel detached runs from
+  each other and from the main checkout: `hukix run --detach
+  --worktree "<task>"` gives the run its own temporary git worktree
+  on a scratch branch (`hukix/run-<id>`, under the system temp
+  directory), and the worker edits only there. The record in
+  `run.json` gains `worktree` (path, branch, original root),
+  `worktree_stat`, `patch` and `worktree_removed`; `hukix runs list`
+  marks such runs with their branch and `hukix runs attach` prints
+  the patch line when it finishes. On completion (or `runs stop`, or
+  a worker that died without writing its report) the run's changes
+  are written to `.hukix/runs/<id>/changes.patch` and the worktree
+  and scratch branch are removed: apply the patch in the project
+  root with `git apply` to land the work. The worktree starts at the
+  committed HEAD, so uncommitted changes in the main checkout are
+  not carried over (commit or stash them first); the folder-trust
+  decision and `.hukix.json` config still come from the main
+  checkout. `--worktree` needs a git repository with at least one
+  commit and fails with exit 2 (no run record left behind) when
+  there is none; without `--detach` it is a usage error. Plain
+  detached runs (no `--worktree`) keep the shared-checkout
+  behaviour. This is the detached-run counterpart of the sub-agent
+  `isolation: "worktree"` option (see docs/agents.md).
 
 ## Shell hardening: environment scrubbing and `--no-network`
 

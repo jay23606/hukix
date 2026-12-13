@@ -102,6 +102,7 @@ hukix --disallowed-tools web_search,read_url "update the API docs"        # drop
 hukix --resume my-session                   # pick a saved session back up
 hukix --automate "check PRs every 15m"      # design + save an automation (see below)
 hukix --run-automations                     # run every due automation once (for cron)
+hukix run --detach --worktree "fix the failing tests" # background run isolated in its own git worktree, so parallel runs cannot corrupt each other; its changes come back as .hukix/runs/<id>/changes.patch
 hukix --system-prompt "You are terse." "..."       # replace the built-in system prompt
 hukix --append-system-prompt-file extra.md "..."   # append after the memory file
 hukix --session-token-budget 200000 "..."  # cap cumulative session tokens (warns at 80%, stops cleanly at the budget)
