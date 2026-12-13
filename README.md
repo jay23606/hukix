@@ -155,10 +155,10 @@ A whole repository of skills and commands can be installed as a pack with `hukix
 own, see [docs/writing-skills.md](docs/writing-skills.md), which
 explains the SKILL.md format, when the model loads a skill versus when
 you run a slash command, how to test a skill locally, and common
-mistakes; four worked examples (`release-notes`, `test-writing`,
+mistakes; five worked examples (`release-notes`, `test-writing`,
 `backend-patterns`, the ECC backend-patterns skill adapted for
-Hukix's Flask, FastAPI, Express and Next.js scaffolds, and
-`change-impact`) ship in the repo. Sub-agent definitions are the
+Hukix's Flask, FastAPI, Express and Next.js scaffolds, `change-impact`,
+and `api-design`) ship in the repo. Sub-agent definitions are the
 same idea for reusable
 agent roles. Three built-in roles ship with the agent — `explore`
 (read-only search that reports back with file:line findings), `plan`

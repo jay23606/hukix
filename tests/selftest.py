@@ -5311,8 +5311,9 @@ class TestSkills(unittest.TestCase):
         self.assertIn("test-writing", skills)
         self.assertIn("backend-patterns", skills)
         self.assertIn("change-impact", skills)
+        self.assertIn("api-design", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
-                     "change-impact"):
+                     "change-impact", "api-design"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -5347,6 +5348,21 @@ class TestSkills(unittest.TestCase):
         self.assertIn("Express", out)
         out = la.run_tool(ctx, "use_skill", {"name": "change-impact"})
         self.assertIn("git diff", out)
+        out = la.run_tool(ctx, "use_skill", {"name": "api-design"})
+        self.assertIn("/api/v1", out)
+
+    def test_shipped_api_design_example(self):
+        # The api-design example (adapted from the ECC api-design
+        # skill, rewritten for Hukix) must carry the contract points
+        # a Hukix-built API is held to, stated as steps the agent
+        # follows in this repo's projects, not generic prose.
+        skills = la.load_skills(REPO_ROOT)
+        body = skills["api-design"]["body"]
+        for needle in ("201", "204", "401", "403", "404", "409",
+                       "422", "429", "per_page", "cursor",
+                       "/api/v1", "loophalt_scan", "serve_site"):
+            self.assertIn(needle, body, needle)
+        self.assertIn("REST APIs", skills["api-design"]["description"])
 
     def test_guide_exists_and_matches_examples(self):
         guide = REPO_ROOT / "docs" / "writing-skills.md"
@@ -5354,11 +5370,13 @@ class TestSkills(unittest.TestCase):
         text = guide.read_text(encoding="utf-8")
         lowered = text.lower()
         for needle in ("release-notes", "test-writing", "backend-patterns",
-                       "change-impact", "frontmatter",
+                       "change-impact", "api-design", "frontmatter",
                        "slash command", "common mistakes", "16,000"):
             self.assertIn(needle, lowered, needle)
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn("docs/writing-skills.md", readme)
+        self.assertIn("backend-patterns", readme)
+        self.assertIn("api-design", readme)
 
 
 class TestUserExtensions(unittest.TestCase):
