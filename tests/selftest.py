@@ -606,6 +606,48 @@ class ToolTest(unittest.TestCase):
         out = la.run_tool(self.ctx, "repo_diagram", {"path": "nope"})
         self.assertIn("not a directory", out)
 
+    def test_repo_digest_remote_rejects_escaping_subdir_and_branch(self):
+        for url in ("https://github.com/o/r/tree/main/../../etc",
+                    "https://github.com/o/r/tree/main/%2e%2e/%2e%2e/etc",
+                    "https://github.com/o/r/tree/--upload-pack=touch",
+                    "https://github.com/../r"):
+            out = la.run_tool(self.ctx, "repo_digest", {"url": url})
+            self.assertTrue(
+                "escapes" in out or "invalid" in out,
+                "%s -> %s" % (url, out))
+
+    def test_repo_digest_remote_oversized_refused_before_download(self):
+        with patch.object(la, "_digest_github_repo_size_kb",
+                          return_value=10 ** 9) as size, \
+                patch.object(la.subprocess, "run") as run:
+            out = la.run_tool(
+                self.ctx, "repo_digest",
+                {"url": "https://github.com/big/repo"})
+        size.assert_called_once_with("big", "repo")
+        run.assert_not_called()
+        self.assertIn("refused before download", out)
+
+    def test_repo_digest_remote_404_is_clear(self):
+        error = urllib.error.HTTPError(
+            "https://api.github.com/repos/o/nope", 404, "Not Found",
+            hdrs=None, fp=None)
+        with patch.object(la.urllib.request, "urlopen",
+                          side_effect=error):
+            out = la.run_tool(
+                self.ctx, "repo_digest",
+                {"url": "https://github.com/o/nope"})
+        self.assertIn("not found or private", out)
+
+    def test_repo_digest_remote_refused_in_no_network_mode(self):
+        ctx = la.Context(self.root, auto_yes=True, no_network=True,
+                         print_fn=lambda s: None)
+        with patch.object(la, "_digest_github_repo_size_kb") as size:
+            out = la.run_tool(
+                ctx, "repo_digest",
+                {"url": "https://github.com/o/r"})
+        size.assert_not_called()
+        self.assertIn("--no-network", out)
+
     def test_shell_declined_without_approval(self):
         answers = iter(["n"])
         ctx = la.Context(self.root, auto_yes=False,
@@ -2728,6 +2770,22 @@ class TestV03Features(unittest.TestCase):
         out = la.run_tool(ctx, "run_shell", {"command": "echo $(id)"})
         self.assertEqual(out, "user declined to run this command")
         out = la.run_tool(ctx, "run_shell", {"command": "echo `id`"})
+        self.assertEqual(out, "user declined to run this command")
+
+    def test_shell_allowlist_escaped_quote_still_prompts(self):
+        # \" is a literal quote character, not a quote opener, so the
+        # ; after it really chains a second command and must prompt
+        # even though echo is allowlisted. Same for \'.
+        answers = iter(["n", "n"])
+        ctx = la.Context(self.tmp, auto_yes=False,
+                         input_fn=lambda prompt: next(answers),
+                         print_fn=lambda s: None,
+                         allow_shell=["echo"])
+        out = la.run_tool(ctx, "run_shell",
+                          {"command": r'echo \"; echo pwned; echo \"'})
+        self.assertEqual(out, "user declined to run this command")
+        out = la.run_tool(ctx, "run_shell",
+                          {"command": r"echo \'; echo pwned; echo \'"})
         self.assertEqual(out, "user declined to run this command")
 
     def test_shell_allowlist_quoted_separator_stays_approved(self):
@@ -5252,7 +5310,9 @@ class TestSkills(unittest.TestCase):
         self.assertIn("release-notes", skills)
         self.assertIn("test-writing", skills)
         self.assertIn("backend-patterns", skills)
-        for name in ("release-notes", "test-writing", "backend-patterns"):
+        self.assertIn("change-impact", skills)
+        for name in ("release-notes", "test-writing", "backend-patterns",
+                     "change-impact"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -5272,6 +5332,8 @@ class TestSkills(unittest.TestCase):
         self.assertIn("cache-aside", bp_body)
         self.assertIn("loophalt_scan", bp_body)
         self.assertLessEqual(len(bp_body), 16000)
+        self.assertIn("unverified", skills["change-impact"]["body"])
+        self.assertIn("git diff", skills["change-impact"]["body"])
 
     def test_shipped_examples_usable_via_use_skill(self):
         ctx = la.Context(self.tmp, print_fn=lambda s: None)
@@ -5283,6 +5345,8 @@ class TestSkills(unittest.TestCase):
         out = la.run_tool(ctx, "use_skill", {"name": "backend-patterns"})
         self.assertIn("N+1", out)
         self.assertIn("Express", out)
+        out = la.run_tool(ctx, "use_skill", {"name": "change-impact"})
+        self.assertIn("git diff", out)
 
     def test_guide_exists_and_matches_examples(self):
         guide = REPO_ROOT / "docs" / "writing-skills.md"
@@ -5290,7 +5354,7 @@ class TestSkills(unittest.TestCase):
         text = guide.read_text(encoding="utf-8")
         lowered = text.lower()
         for needle in ("release-notes", "test-writing", "backend-patterns",
-                       "frontmatter",
+                       "change-impact", "frontmatter",
                        "slash command", "common mistakes", "16,000"):
             self.assertIn(needle, lowered, needle)
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
@@ -6095,7 +6159,9 @@ class TestPromptCaching(unittest.TestCase):
             la.agent_turn(provider, ctx, [], "hi", system="sys",
                           stats=stats)
             line = " ".join(shown)
-            self.assertIn("[tokens: 100 in (80 cached) / 5 out]", line)
+            self.assertIn("[tokens: 100 in (80 cached) / 5 out"
+                          " \u00b7 est. cost unknown (some usage unpriced)]",
+                          line)
             self.assertEqual(stats["usage"], {"input": 100, "output": 5,
                                               "cached_input": 80})
             self.assertEqual(ctx.usage_cached_input, 80)
@@ -6109,7 +6175,8 @@ class TestPromptCaching(unittest.TestCase):
                 [{"text": "done",
                   "usage": {"input": 100, "output": 5}}])
             la.agent_turn(provider2, ctx2, [], "hi", system="sys")
-            self.assertIn("[tokens: 100 in / 5 out]", " ".join(shown))
+            self.assertIn("[tokens: 100 in / 5 out \u00b7 est. cost unknown"
+                          " (some usage unpriced)]", " ".join(shown))
             self.assertNotIn("cached", " ".join(shown))
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
@@ -9305,6 +9372,161 @@ class TestGitInfo(unittest.TestCase):
         self.assertIn("git_info", la.READ_ONLY_TOOLS)
 
 
+class TestReadPdf(unittest.TestCase):
+    # read_pdf tool (issue #317): text out of a local PDF with the
+    # standard library only; what it cannot read is said, not guessed.
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ctx = la.Context(self.root, auto_yes=True, print_fn=lambda s: None)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    @staticmethod
+    def build_pdf(pages, fonts=None, trailer_extra=b""):
+        """A small PDF from raw syntax: one Flate content stream per page.
+
+        `pages` holds each page's content stream; `fonts` maps a font
+        resource name to its dictionary body (a ToUnicode CMap may
+        follow it as the next object, referenced as `{cmap}`).
+        """
+        objects = []
+
+        def add(body):
+            objects.append(body)
+            return len(objects)
+
+        font_refs = {}
+        for name, (font, cmap) in (fonts or {}).items():
+            num = add(None)
+            if cmap is not None:
+                data = zlib.compress(cmap)
+                cmap_num = add(b"<< /Length %d /Filter /FlateDecode >>\nstream\n"
+                               % len(data) + data + b"\nendstream")
+                font = font.replace(b"{cmap}", b"%d 0 R" % cmap_num)
+            objects[num - 1] = font
+            font_refs[name] = num
+        font_dict = b" ".join(b"/%s %d 0 R" % (n.encode(), num)
+                              for n, num in font_refs.items())
+        pages_num = add(None)
+        kids = []
+        for content in pages:
+            data = zlib.compress(content)
+            stream = add(b"<< /Length %d /Filter /FlateDecode >>\nstream\n"
+                         % len(data) + data + b"\nendstream")
+            kids.append(add(b"<< /Type /Page /Parent %d 0 R /Contents %d 0 R >>"
+                            % (pages_num, stream)))
+        objects[pages_num - 1] = (
+            b"<< /Type /Pages /Resources << /Font << %s >> >> /Kids [%s] "
+            b"/Count %d >>" % (font_dict, b" ".join(b"%d 0 R" % k for k in kids),
+                               len(kids)))
+        root = add(b"<< /Type /Catalog /Pages %d 0 R >>" % pages_num)
+        out = bytearray(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n")
+        offsets = []
+        for i, body in enumerate(objects, 1):
+            offsets.append(len(out))
+            out += b"%d 0 obj\n" % i + body + b"\nendobj\n"
+        xref = len(out)
+        out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
+        for off in offsets:
+            out += b"%010d 00000 n \n" % off
+        out += (b"trailer\n<< /Size %d /Root %d 0 R %s>>\nstartxref\n%d\n%%%%EOF\n"
+                % (len(objects) + 1, root, trailer_extra, xref))
+        return bytes(out)
+
+    HELVETICA = (b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica "
+                 b"/Encoding /WinAnsiEncoding >>", None)
+
+    def write(self, name, data):
+        (self.root / name).write_bytes(data)
+
+    def test_extracts_known_text_page_by_page(self):
+        self.write("spec.pdf", self.build_pdf(
+            [b"BT /F1 12 Tf 72 720 Td (Invoice \\(draft\\) n\\351 42) Tj "
+             b"0 -14 Td [(Total) -300 (due)] TJ ET",
+             b"BT /F1 12 Tf 72 720 Td (Second page) Tj ET"],
+            {"F1": self.HELVETICA}))
+        out = la.run_tool(self.ctx, "read_pdf", {"path": "spec.pdf"})
+        self.assertIn("spec.pdf: 2 page(s)", out)
+        self.assertIn("--- page 1 ---\nInvoice (draft) n\u00e9 42\nTotal due", out)
+        self.assertIn("--- page 2 ---\nSecond page", out)
+        out = la.run_tool(self.ctx, "read_pdf", {"path": "spec.pdf",
+                                                 "start_page": 2})
+        self.assertIn("showing pages 2-2", out)
+        self.assertNotIn("Invoice", out)
+        out = la.run_tool(self.ctx, "read_pdf", {"path": "spec.pdf",
+                                                 "start_page": 3})
+        self.assertIn("past the last page (2)", out)
+
+    def test_two_byte_font_is_read_through_its_tounicode_cmap(self):
+        cmap = (b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n"
+                b"1 begincodespacerange <0000> <FFFF> endcodespacerange\n"
+                b"2 beginbfchar <0003> <0020> <0010> <00E9> endbfchar\n"
+                b"1 beginbfrange <0024> <0026> <0043> endbfrange\n"
+                b"endcmap CMapName currentdict /CMap defineresource pop end end")
+        font = (b"<< /Type /Font /Subtype /Type0 /BaseFont /ABCDEF+Sans "
+                b"/Encoding /Identity-H /ToUnicode {cmap} >>", cmap)
+        self.write("cid.pdf", self.build_pdf(
+            [b"BT /F2 10 Tf 1 0 0 1 72 720 Tm <0024002500260003002400100026> Tj ET"],
+            {"F2": font}))
+        out = la.run_tool(self.ctx, "read_pdf", {"path": "cid.pdf"})
+        self.assertIn("CDE C\u00e9E", out)
+
+    def test_two_byte_font_without_mapping_is_reported_not_guessed(self):
+        font = (b"<< /Type /Font /Subtype /Type0 /BaseFont /ABCDEF+Sans "
+                b"/Encoding /Identity-H >>", None)
+        self.write("nomap.pdf", self.build_pdf(
+            [b"BT /F2 10 Tf 72 720 Td <00240025> Tj ET"], {"F2": font}))
+        out = la.run_tool(self.ctx, "read_pdf", {"path": "nomap.pdf"})
+        self.assertIn("no extractable text", out)
+        self.assertIn("no Unicode mapping", out)
+        self.assertNotIn("\x00", out)
+
+    def test_page_without_text_says_so(self):
+        self.write("scan.pdf", self.build_pdf([b"q 100 0 0 100 0 0 cm Q"]))
+        out = la.run_tool(self.ctx, "read_pdf", {"path": "scan.pdf"})
+        self.assertIn("no extractable text", out)
+        self.assertIn("scanned images", out)
+
+    def test_encrypted_garbage_and_non_pdf_give_clear_errors(self):
+        self.write("locked.pdf", self.build_pdf(
+            [b"BT /F1 12 Tf (x) Tj ET"], {"F1": self.HELVETICA},
+            trailer_extra=b"/Encrypt << /Filter /Standard /V 2 >> "))
+        out = la.run_tool(self.ctx, "read_pdf", {"path": "locked.pdf"})
+        self.assertIn("encrypted", out)
+        self.write("junk.pdf", b"%PDF-1.4\n" + bytes(range(256)) * 40)
+        out = la.run_tool(self.ctx, "read_pdf", {"path": "junk.pdf"})
+        self.assertIn("no pages found", out)
+        self.assertNotIn("Traceback", out)
+        self.write("notes.pdf", b"just some text")
+        out = la.run_tool(self.ctx, "read_pdf", {"path": "notes.pdf"})
+        self.assertIn("not a PDF file", out)
+        damaged = self.build_pdf([b"BT /F1 12 Tf (x) Tj ET"],
+                                 {"F1": self.HELVETICA})
+        damaged = damaged.replace(b"/FlateDecode", b"/LZWDecode")
+        self.write("lzw.pdf", damaged)
+        out = la.run_tool(self.ctx, "read_pdf", {"path": "lzw.pdf"})
+        self.assertIn("/LZWDecode is not supported", out)
+
+    def test_path_outside_the_project_root_is_refused(self):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        target = Path(outside.name) / "secret.pdf"
+        target.write_bytes(self.build_pdf([b"BT /F1 12 Tf (secret) Tj ET"],
+                                          {"F1": self.HELVETICA}))
+        out = la.run_tool(self.ctx, "read_pdf", {"path": str(target)})
+        self.assertIn("escapes the project root", out)
+        self.assertNotIn("secret)", out)
+        self.assertIn("read_pdf", la.READ_ONLY_TOOLS)
+
+    def test_read_file_points_at_read_pdf(self):
+        self.write("doc.pdf", self.build_pdf([b"BT /F1 12 Tf (x) Tj ET"],
+                                             {"F1": self.HELVETICA}))
+        out = la.run_tool(self.ctx, "read_file", {"path": "doc.pdf"})
+        self.assertIn("Use read_pdf", out)
+
+
 class TestRunBeforeShip(unittest.TestCase):
     # Issue #349: execute generated code before declaring done -- the
     # run_before_ship tool plus the opt-in gate in agent_turn.
@@ -9506,18 +9728,19 @@ class TestReadmeToolsTable(unittest.TestCase):
 
 
 class TestReadmeSelftestCount(unittest.TestCase):
-    # README advertises how many tests the selftest has; adding a test
-    # must update that number (issue #215).
-    def test_readme_count_matches_suite(self):
+    # The README must NOT pin a selftest count: every PR adding a
+    # test used to edit that same line (and the guard test forced
+    # it), so every merge conflicted with every other open PR.
+    # The suite size is whatever unittest reports; nobody edits a
+    # shared number to keep it true.
+    def test_readme_does_not_pin_suite_count(self):
         text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         block = text[text.index("## Development"):
                      text.index("### Continuous integration")]
-        match = re.search(r"# (\d+) tests", block)
-        self.assertIsNotNone(match, "README has no selftest count")
-        source = (REPO_ROOT / "tests" / "selftest.py").read_text(
-            encoding="utf-8")
-        count = len(re.findall(r"^    def test_", source, re.MULTILINE))
-        self.assertEqual(int(match.group(1)), count)
+        self.assertIsNone(
+            re.search(r"# \d+ tests", block),
+            "README pins a selftest count again; remove the number "
+            "instead of updating it (see CONTRIBUTING.md)")
 
 
 class TestCiWorkflow(unittest.TestCase):
@@ -11166,7 +11389,8 @@ class TestSessionTokenBudget(unittest.TestCase):
              "usage": {"input": 10, "output": 5}},
         ])
         la.agent_turn(provider, self.ctx, [], "go")
-        self.assertIn("[tokens: 10 in / 5 out]", self.printed)
+        self.assertIn("[tokens: 10 in / 5 out \u00b7 est. cost unknown"
+                      " (some usage unpriced)]", self.printed)
         self.assertNotIn("token budget", "\n".join(self.printed))
 
     def test_token_limit_exit_code_3_and_json(self):
@@ -14587,6 +14811,485 @@ class TestRepoStyle(unittest.TestCase):
 
 def _default_root():
     return Path(__file__).resolve().parent.parent
+class TestEvalHarness(unittest.TestCase):
+    """Task-success evals (fixes #13): discovery, the no-op-fails
+    checker property for every starter task, and runner reporting
+    driven by a scripted fake agent (no provider, no network)."""
+
+    STARTER_TASKS = ["add-a-function", "fix-the-bug", "follow-the-spec",
+                     "rename-across-files", "write-a-test"]
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "run_evals", REPO_ROOT / "evals" / "run_evals.py")
+        cls.evals = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.evals)
+        cls.tasks = {t.name: t for t in cls.evals.discover_tasks()}
+
+    def solve(self, name, workdir):
+        """Apply a scripted correct solution for task `name` in workdir."""
+        workdir = Path(workdir)
+        if name == "fix-the-bug":
+            p = workdir / "calc.py"
+            p.write_text(p.read_text().replace(
+                "sum(numbers) / len(numbers) + 1",
+                "sum(numbers) / len(numbers)"))
+        elif name == "add-a-function":
+            with open(workdir / "textutils.py", "a") as f:
+                f.write(
+                    "\n\ndef word_count(text):\n"
+                    "    counts = {}\n"
+                    "    for word in re.findall(r\"[A-Za-z0-9']+\","
+                    " text.lower()):\n"
+                    "        counts[word] = counts.get(word, 0) + 1\n"
+                    "    return counts\n")
+        elif name == "rename-across-files":
+            for p in workdir.rglob("*.py"):
+                p.write_text(p.read_text().replace("hello_user",
+                                                   "greet_user"))
+        elif name == "write-a-test":
+            (workdir / "test_pricing.py").write_text(
+                "import unittest\n\n"
+                "from pricing import discount\n\n\n"
+                "class TestDiscount(unittest.TestCase):\n"
+                "    def test_normal(self):\n"
+                "        self.assertEqual(discount(200, 25), 150)\n\n"
+                "    def test_zero_percent(self):\n"
+                "        self.assertEqual(discount(80, 0), 80)\n\n"
+                "    def test_hundred_percent(self):\n"
+                "        self.assertEqual(discount(80, 100), 0)\n\n"
+                "    def test_invalid(self):\n"
+                "        with self.assertRaises(ValueError):\n"
+                "            discount(80, 101)\n")
+        elif name == "follow-the-spec":
+            (workdir / "config.py").write_text(
+                "DEFAULT_TIMEOUT = 30\n"
+                "MAX_RETRIES = 3\n\n\n"
+                "def endpoint_url(host, secure=True):\n"
+                "    host = host.strip().rstrip('/')\n"
+                "    if not host:\n"
+                "        raise ValueError('empty host')\n"
+                "    scheme = 'https' if secure else 'http'\n"
+                "    return '%s://%s/api/v1' % (scheme, host)\n")
+        else:  # pragma: no cover - guards against a renamed task
+            raise AssertionError("no scripted solution for %s" % name)
+
+    def fresh_copy(self, task):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        workdir = Path(tmp.name) / "project"
+        shutil.copytree(task.fixture_dir, workdir)
+        return workdir
+
+    def test_discovers_five_starter_tasks(self):
+        self.assertEqual(sorted(self.tasks), self.STARTER_TASKS)
+        for task in self.tasks.values():
+            self.assertTrue(task.instruction(), task.name)
+            self.assertTrue(task.checker.is_file(), task.name)
+            self.assertTrue(any(task.fixture_dir.iterdir()), task.name)
+
+    def test_every_checker_fails_on_untouched_fixture(self):
+        # The rename lesson, applied to all tasks: a no-op agent must
+        # never score a pass.
+        for name in self.STARTER_TASKS:
+            task = self.tasks[name]
+            passed, output = self.evals.run_checker(
+                task, self.fresh_copy(task))
+            self.assertFalse(passed,
+                             "%s checker passed on untouched fixture: %s"
+                             % (name, output))
+
+    def test_every_checker_passes_on_solved_fixture(self):
+        for name in self.STARTER_TASKS:
+            task = self.tasks[name]
+            workdir = self.fresh_copy(task)
+            self.solve(name, workdir)
+            passed, output = self.evals.run_checker(task, workdir)
+            self.assertTrue(passed, "%s checker failed on solved "
+                            "fixture: %s" % (name, output))
+
+    def fake_agent(self, script_body):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        script = Path(tmp.name) / "fake_agent.py"
+        script.write_text(script_body)
+        return [sys.executable, str(script), "{workdir}", "{instruction}"]
+
+    def test_runner_reports_pass_with_solving_fake_agent(self):
+        agent = self.fake_agent(
+            "import sys\n"
+            "from pathlib import Path\n"
+            "p = Path(sys.argv[1]) / 'calc.py'\n"
+            "p.write_text(p.read_text().replace(' + 1', ''))\n")
+        lines = []
+        results = self.evals.run_evals(
+            [self.tasks["fix-the-bug"]], agent_cmd=agent,
+            print_fn=lines.append)
+        self.assertEqual([r["passed"] for r in results], [True])
+        self.assertTrue(lines[0].startswith("PASS fix-the-bug"), lines)
+        self.assertEqual(lines[-1], "1/1 tasks passed")
+
+    def test_runner_reports_fail_for_noop_agent(self):
+        agent = self.fake_agent("import sys\nsys.exit(0)\n")
+        lines = []
+        results = self.evals.run_evals(
+            [self.tasks["rename-across-files"]], agent_cmd=agent,
+            print_fn=lines.append)
+        self.assertEqual([r["passed"] for r in results], [False])
+        self.assertIn("hello_user", results[0]["reason"])
+        self.assertTrue(lines[0].startswith("FAIL rename-across-files"),
+                        lines)
+        self.assertEqual(lines[-1], "0/1 tasks passed")
+
+    def test_runner_exit_codes_and_list(self):
+        noop = self.fake_agent("import sys\nsys.exit(0)\n")
+        import shlex
+        template = " ".join(shlex.quote(a) for a in noop)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            code = self.evals.main(["--list"])
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(out.getvalue().split()),
+                         self.STARTER_TASKS)
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = self.evals.main(["--task", "fix-the-bug",
+                                    "--agent-cmd", template])
+        self.assertEqual(code, 1)  # no-op agent fails the checker
+        with contextlib.redirect_stderr(io.StringIO()):
+            code = self.evals.main(["--task", "no-such-task"])
+        self.assertEqual(code, 2)
+
+
+
+class TestCostAccounting(unittest.TestCase):
+    # Issue #35: session cost accounting — a built-in price table
+    # (overridable in config) converts usage to an estimated USD
+    # figure; the per-turn line and the session summary show tokens
+    # and cost side by side; spend accumulates across compaction and
+    # sub-agent runs.
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.root = Path(self.tmp)
+        self._old_home = os.environ.get("HOME")
+        os.environ["HOME"] = self.tmp
+
+    def tearDown(self):
+        if self._old_home is not None:
+            os.environ["HOME"] = self._old_home
+        else:
+            os.environ.pop("HOME", None)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_anthropic_arithmetic_with_cached_tokens(self):
+        # 1M in (100k cached) + 500k out on Sonnet 4.5 ($3/$15,
+        # cached $0.30): (900k*3 + 100k*0.30 + 500k*15) / 1M.
+        cost = la.estimate_cost(
+            "anthropic", "claude-sonnet-4-5",
+            {"input": 1_000_000, "output": 500_000, "cached_input": 100_000})
+        self.assertAlmostEqual(cost, 10.23)
+
+    def test_openai_arithmetic_with_cached_tokens(self):
+        # gpt-4.1 ($2/$8, cached $0.50): (800k*2 + 200k*0.50 + 250k*8) / 1M.
+        cost = la.estimate_cost(
+            "openai", "gpt-4.1",
+            {"input": 1_000_000, "output": 250_000, "cached_input": 200_000})
+        self.assertAlmostEqual(cost, 3.70)
+
+    def test_gemini_arithmetic_with_cached_tokens(self):
+        # gemini-2.5-flash ($0.30/$2.50, cached $0.03).
+        cost = la.estimate_cost(
+            "gemini", "gemini-2.5-flash",
+            {"input": 2_000_000, "output": 1_000_000, "cached_input": 1_000_000})
+        self.assertAlmostEqual(cost, 2.83)
+
+    def test_other_providers_and_local_models_are_free(self):
+        self.assertAlmostEqual(la.estimate_cost(
+            "groq", "openai/gpt-oss-120b",
+            {"input": 1_000_000, "output": 1_000_000}), 0.90)
+        self.assertAlmostEqual(la.estimate_cost(
+            "moonshot", "kimi-k3",
+            {"input": 1_000_000, "output": 1_000_000, "cached_input": 500_000}),
+            2.875)
+        self.assertAlmostEqual(la.estimate_cost(
+            "mistral", "codestral-latest",
+            {"input": 1_000_000, "output": 1_000_000}), 0.80)
+        for provider in ("ollama", "lmstudio", "llamacpp", "vllm"):
+            self.assertEqual(la.estimate_cost(
+                provider, "whatever-is-loaded",
+                {"input": 1_000_000, "output": 1_000_000}), 0.0)
+
+    def test_unknown_model_cost_is_none(self):
+        self.assertIsNone(la.estimate_cost(
+            "anthropic", "claude-not-a-model",
+            {"input": 1000, "output": 1000}))
+        self.assertIsNone(la.estimate_cost(
+            "openrouter", "some-vendor/some-model",
+            {"input": 1000, "output": 1000}))
+        self.assertIsNone(la.estimate_cost(
+            "openai-compatible", "unknown-model",
+            {"input": 1000, "output": 1000}))
+        # OpenRouter ":free" models cost nothing.
+        self.assertEqual(la.estimate_cost(
+            "openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free",
+            {"input": 1000, "output": 1000}), 0.0)
+
+    def test_config_override_wins(self):
+        pricing = {"anthropic/claude-sonnet-4-5":
+                   {"input": 10.0, "output": 20.0, "cached_input": 1.0}}
+        self.assertAlmostEqual(la.estimate_cost(
+            "anthropic", "claude-sonnet-4-5",
+            {"input": 1_000_000, "output": 0}, pricing), 10.0)
+        # A provider-wide override prices every model of that provider.
+        pricing = {"openai": {"input": 1.0, "output": 1.0}}
+        self.assertAlmostEqual(la.estimate_cost(
+            "openai", "gpt-4.1",
+            {"input": 1_000_000, "output": 1_000_000}, pricing), 2.0)
+        # An override can also price a model the table does not know.
+        pricing = {"mock/mock-model": {"input": 1.0, "output": 2.0}}
+        self.assertAlmostEqual(la.estimate_cost(
+            "mock", "mock-model",
+            {"input": 1_000_000, "output": 1_000_000}, pricing), 3.0)
+
+    def test_cached_tokens_clamped_to_input(self):
+        # A provider reporting more cached than input tokens must not
+        # produce a negative full-price count.
+        cost = la.estimate_cost(
+            "anthropic", "claude-sonnet-4-5",
+            {"input": 100, "output": 0, "cached_input": 500})
+        self.assertAlmostEqual(cost, 100 * 0.30 / 1_000_000)
+
+    def test_dated_model_id_prices_as_undated(self):
+        self.assertAlmostEqual(la.estimate_cost(
+            "anthropic", "claude-sonnet-4-5-20250929",
+            {"input": 1_000_000, "output": 0}), 3.0)
+
+    def test_anthropic_chat_reports_cached_input(self):
+        payload = {"content": [{"type": "text", "text": "hi"}],
+                   "usage": {"input_tokens": 1000, "output_tokens": 200,
+                             "cache_read_input_tokens": 400}}
+        with patch.object(la, "_http_json", return_value=payload):
+            out = la.AnthropicProvider("k", "claude-sonnet-4-5").chat("sys", [])
+        self.assertEqual(out["usage"],
+                         {"input": 1000, "output": 200, "cached_input": 400})
+
+    def test_openai_chat_reports_cached_input(self):
+        payload = {"choices": [{"message": {"content": "hi"}}],
+                   "usage": {"prompt_tokens": 1000, "completion_tokens": 200,
+                             "prompt_tokens_details": {"cached_tokens": 400}}}
+        with patch.object(la, "_http_json", return_value=payload):
+            out = la.OpenAIProvider("k", "gpt-4.1").chat("sys", [])
+        self.assertEqual(out["usage"],
+                         {"input": 1000, "output": 200, "cached_input": 400})
+
+    def test_gemini_parse_reports_cached_input(self):
+        data = {"candidates": [{"content": {"parts": [{"text": "hi"}]}}],
+                "usageMetadata": {"promptTokenCount": 1000,
+                                  "candidatesTokenCount": 200,
+                                  "cachedContentTokenCount": 400}}
+        out = la.GeminiProvider("k", "gemini-2.5-flash")._parse(data)
+        self.assertEqual(out["usage"],
+                         {"input": 1000, "output": 200, "cached_input": 400})
+
+    def test_anthropic_stream_reports_cached_input(self):
+        events = [
+            {"type": "message_start",
+             "message": {"usage": {"input_tokens": 1000,
+                                   "cache_read_input_tokens": 400}}},
+            {"type": "content_block_start", "content_block": {"type": "text"}},
+            {"type": "content_block_delta",
+             "delta": {"type": "text_delta", "text": "hi"}},
+            {"type": "content_block_stop"},
+            {"type": "message_delta", "usage": {"output_tokens": 200}},
+        ]
+        out = la.AnthropicProvider("k", "m")._parse_stream(events, lambda t: None)
+        self.assertEqual(out["usage"],
+                         {"input": 1000, "output": 200, "cached_input": 400})
+
+    def test_openai_stream_reports_cached_input(self):
+        events = [
+            {"choices": [{"delta": {"content": "hi"}}]},
+            {"choices": [], "usage": {"prompt_tokens": 1000,
+                                      "completion_tokens": 200,
+                                      "prompt_tokens_details": {"cached_tokens": 400}}},
+        ]
+        out = la.OpenAIProvider("k", "m")._parse_stream(events, lambda t: None)
+        self.assertEqual(out["usage"],
+                         {"input": 1000, "output": 200, "cached_input": 400})
+
+    def _priced_provider(self, usage):
+        provider = ScriptedProvider(
+            [{"text": "ok", "tool_calls": [], "usage": usage}])
+        provider.name = "anthropic"
+        provider.model = "claude-sonnet-4-5"
+        return provider
+
+    def test_agent_turn_line_shows_tokens_and_cost(self):
+        lines = []
+        ctx = la.Context(self.tmp, print_fn=lines.append)
+        la.agent_turn(self._priced_provider(
+            {"input": 100, "output": 10, "cached_input": 40}),
+            ctx, [], "hello")
+        self.assertEqual(lines, ["ok", "[tokens: 100 in (40 cached) / 10 out"
+                                       " · est. cost $0.0003]"])
+        self.assertEqual((ctx.usage_input, ctx.usage_output,
+                          ctx.usage_cached_input), (100, 10, 40))
+        self.assertAlmostEqual(ctx.usage_cost_usd, 0.000342)
+
+    def test_agent_turn_line_shows_unknown_cost(self):
+        lines = []
+        ctx = la.Context(self.tmp, print_fn=lines.append)
+        provider = ScriptedProvider(
+            [{"text": "ok", "tool_calls": [],
+              "usage": {"input": 11, "output": 4}}])
+        la.agent_turn(provider, ctx, [], "hello")
+        self.assertIn("[tokens: 11 in / 4 out · est. cost unknown"
+                      " (some usage unpriced)]", lines)
+        self.assertIsNone(ctx.usage_cost_usd)
+        self.assertEqual(ctx.usage_unpriced, 1)
+
+    def test_sub_agent_spend_rolls_into_parent(self):
+        lines = []
+        ctx = la.Context(self.tmp, print_fn=lines.append)
+        ctx.provider = self._priced_provider(
+            {"input": 1000, "output": 200, "cached_input": 400})
+        result = la._run_child_agent(ctx, "do the thing", 5)
+        self.assertEqual(result, "ok")
+        self.assertEqual((ctx.usage_input, ctx.usage_output,
+                          ctx.usage_cached_input), (1000, 200, 400))
+        # (600*3 + 400*0.30 + 200*15) / 1M.
+        self.assertAlmostEqual(ctx.usage_cost_usd, 0.00492)
+
+    def test_compaction_spend_is_counted(self):
+        lines = []
+        ctx = la.Context(self.tmp, print_fn=lines.append)
+        provider = ScriptedProvider(
+            [{"text": "summary", "tool_calls": [],
+              "usage": {"input": 500, "output": 100, "cached_input": 200}}])
+        provider.name = "anthropic"
+        provider.model = "claude-sonnet-4-5"
+        messages = [{"role": "user", "content": "message %d" % i}
+                    for i in range(15)]
+        self.assertTrue(la._compact_context(provider, "sys", messages,
+                                            budget=0, ctx=ctx))
+        self.assertEqual(len(messages), 13)
+        self.assertEqual((ctx.usage_input, ctx.usage_output,
+                          ctx.usage_cached_input), (500, 100, 200))
+        self.assertAlmostEqual(ctx.usage_cost_usd, 0.00246)
+
+    def test_cost_command_and_session_summary(self):
+        ctx = la.Context(self.tmp, print_fn=lambda *a: None)
+        self.assertIsNone(la.session_usage_line(ctx))
+        ctx.usage_input, ctx.usage_output = 1000, 500
+        ctx.usage_cached_input = 100
+        ctx.usage_cost_usd = 0.011
+        self.assertEqual(
+            la.session_usage_line(ctx),
+            "Session: 1000 in (100 cached) / 500 out · est. cost $0.0110")
+        provider = ScriptedProvider([])
+        provider.model = "mock-model"
+        session = la.ReplSession(provider, ctx, [], "sys", {}, 40)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertTrue(la.handle_repl_command("/cost", session))
+        self.assertIn("Session: 1000 in (100 cached) / 500 out"
+                      " · est. cost $0.0110", out.getvalue())
+        fresh = la.Context(self.tmp, print_fn=lambda *a: None)
+        session2 = la.ReplSession(provider, fresh, [], "sys", {}, 40)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertTrue(la.handle_repl_command("/cost", session2))
+        self.assertIn("No usage recorded yet", out.getvalue())
+
+    def test_save_restore_roundtrip_keeps_cost(self):
+        ctx = la.Context(self.tmp, print_fn=lambda *a: None)
+        ctx.note_usage("anthropic", "claude-sonnet-4-5",
+                       {"input": 1000, "output": 200, "cached_input": 400})
+        la.save_session("costed", [{"role": "user", "content": "hi"}],
+                        root=self.root, provider="anthropic",
+                        model="claude-sonnet-4-5",
+                        usage={"input": ctx.usage_input,
+                               "output": ctx.usage_output,
+                               "cached_input": ctx.usage_cached_input,
+                               "cost_usd": ctx.usage_cost_usd})
+        data = la.load_session_data("costed")
+        self.assertEqual(data["usage"]["cached_input"], 400)
+        self.assertAlmostEqual(data["usage"]["cost_usd"], 0.00492)
+        restored = la.Context(self.tmp, print_fn=lambda *a: None)
+        la.restore_session_checkpoints(restored, data)
+        self.assertEqual((restored.usage_input, restored.usage_output,
+                          restored.usage_cached_input), (1000, 200, 400))
+        self.assertAlmostEqual(restored.usage_cost_usd, 0.00492)
+
+    def test_export_shows_recorded_and_estimated_cost(self):
+        text = la.render_session_markdown(
+            {"saved_at": "2026-12-09T08:00:00", "provider": "anthropic",
+             "model": "claude-sonnet-4-5", "root": str(self.root),
+             "usage": {"input": 1000, "output": 200, "cached_input": 400,
+                       "cost_usd": 0.00492},
+             "messages": [{"role": "user", "content": "hi"}]}, name="work")
+        self.assertIn("- Usage: 1000 input tokens (400 cached),"
+                      " 200 output tokens", text)
+        self.assertIn("- Cost: $0.0049 estimated (recorded during"
+                      " the session)", text)
+        # No recorded cost: price the recorded usage from the table.
+        text = la.render_session_markdown(
+            {"provider": "anthropic", "model": "claude-sonnet-4-5",
+             "usage": {"input": 1_000_000, "output": 0},
+             "messages": []}, name="old")
+        self.assertIn("- Cost: $3.00 estimated (from recorded usage"
+                      " at list prices)", text)
+        # Unpriced usage still says so plainly.
+        text = la.render_session_markdown(
+            {"provider": "mock", "model": "mock-model",
+             "usage": {"input": 120, "output": 45, "cost_unknown": True},
+             "messages": []}, name="unpriced")
+        self.assertIn("- Cost: not recorded (some usage has no price)", text)
+
+    def test_pricing_config_validation(self):
+        _w, errors = la.validate_config_data(
+            {"pricing": {"anthropic/claude-sonnet-4-5":
+                         {"input": 3.0, "output": 15.0, "cached_input": 0.30},
+                         "openai": {"input": 2, "output": 8}}})
+        self.assertEqual(errors, [])
+        for bad in ({"pricing": "nope"},
+                    {"pricing": {"anthropic/x": {"input": -1, "output": 1}}},
+                    {"pricing": {"anthropic/x": {"input": 1}}},
+                    {"pricing": {"anthropic/x": {"input": 1, "output": "free"}}},
+                    {"pricing": {"anthropic/x": {"input": 1, "output": 2,
+                                                 "cached_input": -0.1}}}):
+            _w, errors = la.validate_config_data(bad)
+            self.assertTrue(errors, bad)
+        warnings, errors = la.validate_config_data(
+            {"pricing": {"nope/x": {"input": 1, "output": 1}}})
+        self.assertEqual(errors, [])
+        self.assertTrue(warnings)
+        (self.root / ".hukix.json").write_text(json.dumps(
+            {"pricing": {"mock/mock-model": {"input": 1.0, "output": 2.0}}}),
+            encoding="utf-8")
+        cfg = la.load_config(self.root)
+        self.assertEqual(cfg["pricing"],
+                         {"mock/mock-model": {"input": 1.0, "output": 2.0}})
+
+    def test_main_threads_pricing_into_context(self):
+        (self.root / ".hukix.json").write_text(json.dumps(
+            {"pricing": {"mock/mock-model": {"input": 1.0, "output": 2.0}}}),
+            encoding="utf-8")
+        seen = {}
+
+        def fake_turn(provider, ctx, messages, prompt, **kwargs):
+            seen["ctx"] = ctx
+            return "done"
+
+        provider = _CompletingProvider()
+        with patch.object(la, "make_provider", return_value=provider), \
+                patch.object(la, "agent_turn", fake_turn):
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                rc = la.main(["--cwd", str(self.root), "do it"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen["ctx"].pricing,
+                         {"mock/mock-model": {"input": 1.0, "output": 2.0}})
 
 
 if __name__ == "__main__":
