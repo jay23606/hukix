@@ -40,6 +40,8 @@ Usage:
   hukix --output-format stream-json "..."  # one-shot; NDJSON events as they happen
   hukix skills install <git-url>   # install a skill pack (list / update / remove manage it)
   hukix wiki [build|ask|status]   # generate the repo wiki under .hukix/wiki/ (overview + module pages)
+  hukix release-notes [--from REF] [--to REF] [--version VERSION]
+                                   # draft release notes from merged PRs between two refs
 
 Part of the Loophalt family: https://github.com/loophalt
 Scanner: https://github.com/loophalt/loophalt
@@ -759,6 +761,30 @@ TOOL_SPECS = [
                        "description": "'status' (default) or 'log'"},
             "count": {"type": "integer",
                       "description": "For 'log': how many commits (default 10, max 50)"},
+        },
+        "required": [],
+    },
+    {
+        "name": "release_notes",
+        "description": ("Generate release notes from the merged pull requests on the "
+                        "first-parent history between two git refs, grouped by type "
+                        "(features, bug fixes, docs, maintenance, ...). from_ref "
+                        "defaults to the most recent tag before to_ref and to_ref "
+                        "defaults to HEAD, so a bare call drafts the notes for "
+                        "everything since the last release. Squash merges "
+                        "('feat: ... (#123)'), merge commits ('Merge pull request "
+                        "#123 ...') and conventional-commit prefixes are recognised; "
+                        "set only_pull_requests to keep only entries that carry a "
+                        "pull request number. Read-only: writes nothing."),
+        "properties": {
+            "from_ref": {"type": "string",
+                         "description": "Start of the range (tag, branch or commit SHA); default: the last tag before to_ref, else the start of history"},
+            "to_ref": {"type": "string",
+                       "description": "End of the range (default HEAD)"},
+            "version": {"type": "string",
+                        "description": "Version for the heading, e.g. v1.2.0 (default: the to_ref when it looks like a version tag, else 'Unreleased')"},
+            "only_pull_requests": {"type": "boolean",
+                                   "description": "Only include entries carrying a pull request number (default false)"},
         },
         "required": [],
     },
@@ -7149,6 +7175,287 @@ def tool_git_info(ctx, action="status", count=None):
     return "\n".join(out)
 
 
+# --------------------------------------------------------------------------
+# Release notes from merged pull requests (issue #420)
+#
+# The first-parent history of a branch is the merged history: a squash
+# merge lands as one commit whose subject ends with "(#123)", a merge
+# commit subject reads "Merge pull request #123 from ..." with the PR
+# title at the top of its body, and a rebased PR lands as its branch
+# commits. Reading that history (the same fixed, read-only git calls
+# git_info makes, no shell, nothing from the caller reaches argv
+# unchecked) and grouping it by conventional-commit type gives draft
+# release notes offline, with no token and no network. `hukix
+# release-notes` and the release_notes tool share this one generator.
+# --------------------------------------------------------------------------
+
+RELEASE_NOTES_CATEGORIES = (
+    "Breaking changes",
+    "Features",
+    "Bug Fixes",
+    "Performance",
+    "Documentation",
+    "Refactoring",
+    "Tests",
+    "Maintenance",
+    "Other changes",
+)
+
+_CONVENTIONAL_CATEGORY = {
+    "feat": "Features",
+    "feature": "Features",
+    "fix": "Bug Fixes",
+    "bugfix": "Bug Fixes",
+    "perf": "Performance",
+    "docs": "Documentation",
+    "doc": "Documentation",
+    "refactor": "Refactoring",
+    "test": "Tests",
+    "chore": "Maintenance",
+    "ci": "Maintenance",
+    "build": "Maintenance",
+    "style": "Maintenance",
+    "revert": "Maintenance",
+}
+
+_BRACKET_CATEGORY = {
+    "feature": "Features",
+    "feat": "Features",
+    "fix": "Bug Fixes",
+    "bug": "Bug Fixes",
+    "bugfix": "Bug Fixes",
+    "perf": "Performance",
+    "performance": "Performance",
+    "docs": "Documentation",
+    "doc": "Documentation",
+    "refactor": "Refactoring",
+    "test": "Tests",
+    "chore": "Maintenance",
+}
+
+_RELEASE_NOTES_PR_SUFFIX_RE = re.compile(r"\s*\(#(\d+)\)\s*$")
+_RELEASE_NOTES_MERGE_PR_RE = re.compile(
+    r"^Merge pull request #(\d+)(?:\s+.*)?$")
+_RELEASE_NOTES_CONVENTIONAL_RE = re.compile(
+    r"^([A-Za-z]+)(?:\([^)]*\))?(!)?:\s+(.+)$")
+_RELEASE_NOTES_BRACKET_RE = re.compile(r"^\[([A-Za-z]+)\]:\s+(.+)$")
+_RELEASE_NOTES_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
+_RELEASE_NOTES_VERSION_TAG_RE = re.compile(r"^v?\d+\.\d+\.\d+(?:[-+].*)?$")
+RELEASE_NOTES_MAX_COMMITS = 1000
+
+
+def _release_note_title_and_category(subject):
+    """(title, category) for one title with any PR suffix already removed:
+    a conventional prefix ('fix(parser): ...') or a bracket prefix
+    ('[Bug]: ...') picks the category and is dropped from the title;
+    anything else is kept verbatim under 'Other changes'."""
+    subject = subject.strip()
+    bracket = _RELEASE_NOTES_BRACKET_RE.match(subject)
+    if bracket and bracket.group(1).lower() in _BRACKET_CATEGORY:
+        return (bracket.group(2).strip(),
+                _BRACKET_CATEGORY[bracket.group(1).lower()])
+    conventional = _RELEASE_NOTES_CONVENTIONAL_RE.match(subject)
+    if conventional:
+        kind = conventional.group(1).lower()
+        if conventional.group(2):  # 'feat!:' / 'feat(scope)!:'
+            return (conventional.group(3).strip(), "Breaking changes")
+        return (conventional.group(3).strip(),
+                _CONVENTIONAL_CATEGORY.get(kind, "Other changes"))
+    return (subject, "Other changes")
+
+
+def parse_release_note_entry(subject, body=""):
+    """One commit on the merged history -> {"title", "number", "category"},
+    or None for a commit that is not a merged change worth a line
+    (branch merges, empty subjects). 'number' is the pull request
+    number when the commit carries one.
+
+    A squash merge keeps the PR title as its subject with a trailing
+    '(#123)'; a merge commit says 'Merge pull request #123 from ...'
+    and carries the PR title as the first line of its body."""
+    subject = " ".join(str(subject or "").split())
+    if not subject:
+        return None
+    merge = _RELEASE_NOTES_MERGE_PR_RE.match(subject)
+    if merge:
+        number = int(merge.group(1))
+        title = ""
+        for line in str(body or "").splitlines():
+            if line.strip():
+                title = line.strip()
+                break
+        if title:
+            m = _RELEASE_NOTES_PR_SUFFIX_RE.search(title)
+            if m:
+                title = title[:m.start()].rstrip()
+            title, category = _release_note_title_and_category(title)
+        else:
+            title, category = subject, "Other changes"
+        return {"title": title, "number": number, "category": category}
+    if subject.startswith("Merge "):
+        return None  # a branch merge, not a pull request
+    number = None
+    m = _RELEASE_NOTES_PR_SUFFIX_RE.search(subject)
+    if m:
+        number = int(m.group(1))
+        subject = subject[:m.start()].rstrip()
+    title, category = _release_note_title_and_category(subject)
+    return {"title": title, "number": number, "category": category}
+
+
+def format_release_notes(entries, version=None, from_ref=None, to_ref=None,
+                         date=None):
+    """Group parsed entries into release-notes Markdown.
+
+    Entries keep their given order inside each section (git log order,
+    newest first); a pull request number appears once even when a
+    squash and a merge commit both carry it. 'date' is a YYYY-MM-DD
+    string; None means today."""
+    version = " ".join(str(version).split()) if version else None
+    heading = "## %s" % (version or "Unreleased")
+    heading += " - %s" % (date or datetime.now(timezone.utc).date().isoformat())
+    lines = [heading, ""]
+    seen_numbers = set()
+    grouped = {name: [] for name in RELEASE_NOTES_CATEGORIES}
+    for entry in entries or []:
+        number = entry.get("number")
+        if number is not None:
+            if number in seen_numbers:
+                continue
+            seen_numbers.add(number)
+        title = " ".join(str(entry.get("title") or "").split())
+        if not title:
+            continue
+        line = "- %s" % title
+        if number is not None:
+            line += " (#%d)" % number
+        category = entry.get("category") or "Other changes"
+        grouped.setdefault(category, []).append(line)
+    if not any(grouped.values()):
+        lines.append("_No merged pull requests found in this range._")
+        lines.append("")
+    else:
+        for name in RELEASE_NOTES_CATEGORIES:
+            if not grouped.get(name):
+                continue
+            lines.append("### %s" % name)
+            lines.append("")
+            lines.extend(grouped[name])
+            lines.append("")
+    if from_ref:
+        lines.append("Generated from the merged pull requests in `%s..%s`."
+                     % (from_ref, to_ref or "HEAD"))
+        lines.append("")
+    elif to_ref:
+        lines.append("Generated from the merged pull requests up to `%s`."
+                     % to_ref)
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _validate_release_ref(ref, flag):
+    """A caller-supplied ref must be a plain tag/branch/SHA name, so it
+    can never reach git as an option or a range. Returns the stripped
+    ref, or None for an unset one."""
+    if ref is None:
+        return None
+    ref = str(ref).strip()
+    if (not _RELEASE_NOTES_REF_RE.match(ref) or ".." in ref
+            or ref.endswith((".", "/"))):
+        raise ToolError("%s %r is not a valid git ref "
+                        "(use a tag, branch or commit SHA)" % (flag, ref))
+    return ref
+
+
+def _release_notes_default_from(ctx, to_ref):
+    """The start of the range when the caller did not pick one: the
+    most recent tag reachable from to_ref, stepping one commit back
+    when to_ref is exactly that tag (so '--to v1.2.0' with no --from
+    still lists what landed since the release before it). None when
+    the repo has no tag, meaning the whole history."""
+    proc = _git_info_run(ctx, ["describe", "--tags", "--abbrev=0", to_ref])
+    if proc.returncode != 0:
+        return None
+    candidate = proc.stdout.strip()
+    if not candidate:
+        return None
+
+    def _commit_sha(ref):
+        out = _git_info_run(ctx, ["rev-parse", "--verify", "--quiet",
+                                  "%s^{commit}" % ref])
+        return out.stdout.strip() if out.returncode == 0 else None
+
+    candidate_sha = _commit_sha(candidate)
+    if candidate_sha is not None and candidate_sha == _commit_sha(to_ref):
+        stepped = _git_info_run(ctx, ["describe", "--tags", "--abbrev=0",
+                                      "%s^" % candidate])
+        if stepped.returncode == 0 and stepped.stdout.strip():
+            return stepped.stdout.strip()
+        return None
+    return candidate
+
+
+def collect_release_notes(ctx, from_ref=None, to_ref=None, version=None,
+                          only_pull_requests=False, date=None):
+    """Draft release notes for `from_ref..to_ref` (the last tag to
+    HEAD by default) from the project's merged first-parent history.
+
+    Fixed git commands only, like git_info: the caller reaches argv
+    solely as a validated ref inside one constructed range argument."""
+    from_ref = _validate_release_ref(from_ref, "from_ref")
+    to_ref = _validate_release_ref(to_ref, "to_ref") or "HEAD"
+    probe = _git_info_run(ctx, ["rev-parse", "--is-inside-work-tree"])
+    if probe.returncode != 0 or probe.stdout.strip() != "true":
+        raise ToolError("%s is not inside a git repository" % ctx.root)
+    head = _git_info_run(ctx, ["rev-parse", "--verify", "--quiet", "HEAD"])
+    if head.returncode != 0:
+        raise ToolError("no commits yet in %s" % ctx.root)
+    for flag, ref in (("to_ref", to_ref), ("from_ref", from_ref)):
+        if ref is None:
+            continue
+        check = _git_info_run(ctx, ["rev-parse", "--verify", "--quiet",
+                                    "%s^{commit}" % ref])
+        if check.returncode != 0:
+            raise ToolError("%s %r does not look like a known ref "
+                            "(use a tag, branch or commit SHA)" % (flag, ref))
+    if from_ref is None:
+        from_ref = _release_notes_default_from(ctx, to_ref)
+    range_arg = "%s..%s" % (from_ref, to_ref) if from_ref else to_ref
+    proc = _git_info_run(ctx, [
+        "log", "--first-parent", "--max-count=%d" % RELEASE_NOTES_MAX_COMMITS,
+        "--format=%s%x1f%b%x1e", range_arg])
+    if proc.returncode != 0:
+        raise ToolError("git log failed: %s" % proc.stderr.strip()[:300])
+    entries = []
+    for record in proc.stdout.split("\x1e"):
+        record = record.strip("\n")
+        if not record.strip():
+            continue
+        parts = record.split("\x1f", 1)
+        entry = parse_release_note_entry(
+            parts[0], parts[1] if len(parts) > 1 else "")
+        if entry is None:
+            continue
+        if only_pull_requests and entry["number"] is None:
+            continue
+        entries.append(entry)
+    heading_version = " ".join(str(version).split()) if version else None
+    if not heading_version and _RELEASE_NOTES_VERSION_TAG_RE.match(to_ref):
+        heading_version = to_ref
+    return format_release_notes(entries, version=heading_version,
+                                from_ref=from_ref, to_ref=to_ref, date=date)
+
+
+def tool_release_notes(ctx, from_ref=None, to_ref=None, version=None,
+                       only_pull_requests=False):
+    """Release notes from merged PRs between two refs (issue #420)."""
+    if not isinstance(only_pull_requests, bool):
+        raise ToolError("only_pull_requests must be true or false")
+    return collect_release_notes(ctx, from_ref=from_ref, to_ref=to_ref,
+                                 version=version,
+                                 only_pull_requests=only_pull_requests)
+
+
 def tool_todo_write(ctx, items):
     """The agent's own visible plan (Claude Code's TodoWrite equivalent)."""
     if not isinstance(items, list):
@@ -8081,6 +8388,7 @@ TOOL_FUNCS = {
     "ask_user": tool_ask_user,
     "loophalt_scan": tool_loophalt_scan,
     "git_info": tool_git_info,
+    "release_notes": tool_release_notes,
     "spawn_agent": tool_spawn_agent,
     "spawn_agents": tool_spawn_agents,
     "use_skill": tool_use_skill,
@@ -8108,7 +8416,7 @@ READ_ONLY_TOOLS = frozenset({
     "setup_manual", "grep",
     "search_code", "lsp", "task_output", "read_url", "web_search", "site_info",
     "site_check", "loophalt_scan", "use_skill", "list_automations",
-    "git_info",
+    "git_info", "release_notes",
 })
 
 
@@ -11809,6 +12117,9 @@ def _describe_call(name, args):
         return "loophalt scan %s" % args.get("path", ".")
     if name == "git_info":
         return "git %s" % args.get("action", "status")
+    if name == "release_notes":
+        return "release notes %s..%s" % (args.get("from_ref") or "",
+                                         args.get("to_ref") or "HEAD")
     if name == "list_files":
         desc = "list %s" % args.get("path", ".")
         if args.get("pattern"):
@@ -17163,6 +17474,40 @@ def run_wiki_command(action, question, cwd, print_fn=print):
     return EXIT_OK
 
 
+def run_release_notes_command(from_ref, to_ref, version, only_prs,
+                              output, cwd, print_fn=print):
+    """`hukix release-notes`: the release_notes tool without starting
+    a session (issue #420).
+
+    Exit 0 when the notes were generated; 2 for a usage error (not a
+    git repository, an unknown ref, or an unwritable --output)."""
+    ctx = Context(cwd, print_fn=lambda *a: None)
+    try:
+        out = collect_release_notes(ctx, from_ref=from_ref, to_ref=to_ref,
+                                    version=version,
+                                    only_pull_requests=only_prs)
+    except ToolError as e:
+        print("error: %s" % e, file=sys.stderr)
+        return 2
+    if output:
+        target = Path(output)
+        if not target.is_absolute():
+            target = Path(cwd) / target
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(out, encoding="utf-8")
+        except OSError as e:
+            print("error: could not write %s: %s" % (output, e),
+                  file=sys.stderr)
+            return 2
+        print_fn("Release notes written to %s" % output)
+    elif out.endswith("\n"):
+        print_fn(out[:-1])
+    else:
+        print_fn(out)
+    return EXIT_OK
+
+
 # --------------------------------------------------------------------------
 # Interactive REPL commands
 # --------------------------------------------------------------------------
@@ -17964,6 +18309,37 @@ def _build_wiki_parser():
     wiki_ap.add_argument("--cwd", default=".",
                          help="project root (default: current directory)")
     return wiki_ap
+
+
+def _build_release_notes_parser():
+    notes_ap = argparse.ArgumentParser(
+        prog="hukix release-notes",
+        description="Generate release notes from the merged pull "
+                    "requests on the first-parent history between two "
+                    "git refs (issue #420). Squash merges, merge "
+                    "commits and conventional-commit prefixes are "
+                    "grouped into features, bug fixes, docs and other "
+                    "sections. Read-only unless --output is given.")
+    notes_ap.add_argument("--from", dest="from_ref", default=None,
+                          metavar="REF",
+                          help="start of the range: a tag, branch or "
+                               "commit SHA (default: the most recent "
+                               "tag before --to)")
+    notes_ap.add_argument("--to", dest="to_ref", default=None,
+                          metavar="REF",
+                          help="end of the range (default HEAD)")
+    notes_ap.add_argument("--version", default=None, metavar="VERSION",
+                          help="version for the heading, e.g. v1.2.0 "
+                               "(default: the --to ref when it looks "
+                               "like a version tag, else 'Unreleased')")
+    notes_ap.add_argument("--only-prs", action="store_true",
+                          help="only include commits that carry a "
+                               "pull request number")
+    notes_ap.add_argument("--output", default=None, metavar="PATH",
+                          help="write the notes to PATH instead of stdout")
+    notes_ap.add_argument("--cwd", default=".",
+                          help="project root (default: current directory)")
+    return notes_ap
 
 
 def _add_mcp_add_options(parser):
@@ -19100,6 +19476,11 @@ def main(argv=None):
             return 2
         return run_wiki_command(wiki_ns.action, wiki_ns.question,
                                 wiki_ns.cwd)
+    if args[:1] == ["release-notes"]:
+        notes_ns = _build_release_notes_parser().parse_args(args[1:])
+        return run_release_notes_command(notes_ns.from_ref, notes_ns.to_ref,
+                                         notes_ns.version, notes_ns.only_prs,
+                                         notes_ns.output, notes_ns.cwd)
     if args[:1] == ["plugins"]:
         if len(args) < 2:
             _build_plugins_parser().print_help()

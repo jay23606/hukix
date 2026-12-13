@@ -21,6 +21,7 @@ hukix runs list                             # list detached background runs (log
 hukix config validate                       # check .hukix.json without starting a session
 hukix doctor                                  # run the setup checkup without starting a session (see below)
 hukix wiki [build|ask|status]               # generate the repo wiki: overview + one page per top-level module under .hukix/wiki/ (ask takes a question; see below)
+hukix release-notes --from v0.1.0 --to v1.0.0 --version v1.0.0  # draft release notes from merged PRs (see below)
 hukix sessions export my-session            # render a saved session as Markdown (see below)
 hukix completions bash                      # print a bash completion script (zsh and fish also available)
 hukix mcp login remote                      # OAuth login for a remote MCP server (hukix mcp logout remote removes the token)
@@ -89,6 +90,7 @@ interactive session.
 | `hukix config validate` | `--cwd PATH` (default `.`) | Validate `<cwd>/.hukix.json` and a project `<cwd>/.mcp.json` (when present) without starting a session. Exit 0 when the config is valid (or no config file exists — defaults are valid); exit 2 when validation errors are found. Unknown keys warn but do not fail. |
 | `hukix doctor` | `--cwd PATH` (default `.`) | Run the setup checkup without starting a session (see Doctor below). Exit 0 when every check passes (warnings allowed); exit 1 when any check fails, so it can gate scripts. |
 | `hukix wiki [build\|ask\|status]` | `--cwd PATH` (default `.`) | Generate the repo wiki (issue #299): index the tree, manifests, entry points and per-directory summaries, cached under `.hukix/wiki/` keyed by git HEAD, and write `.hukix/wiki/overview.md` plus `.hukix/wiki/modules/<module>.md` (one page per top-level module, with a mermaid architecture diagram from the import graph). Steering in `.hukix/wiki.json` excludes paths (`exclude` globs) and forces top-level pages (`top_level` paths). `ask <question>` answers from the index, citing real file paths (and lines for symbols); an answer with no matching source is labelled inference. `status` reports whether the cached index matches the current HEAD. Exit 0 on success, 2 for a usage error. |
+| `hukix release-notes` | `--from REF`, `--to REF`, `--version VERSION`, `--only-prs`, `--output PATH`, `--cwd PATH` (default `.`) | Draft release notes from the merged pull requests between two refs (issue #420): read the merged first-parent history (`--from` exclusive, `--to` inclusive; defaults: the most recent tag before `--to`, and `HEAD`). Squash merges (`feat: ... (#123)`), merge commits (PR title from the commit body) and conventional-commit or bracket prefixes are grouped into Breaking changes, Features, Bug Fixes, Performance, Documentation, Refactoring, Tests, Maintenance and Other changes, each entry keeping its PR number. `--version` sets the heading (default: the `--to` ref when it looks like a version tag, else `Unreleased`); `--only-prs` keeps only entries carrying a PR number; `--output PATH` writes to a file instead of stdout. Refs must be plain tag, branch or SHA names. Exit 0 on success, 2 for a usage error (not a git repository, an unknown ref, an unwritable `--output`). The `release_notes` tool does the same thing inside a session and is read-only. |
 | `hukix run <task...>` | `--detach`, `--cwd PATH` (default `.`) | Run one task: in the foreground exactly like a bare one-shot prompt, or detached in the background with `--detach` (see Detached background runs below). Exit 2 when no provider can be built. |
 | `hukix runs list` | `--cwd PATH` (default `.`) | List detached background runs, newest first, with status, start time and task. |
 | `hukix runs logs <id>` | `--cwd PATH` (default `.`), `--tail` `N` | Print a run's log — the same events the REPL shows. `--tail` `N` prints only the last `N` lines. Exit 2 for an unknown run id. |
@@ -226,6 +228,17 @@ and `core.fsmonitor` turned off, so a call never writes to the
 repository. Outside a git repository it returns a clear error. It is
 read-only, so it stays available in plan mode and to the read-only
 sub-agent roles.
+
+The `release_notes` tool drafts release notes from the merged pull
+requests between two refs (`from_ref` defaults to the most recent tag
+before `to_ref`, stepping back one commit when `to_ref` is exactly
+that tag; `to_ref` defaults to `HEAD`). It reads only the first-parent
+history, recognises squash merges (`feat: ... (#123)`), merge commits
+(title from the body) and conventional or bracket prefixes, and
+groups the entries the way `hukix release-notes` prints them (see the
+subcommand row above). Refs are validated as plain tag, branch or SHA
+names before they reach git. It is read-only, so it stays available
+in plan mode and to the read-only sub-agent roles.
 
 ## Configuration file (`.hukix.json`)
 

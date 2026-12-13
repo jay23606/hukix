@@ -72,6 +72,20 @@
   compares the completed diff with the planned impact. The shipped
   examples now load through the selftests, and the writing-skills
   guide and README list it.
+- Release notes generator from merged PRs (fixes #420). New read-only
+  `release_notes` tool and `hukix release-notes` subcommand sharing one
+  generator: it reads the merged first-parent history between two refs
+  (default: the last tag to HEAD, stepping back a commit when HEAD is
+  exactly that tag), recognises squash merges (`feat: ... (#123)`),
+  merge commits (PR title from the body) and conventional or bracket
+  prefixes, and groups entries into breaking changes, features, bug
+  fixes, performance, documentation, refactoring, tests, maintenance
+  and other changes, keeping each PR number. `--only-prs` keeps only
+  entries carrying a PR number, `--version` sets the heading (inferred
+  from a version-tag `--to` when omitted), and `--output PATH` writes
+  to a file. Refs are validated as plain tag, branch or SHA names
+  before they reach git. 9 new selftests (895 total).
+
 - `.gitignore` leading-slash patterns now work: `/generated/` and
   `/root-only.txt` anchor to the project root (and `!/important.log`
   re-includes only the root file), as git specifies and the

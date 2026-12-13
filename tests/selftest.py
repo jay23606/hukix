@@ -9372,6 +9372,205 @@ class TestGitInfo(unittest.TestCase):
         self.assertIn("git_info", la.READ_ONLY_TOOLS)
 
 
+class TestReleaseNotes(unittest.TestCase):
+    # Release notes generator from merged PRs (issue #420): the
+    # release_notes tool and `hukix release-notes` share one core that
+    # reads the merged first-parent history.
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+                        GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+        self.git("init", "-q")
+        self._commit("a.py", "a = 1\n", "feat(core): initial scaffold (#100)")
+        self.branch = subprocess.run(
+            ["git", "-C", str(self.root), "rev-parse", "--abbrev-ref", "HEAD"],
+            check=True, env=self.env, capture_output=True,
+            text=True).stdout.strip()
+        self.git("tag", "v0.1.0")
+        self._commit("a.py", "a = 2\n", "feat(parser): add the thing (#101)")
+        self._merge_pr(103, "docs-branch", "docs(readme): refresh install steps")
+        self._commit("a.py", "a = 3\n", "fix: crash on empty input (#102)")
+        self._commit("a.py", "a = 4\n", "tweak internals")
+        self.ctx = la.Context(self.root, auto_yes=True, print_fn=lambda s: None)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def git(self, *args):
+        subprocess.run(["git", "-C", str(self.root), *args], check=True,
+                       env=self.env, capture_output=True)
+
+    def _commit(self, filename, content, message):
+        (self.root / filename).write_text(content, encoding="utf-8")
+        self.git("add", ".")
+        self.git("commit", "-qm", message)
+
+    def _merge_pr(self, number, branch, body_title):
+        self.git("checkout", "-q", "-b", branch)
+        (self.root / "pr.txt").write_text(branch + "\n", encoding="utf-8")
+        self.git("add", ".")
+        self.git("commit", "-qm", "branch work")
+        self.git("checkout", "-q", self.branch)
+        self.git("merge", "-q", "--no-ff",
+                 "-m", "Merge pull request #%d from %s" % (number, branch),
+                 "-m", body_title, branch)
+
+    def test_tool_registered_and_read_only(self):
+        names = [t["name"] for t in la.TOOL_SPECS]
+        self.assertIn("release_notes", names)
+        self.assertIn("release_notes", la.TOOL_FUNCS)
+        self.assertIn("release_notes", la.READ_ONLY_TOOLS)
+        self.assertNotIn("release_notes", la.WRITE_TOOLS)
+
+    def test_parse_squash_conventional_and_bracket(self):
+        entry = la.parse_release_note_entry("feat(parser): add the thing (#101)")
+        self.assertEqual(entry, {"title": "add the thing", "number": 101,
+                                 "category": "Features"})
+        entry = la.parse_release_note_entry("fix: crash on empty input (#102)")
+        self.assertEqual(entry["category"], "Bug Fixes")
+        self.assertEqual(entry["title"], "crash on empty input")
+        entry = la.parse_release_note_entry("feat!: drop the old API (#104)")
+        self.assertEqual(entry["category"], "Breaking changes")
+        entry = la.parse_release_note_entry("[Feature]: a shiny thing (#105)")
+        self.assertEqual(entry["category"], "Features")
+        self.assertEqual(entry["title"], "a shiny thing")
+        entry = la.parse_release_note_entry("tweak internals")
+        self.assertEqual(entry, {"title": "tweak internals", "number": None,
+                                 "category": "Other changes"})
+        self.assertIsNone(la.parse_release_note_entry(""))
+        self.assertIsNone(la.parse_release_note_entry("Merge branch 'main'"))
+
+    def test_parse_merge_commit_uses_body_title(self):
+        entry = la.parse_release_note_entry(
+            "Merge pull request #103 from me/docs-branch",
+            "docs(readme): refresh install steps\n\nLonger body.\n")
+        self.assertEqual(entry, {"title": "refresh install steps",
+                                 "number": 103, "category": "Documentation"})
+        entry = la.parse_release_note_entry(
+            "Merge pull request #106 from me/x", "")
+        self.assertEqual(entry["number"], 106)
+        self.assertIn("Merge pull request #106", entry["title"])
+
+    def test_format_groups_dedupes_and_dates(self):
+        entries = [
+            {"title": "crash fix", "number": 2, "category": "Bug Fixes"},
+            {"title": "new thing", "number": 1, "category": "Features"},
+            {"title": "new thing again", "number": 1, "category": "Features"},
+            {"title": "breaking", "number": 3, "category": "Breaking changes"},
+        ]
+        out = la.format_release_notes(entries, version="v1.2.0",
+                                      from_ref="v1.1.0", to_ref="v1.2.0",
+                                      date="2026-12-13")
+        self.assertTrue(out.startswith("## v1.2.0 - 2026-12-13\n"))
+        self.assertLess(out.index("### Breaking changes"),
+                        out.index("### Features"))
+        self.assertLess(out.index("### Features"),
+                        out.index("### Bug Fixes"))
+        self.assertEqual(out.count("(#1)"), 1)
+        self.assertIn("`v1.1.0..v1.2.0`", out)
+        empty = la.format_release_notes([], date="2026-12-13")
+        self.assertIn("_No merged pull requests found in this range._", empty)
+        self.assertTrue(empty.startswith("## Unreleased - 2026-12-13\n"))
+
+    def test_tool_generates_from_merged_history(self):
+        out = la.run_tool(self.ctx, "release_notes",
+                          {"from_ref": "v0.1.0", "version": "v0.2.0"})
+        self.assertTrue(out.startswith("## v0.2.0 - "), out)
+        self.assertIn("- add the thing (#101)", out)
+        self.assertIn("- crash on empty input (#102)", out)
+        self.assertIn("- refresh install steps (#103)", out)
+        self.assertIn("- tweak internals", out)
+        self.assertNotIn("initial scaffold", out)
+        self.assertLess(out.index("### Features"), out.index("### Bug Fixes"))
+        self.assertLess(out.index("### Bug Fixes"),
+                        out.index("### Documentation"))
+        self.assertLess(out.index("### Documentation"),
+                        out.index("### Other changes"))
+
+    def test_default_range_and_version_from_tag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = dict(os.environ, GIT_AUTHOR_NAME="t",
+                       GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
+                       GIT_COMMITTER_EMAIL="t@t")
+
+            def git(*args):
+                subprocess.run(["git", "-C", str(root), *args], check=True,
+                               env=env, capture_output=True)
+
+            def commit(text, message):
+                (root / "a.py").write_text(text, encoding="utf-8")
+                git("add", ".")
+                git("commit", "-qm", message)
+
+            git("init", "-q")
+            commit("1\n", "feat: first release work (#200)")
+            git("tag", "v0.1.0")
+            commit("2\n", "fix: only this ships next (#201)")
+            git("tag", "v0.2.0")  # HEAD is exactly the new tag
+            ctx = la.Context(root, auto_yes=True, print_fn=lambda s: None)
+            out = la.run_tool(ctx, "release_notes", {"version": "v0.2.0"})
+            self.assertIn("- only this ships next (#201)", out)
+            self.assertNotIn("first release work", out)
+            out = la.run_tool(ctx, "release_notes", {"to_ref": "v0.2.0"})
+            self.assertTrue(out.startswith("## v0.2.0 - "), out)
+            self.assertIn("(#201)", out)
+            self.assertNotIn("first release work", out)
+            empty = la.run_tool(ctx, "release_notes",
+                                {"from_ref": "HEAD", "to_ref": "HEAD"})
+            self.assertIn("No merged pull requests found", empty)
+
+    def test_only_pull_requests_filters_direct_commits(self):
+        out = la.run_tool(self.ctx, "release_notes",
+                          {"from_ref": "v0.1.0", "only_pull_requests": True})
+        self.assertIn("(#101)", out)
+        self.assertNotIn("tweak internals", out)
+
+    def test_bad_refs_and_not_a_repo(self):
+        out = la.run_tool(self.ctx, "release_notes",
+                          {"from_ref": "-h"})
+        self.assertTrue(out.startswith("error:"), out)
+        self.assertIn("not a valid git ref", out)
+        out = la.run_tool(self.ctx, "release_notes",
+                          {"from_ref": "v0.1.0..HEAD"})
+        self.assertIn("not a valid git ref", out)
+        out = la.run_tool(self.ctx, "release_notes",
+                          {"from_ref": "no-such-tag"})
+        self.assertIn("does not look like a known ref", out)
+        out = la.run_tool(self.ctx, "release_notes",
+                          {"only_pull_requests": "--upload-pack=x"})
+        self.assertIn("only_pull_requests must be true or false", out)
+        with tempfile.TemporaryDirectory() as other:
+            ctx = la.Context(Path(other), auto_yes=True,
+                             print_fn=lambda s: None)
+            out = la.run_tool(ctx, "release_notes", {})
+            self.assertIn("is not inside a git repository", out)
+
+    def test_cli_subcommand_stdout_output_and_errors(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = la.main(["release-notes", "--cwd", str(self.root),
+                          "--from", "v0.1.0", "--version", "v0.2.0"])
+        self.assertEqual(rc, 0)
+        self.assertIn("## v0.2.0 - ", buf.getvalue())
+        self.assertIn("- add the thing (#101)", buf.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = la.main(["release-notes", "--cwd", str(self.root),
+                          "--from", "v0.1.0", "--to", "HEAD",
+                          "--output", "notes.md"])
+        self.assertEqual(rc, 0)
+        written = (self.root / "notes.md").read_text(encoding="utf-8")
+        self.assertIn("- crash on empty input (#102)", written)
+        with tempfile.TemporaryDirectory() as other:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                rc = la.main(["release-notes", "--cwd", other])
+            self.assertEqual(rc, 2)
+            self.assertIn("git repository", err.getvalue())
+
+
 class TestReadmeToolsTable(unittest.TestCase):
     # README "Tools" table is the user-facing copy of TOOL_SPECS; if a
     # tool is added or renamed in code, this test fails until the table
