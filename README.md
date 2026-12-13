@@ -396,8 +396,13 @@ a checkpoint stack (`/undo`, or `/undo-task` for a whole task);
 `UserPromptSubmit`, `Stop`, `SessionStart` — each receives a JSON event
 on stdin). `docs/hooks.md` documents the event contract, which events
 can block, and three complete, tested recipes in `examples/hooks/`
-(dangerous-command validator, auto-format on edit, scan on write). Run
-`hukix config validate` to check that file without starting a
+(dangerous-command validator, auto-format on edit, scan on write). Config
+loads in three layers — personal defaults in `~/.hukix/config.json`,
+checked-in project settings in `.hukix.json`, and personal per-project
+overrides in `.hukix.local.json` (gitignored); later layers override
+scalars and merge lists, and `hukix config show` prints the effective
+config with each value's source layer. Run
+`hukix config validate` to check every layer without starting a
 session; invalid values fail before provider or MCP startup. Every
 turn prints its token usage with the estimated USD cost next to it
 (`[tokens: 1234 in / 567 out · est. cost $0.0123]`); `/cost` shows
