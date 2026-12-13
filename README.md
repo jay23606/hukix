@@ -74,6 +74,29 @@ a session, bare `/model` lists the models the local runtime reports
 (its OpenAI-compatible `/models` endpoint), and `/model <name>`
 switches to one of them.
 
+**Offline mode: local models only.** `--offline` goes one step
+further than `--no-network`: it implies `--no-network` (shell
+commands and hooks run with outbound network blocked, the web tools
+are refused and remote MCP servers are skipped) and it refuses every
+hosted provider, so no prompt or tool output can leave the machine
+through the model call either:
+
+```bash
+hukix --offline                                   # defaults to the ollama preset
+hukix --offline --provider lmstudio "fix the tests"
+export HUKIX_OFFLINE=1                            # same effect, per shell
+```
+
+Only the four local presets and an OpenAI-compatible endpoint on a
+loopback address (`localhost`, `127.0.0.0/8`, `::1`) are accepted;
+a preset pointed at another host, or a hosted provider such as
+Anthropic, fails at startup with an explanation. With no provider
+named, offline mode uses the `ollama` preset instead of
+auto-detecting whichever hosted key is in the environment, and
+non-local `fallback_models` entries are skipped with a warning.
+Pin it per project with `"offline": true` in `.hukix.json`. The
+session banner shows `OFFLINE` while it is on.
+
 Anthropic and OpenAI are only two of the providers — Gemini,
 Moonshot (Kimi), Groq, OpenRouter, Mistral, DeepSeek, Cerebras and IteraCompute are built in too, plus
 the four local presets above and any OpenAI-compatible endpoint via
@@ -93,6 +116,7 @@ cd your-project
 hukix                                       # interactive session
 hukix "build a landing page for a bakery"   # one-shot: plan → scaffold → build → scan
 hukix --plan "redesign the checkout flow"   # plan mode: read-only, no writes
+hukix --offline "fix the failing tests"     # local models only, no network at all
 hukix --allowed-tools read_file,grep,list_files "explain the auth flow"   # exploration run, no writes or shell
 hukix --disallowed-tools web_search,read_url "update the API docs"        # drop web tools (MCP: full name, e.g. mcp__docs__search)
 hukix --resume my-session                   # pick a saved session back up
@@ -405,7 +429,7 @@ to its token count; `HUKIX_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 839 tests, no network or API key —
+python3 -m unittest tests.selftest   # 854 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```

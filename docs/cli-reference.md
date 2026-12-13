@@ -7,6 +7,7 @@ hukix                                       # interactive session
 hukix "build a landing page for a bakery"   # one-shot: plan → scaffold → build → scan
 hukix --plan "redesign the checkout flow"   # plan mode: read-only, no writes
 hukix --no-network "fix the failing tests"  # shell/web tools cannot reach the network
+hukix --offline "fix the failing tests"     # local models only: implies --no-network, hosted providers refused
 hukix --resume my-session                   # pick a saved session back up
 hukix --rewind [id]                         # list conversation checkpoints, or rewind messages + files to one and fork
 hukix --json "add a login form"             # one-shot with JSON output (below)
@@ -57,6 +58,7 @@ interactive session.
 | `--cwd` | path | `.` (current directory) | Project root the agent works in. Also accepted by `hukix config validate`. |
 | `--yes` | — | off | Auto-approve shell commands instead of asking. Same effect as `auto_yes: true` in `.hukix.json`. |
 | `--no-network` | — | off | Block outbound network access for shell commands, hooks and the web tools (`read_url`, `web_search`, `site_info`, `make_audio` are refused; remote MCP servers are skipped). Shell commands run in a fresh network namespace (`unshare -n`, falling back to `unshare -rn`) on Linux or under a `sandbox-exec` profile denying network operations on macOS; where neither works (e.g. Windows, or Linux without usable unshare) shell commands are **refused** rather than run online. The model provider call itself is not blocked — pair with a local preset (Ollama, LM Studio, llama.cpp, vLLM) for a fully offline run. Same effect as `no_network: true` in `.hukix.json`. |
+| `--offline` | — | off | Offline mode with local models only (issue #389): implies `--no-network` (shell commands, hooks and web tools blocked or refused, remote MCP servers skipped) and refuses every hosted provider at startup. Only the local presets (`ollama`, `lmstudio`, `llamacpp`, `vllm`) and OpenAI-compatible endpoints whose base URL is a loopback address (`localhost`, `127.0.0.0/8`, `::1`) are accepted; a preset pointed at another host is refused too. With no provider named, the `ollama` preset is the default instead of auto-detecting a hosted key, and non-local `fallback_models` entries are skipped with a warning. Same effect as `offline: true` in `.hukix.json` or `HUKIX_OFFLINE=1`. The startup banner shows `OFFLINE` while it is on. |
 | `--allow-shell-env` | environment variable `NAME` | — | Let child processes (shell commands, hooks, …) see the named environment variable even though its name looks secret. Repeatable; adds to `shell_env_allowlist` in `.hukix.json`. By default, secret-looking variables (names containing a `KEY` / `TOKEN` / `SECRET` / `PASSWORD` / … word, plus known names like `DATABASE_URL`) are scrubbed from every child process environment. |
 | `--plan` | — | off | Start in plan mode: read-only until you approve a plan. |
 | `--resume` | session name | `last` when resuming | Resume a saved session by name. Mutually exclusive with `--continue`. |
@@ -249,6 +251,7 @@ file with `hukix config validate`.
 | `allow_shell` | array of non-empty strings | `[]` | Shell command prefixes that are pre-approved without asking. |
 | `shell_env_allowlist` | array of environment variable names | `[]` | Exact variable names child processes may see even though they look secret (see `--allow-shell-env`). Everything secret-looking that is not listed is scrubbed. |
 | `no_network` | boolean | `false` | Block outbound network access for shell commands, hooks and web tools (see `--no-network` for exactly what is and is not blocked). |
+| `offline` | boolean | `false` | Offline mode with local models only (see `--offline`): implies `no_network` and refuses hosted providers. Setting it together with a hosted `provider` or a hosted `fallback_models` entry is a config error. |
 | `hooks` | object mapping hook names to non-empty command strings | `{}` | Commands run at agent lifecycle hook points. |
 | `mcp_servers` | object mapping server names to server objects (`command`: non-empty array of strings, `env`: object of string values, `timeout`: positive number; remote servers use `url`, `transport`, `headers` and an optional `oauth` block — see `hukix mcp login`) | `{}` | MCP servers to connect to at startup. A project `.mcp.json` declares more servers in the same shape (see Project `.mcp.json` below); when both files declare the same name, this file wins. |
 
@@ -282,6 +285,7 @@ also listed per provider in docs/providers.md.
 | Variable | Default | Effect |
 |----------|---------|--------|
 | `HUKIX_PROVIDER` | auto-detected | Provider to use when neither `--provider` nor the `provider` config key is set. |
+| `HUKIX_OFFLINE` | unset | Offline mode with local models only when set to `1`, `true`, `yes` or `on` (case-insensitive); anything else is off. Same effect as `--offline` / `offline: true`. |
 | `LOOPHALT_AGENT_PROVIDER` | — | Fallback provider name, used when `HUKIX_PROVIDER` is unset. |
 | `HUKIX_MODEL` | provider default | Model name override when neither `--model` nor the `model` config key is set. |
 | `LOOPHALT_AGENT_MODEL` | — | Fallback model name, used when `HUKIX_MODEL` is unset. |
@@ -472,6 +476,10 @@ into a checklist with fixes, without starting a session:
   provider's API key is present. Only the variable name is printed,
   never the key value; local presets (`ollama`, `lmstudio`, `llamacpp`,
   `vllm`) need no key and pass.
+- **Offline** — only reported when offline mode is on (`--offline`,
+  `offline: true` or `HUKIX_OFFLINE=1`): passes when the provider is
+  a local preset or a loopback OpenAI-compatible endpoint, fails
+  when it is a hosted provider.
 - **Endpoint** — a minimal request to the provider (`GET /models` for
   OpenAI-compatible endpoints and local runtimes, the models list for
   Anthropic and Gemini) proves the endpoint is reachable and the
@@ -594,7 +602,11 @@ platform cannot block (Windows, or a Linux host without a working
 unshare), shell commands are refused with an explanation instead of
 running with network access. The model provider call itself is not
 blocked — that is how the agent runs — so use a local provider such
-as Ollama for a fully offline run.
+as Ollama for a fully offline run. `--offline` (issue #389) closes
+that gap: it implies `--no-network` and refuses every hosted
+provider, accepting only the local presets and loopback
+OpenAI-compatible endpoints, so the model call cannot send the run
+off the machine either. See `--offline` in the flag table above.
 
 ## Conversation checkpoints
 

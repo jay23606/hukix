@@ -549,6 +549,26 @@ that advertises function calling, or the agent can only chat. If your
 model has a larger context than 24k tokens, set
 `HUKIX_CONTEXT_BUDGET` to its token count.
 
+### Offline mode: local models only
+
+`--offline` (or `"offline": true` in `.hukix.json`, or
+`HUKIX_OFFLINE=1`) restricts a run to local models (issue #389): it
+implies `--no-network` and refuses every hosted provider at startup.
+Only the four presets above and an OpenAI-compatible endpoint whose
+base URL is loopback (`localhost`, `127.0.0.0/8`, `::1`) are
+accepted, so pointing a preset at another machine
+(`OLLAMA_BASE_URL=http://192.168.1.10:11434/v1`) is refused offline
+even though it works online. With no provider named, offline mode
+defaults to `ollama` rather than auto-detecting a hosted key, and
+non-local `fallback_models` entries are skipped with a warning:
+
+```bash
+hukix --offline                                # ollama preset, no network
+hukix --offline --provider lmstudio            # pick your runtime
+hukix --offline --provider openai-compatible \
+    --model <served-model>                     # OPENAI_BASE_URL must be loopback
+```
+
 ### Ollama
 
 - **Get a key:** there is none. Install Ollama (https://ollama.com) and
