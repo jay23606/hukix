@@ -11302,6 +11302,23 @@ class TestWebSearch(unittest.TestCase):
     def test_ddg_lite_parser_ignores_empty(self):
         self.assertEqual(la._parse_ddg_lite_results("<html></html>"), [])
 
+    def test_ddg_lite_parser_preserves_encoded_chars_in_target(self):
+        # The uddg value is percent-decoded once by parse_qs; a target
+        # that itself contains %20 / %2F / %26 must keep them, not have
+        # them decoded a second time into a space, "/" and "&".
+        html = (
+            "<html><body><table>"
+            "<tr><td><a class=\"result-link\" "
+            "href=\"https://duckduckgo.com/l/?uddg="
+            "https%3A%2F%2Fexample.com%2Fa%2520b%252Fc%3Fq%3Dx%2526y\">"
+            "Encoded</a></td></tr>"
+            "<tr><td class=\"result-snippet\">snippet</td></tr>"
+            "</table></body></html>"
+        )
+        self.assertEqual(la._parse_ddg_lite_results(html), [
+            ("Encoded", "https://example.com/a%20b%2Fc?q=x%26y", "snippet"),
+        ])
+
     def test_no_key_falls_back_to_ddg_lite(self):
         # Issue #217: with no YEP_API_KEY and no connected Yep account,
         # web_search falls back to DuckDuckGo Lite instead of erroring,
