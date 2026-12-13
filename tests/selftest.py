@@ -9365,6 +9365,29 @@ class TestCiWorkflow(unittest.TestCase):
             self.assertIn(needle, ci, needle)
 
 
+class TestReadmeCliFlags(unittest.TestCase):
+    # README "CLI flags" table is the user-facing copy of every flag
+    # the parsers accept; if a flag is added in code, this test fails
+    # until the README documents it with an example (issue #397).
+    def test_table_covers_every_flag_with_example(self):
+        text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        table = text[text.index("## CLI flags"):
+                     text.index("## VS Code extension")]
+        with open(la.__file__, encoding="utf-8") as f:
+            source = f.read()
+        flags = set(re.findall(r'add_argument\(\s*"(--[a-z-]+)"', source))
+        flags.add("--help")  # argparse adds it; it is not an add_argument
+        self.assertTrue(flags)
+        for flag in sorted(flags):
+            row = next((line for line in table.splitlines()
+                        if line.startswith("| `%s` |" % flag)), None)
+            self.assertIsNotNone(row, flag)
+            # Third column is a runnable example using the flag.
+            example = row.rsplit("|", 2)[-2]
+            self.assertIn("hukix", example, flag)
+            self.assertIn(flag, example, flag)
+
+
 class TestCliReferenceSync(unittest.TestCase):
     # docs/cli-reference.md is the user-facing copy of the CLI surface;
     # if a flag, REPL command, config key or env var is added in code,
