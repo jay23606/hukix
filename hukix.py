@@ -2816,12 +2816,125 @@ def _atomic_write_text(p, content):
         raise
 
 
+# --------------------------------------------------------------------------
+# Blast Radius preview (issue #344): before editing a shared file, list
+# the importers/callers that reference it (grep-based first version) so
+# distant breakage is visible up front. Leaf files (no importers) stay
+# silent — no noise. The preview is printed before the write lands and
+# appended to the tool result so the model sees it too.
+# --------------------------------------------------------------------------
+
+_BLAST_RADIUS_MAX_FILES = 5000
+_BLAST_RADIUS_TOP = 5
+_BLAST_RADIUS_CODE_SUFFIXES = {
+    ".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".go", ".rb",
+    ".php", ".java", ".kt", ".rs", ".c", ".h", ".cpp", ".hpp", ".cs",
+    ".swift", ".lua", ".sh",
+}
+
+
+def _blast_radius_preview(ctx, p, display_path):
+    """One-line preview of who imports/calls ``p``, or "" for leaf files.
+
+    Grep-based: a file counts as an importer when a line imports or
+    requires the target module (Python ``import``/``from`` forms, JS/TS
+    ``from``/``require``/dynamic ``import()`` path forms). The target
+    itself, ignored paths, skip dirs, binary/oversized files and
+    anything outside the project root never count.
+    """
+    try:
+        rel = p.relative_to(ctx.root)
+    except ValueError:
+        return ""
+    stem = p.parent.name if p.name == "__init__.py" else p.stem
+    if not stem or stem.startswith("."):
+        return ""
+    dotted = ".".join(rel.with_suffix("").parts)
+    if dotted.endswith(".__init__"):
+        dotted = dotted[:-len(".__init__")]
+    rel_noext = rel.with_suffix("").as_posix()
+    names = {stem, dotted}
+    alternatives = "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True))
+    parent = dotted.rsplit(".", 1)[0] if "." in dotted else ""
+    parent_alt = (r"|from\s+\.*%s\s+import\s+.*\b%s\b"
+                  % (re.escape(parent), re.escape(stem))) if parent else ""
+    patterns = [
+        # Python: import mod / import pkg.mod / from mod import x /
+        # from pkg.mod import x / from pkg import mod / from .mod import x /
+        # from . import mod
+        re.compile(r"^\s*(?:from\s+\.*(?:%s)\s+import\b"
+                   r"|from\s+\.+\s+import\s+.*\b%s\b%s"
+                   r"|import\s+(?:%s)\b)"
+                   % (alternatives, re.escape(stem), parent_alt, alternatives)),
+        # JS/TS: from "./mod" / require("../pkg/mod") / import("./mod.js")
+        re.compile(r"(?:from\s+|require\s*\(\s*|import\s*\(\s*)"
+                   r"['\"][^'\"]*(?:%s|%s)(?:\.[a-z]+)?['\"]"
+                   % (re.escape(rel_noext), re.escape(stem))),
+    ]
+    rules = _gitignore_rules(ctx.root)
+    counts = {}
+    scanned = 0
+    for dirpath, dirnames, filenames in os.walk(ctx.root):
+        rel_dir = Path(dirpath).relative_to(ctx.root)
+        keep = []
+        for d in sorted(dirnames):
+            if d in _SKIP_DIRS:
+                continue
+            drel = (rel_dir / d).as_posix() if str(rel_dir) != "." else d
+            if _is_ignored(drel, True, rules):
+                continue
+            keep.append(d)
+        dirnames[:] = keep
+        for fn in sorted(filenames):
+            if scanned >= _BLAST_RADIUS_MAX_FILES:
+                break
+            f = Path(dirpath) / fn
+            if f.suffix not in _BLAST_RADIUS_CODE_SUFFIXES:
+                continue
+            frel = (rel_dir / fn).as_posix() if str(rel_dir) != "." else fn
+            if frel == rel.as_posix() or _is_ignored(frel, False, rules):
+                continue
+            if not _within_root(ctx.root, f.resolve()):
+                continue
+            scanned += 1
+            try:
+                if f.stat().st_size > 1024 * 1024:
+                    continue
+                text = f.read_text(encoding="utf-8", errors="strict")
+            except (OSError, UnicodeDecodeError):
+                continue
+            hits = sum(1 for line in text.splitlines()
+                       if any(rx.search(line) for rx in patterns))
+            if hits:
+                counts[frel] = hits
+    if not counts:
+        return ""
+    top = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    shown = ", ".join("%s (%d)" % (name, n)
+                      for name, n in top[:_BLAST_RADIUS_TOP])
+    if len(top) > _BLAST_RADIUS_TOP:
+        shown += ", ... (%d more)" % (len(top) - _BLAST_RADIUS_TOP)
+    return ("blast radius: %d importer file(s) reference %s — top: %s"
+            % (len(counts), display_path, shown))
+
+
+def _show_blast_radius(ctx, p, display_path):
+    """Print the preview before the edit lands; return it for the result."""
+    preview = _blast_radius_preview(ctx, p, display_path)
+    if preview:
+        ctx.print_fn(preview)
+    return preview
+
+
 def tool_write_file(ctx, path, content, force=False):
     p = _resolve(ctx, path)
     # Overwriting an existing file is an edit: it needs a prior read, and
     # a file deleted since it was read is not silently recreated. Creating
     # a brand-new file is unaffected.
     ctx.check_prior_read(p, path, force)
+    # Blast Radius (issue #344): overwriting a shared file previews its
+    # importers first; creating a new file has none by definition.
+    preview = _show_blast_radius(ctx, p, path) if p.is_file() else ""
     ctx.checkpoint(p)
     p.parent.mkdir(parents=True, exist_ok=True)
     _atomic_write_text(p, content)
@@ -2829,7 +2942,8 @@ def tool_write_file(ctx, path, content, force=False):
     # not whatever may be on disk by now.
     written = content.replace("\n", os.linesep).encode("utf-8")
     ctx.note_read(p, ctx._file_stamp(p, hashlib.sha256(written).hexdigest()))
-    return "wrote %s (%d bytes)" % (path, len(content.encode("utf-8")))
+    result = "wrote %s (%d bytes)" % (path, len(content.encode("utf-8")))
+    return result + ("\n" + preview if preview else "")
 
 
 def _match_line_numbers(text, needle):
@@ -2911,6 +3025,7 @@ def tool_edit_file(ctx, path, old_text, new_text, force=False):
         raise ToolError(
             "old_text appears %d times in %s (lines %s) — "
             "include more context to make it unique" % (count, path, shown))
+    preview = _show_blast_radius(ctx, p, path)
     ctx.checkpoint(p)
     try:
         data = text.replace(old_text, new_text).encode(encoding)
@@ -2922,8 +3037,10 @@ def tool_edit_file(ctx, path, old_text, new_text, force=False):
     # the agent knows the content it just produced
     ctx.note_read(p, ctx._file_stamp(p, hashlib.sha256(data).hexdigest()))
     if encoding == "latin-1":
-        return "edited %s (decoded as ISO-8859-1; bytes outside the edit preserved)" % path
-    return "edited %s" % path
+        result = "edited %s (decoded as ISO-8859-1; bytes outside the edit preserved)" % path
+    else:
+        result = "edited %s" % path
+    return result + ("\n" + preview if preview else "")
 
 
 def tool_delete_file(ctx, path):
