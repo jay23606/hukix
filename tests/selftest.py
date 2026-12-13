@@ -5290,6 +5290,32 @@ class TestSkills(unittest.TestCase):
         out = la.run_tool(ctx, "use_skill", {"name": "change-impact"})
         self.assertIn("git diff", out)
 
+    def test_security_skills_batch_detailed(self):
+        # Issue #407: the Security batch (next 50) is detailed in
+        # docs/security-skills-batch.md before implementation, so
+        # names are unique and every skill has a trigger and scope.
+        doc = REPO_ROOT / "docs" / "security-skills-batch.md"
+        self.assertTrue(doc.is_file())
+        text = doc.read_text(encoding="utf-8")
+        rows = re.findall(
+            r"^\| (\d+) \| `([a-z0-9-]+)` \| (Use when [^|]+) \| ([^|]+) \|$",
+            text, re.MULTILINE)
+        self.assertEqual(len(rows), 50)
+        self.assertEqual([int(n) for n, _name, _t, _d in rows],
+                         list(range(1, 51)))
+        names = [name for _n, name, _t, _d in rows]
+        self.assertEqual(len(set(names)), 50)
+        for _n, name, trigger, detail in rows:
+            self.assertLessEqual(len(trigger.strip()), 120, name)
+            self.assertGreaterEqual(len(detail.strip()), 40, name)
+        # The batch is a specification, not installed skills: none of
+        # its names may shadow a shipped skill.
+        shipped = la.load_skills(REPO_ROOT)
+        self.assertFalse(set(names) & set(shipped))
+        guide = (REPO_ROOT / "docs" / "writing-skills.md").read_text(
+            encoding="utf-8")
+        self.assertIn("security-skills-batch.md", guide)
+
     def test_guide_exists_and_matches_examples(self):
         guide = REPO_ROOT / "docs" / "writing-skills.md"
         self.assertTrue(guide.is_file())
