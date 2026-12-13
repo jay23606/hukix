@@ -380,6 +380,22 @@ TOOL_SPECS = [
         "required": ["fact"],
     },
     {
+        "name": "remember_fix",
+        "description": ("Save one bug-fix pair to pair memory "
+                        "(~/.hukix/pair-memory.md, plain Markdown the user can "
+                        "read, edit or delete) so later sessions recall how this "
+                        "user fixes bugs. Give the problem (symptom or failing "
+                        "case) and the fix that worked, one pair per call. Never "
+                        "save secrets: fields that look like credentials are "
+                        "refused. /pair-memory lists stored pairs and their origin."),
+        "properties": {
+            "problem": {"type": "string", "description": "The bug, symptom or failing case, in plain words"},
+            "fix": {"type": "string", "description": "How it was fixed, in plain words"},
+            "source": {"type": "string", "description": "Where the pair came from (default: the current session)"},
+        },
+        "required": ["problem", "fix"],
+    },
+    {
         "name": "list_files",
         "description": ("List the files in a project directory (recursive, skipping .git, node_modules, "
                         "__pycache__ and other noise). Respects .gitignore by default. "
@@ -2226,6 +2242,141 @@ def tool_remember(ctx, fact, source=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     _atomic_write_text(path, text)
     return "remembered in %s: %s" % (AUTO_MEMORY_REL, fact)
+
+
+# --------------------------------------------------------------------------
+# Pair memory (issue #416): how this user fixes bugs
+#
+# Auto-memory above stores facts about the project. Pair memory stores
+# how the user works: one problem/fix pair per line in
+# ~/.hukix/pair-memory.md. It is user-level because the habits follow
+# the user from project to project, and it loads in every session (even
+# in an untrusted folder, like the user-level memory file). The agent
+# saves a pair with the remember_fix tool; /pair-memory lists them.
+# Same rules as auto-memory: plain Markdown the user can edit, secrets
+# refused, a cap, and duplicate detection.
+# --------------------------------------------------------------------------
+
+PAIR_MEMORY_REL = Path(".hukix") / "pair-memory.md"
+PAIR_MEMORY_MAX_ENTRIES = 200
+PAIR_MEMORY_MAX_FIELD_CHARS = 500
+_PAIR_MEMORY_LINE_RE = re.compile(
+    r"^-\s+(.+?)\s+=>\s+(.+?)\s+\(source:\s*(.+?),\s*(\d{4}-\d{2}-\d{2})\)\s*$")
+
+
+def _pair_memory_file():
+    return Path.home() / PAIR_MEMORY_REL
+
+
+def parse_pair_memory(text):
+    """Pairs from pair-memory Markdown: [{problem, fix, source, date}, ...].
+
+    Lines the remember_fix tool wrote carry their origin; a hand-added
+    bullet "problem => fix" still counts, with no origin, and a plain
+    bullet is a fix with no recorded problem. Headings, comments and
+    prose are ignored, so editing the file by hand never breaks recall.
+    """
+    entries = []
+    for line in (text or "").splitlines():
+        line = line.strip()
+        match = _PAIR_MEMORY_LINE_RE.match(line)
+        if match:
+            entries.append({"problem": match.group(1).strip(),
+                            "fix": match.group(2).strip(),
+                            "source": match.group(3).strip(),
+                            "date": match.group(4)})
+            continue
+        if line.startswith("- ") and line[2:].strip():
+            body = line[2:].strip()
+            problem, sep, fix = body.partition("=>")
+            entries.append({"problem": problem.strip() if sep else "",
+                            "fix": fix.strip() if sep else body,
+                            "source": "", "date": ""})
+    return entries
+
+
+def load_pair_memory():
+    """Stored pair-memory entries for the user ([] when there are none)."""
+    try:
+        text = _pair_memory_file().read_text(
+            encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    return parse_pair_memory(text)
+
+
+def format_pair_memory():
+    """The /pair-memory listing: every stored pair and where it came from."""
+    entries = load_pair_memory()
+    label = "~/%s" % PAIR_MEMORY_REL.as_posix()
+    if not entries:
+        return ("No pair-memory entries yet (%s). The agent saves one with "
+                "the remember_fix tool." % label)
+    lines = ["Pair memory (%s): edit or delete lines there to change "
+             "what is recalled:" % label]
+    for entry in entries:
+        origin = ", ".join(part for part in
+                           (entry["source"], entry["date"]) if part)
+        pair = ("%s => %s" % (entry["problem"], entry["fix"])
+                if entry["problem"] else entry["fix"])
+        lines.append("- %s%s" % (pair, " (source: %s)" % origin if origin else ""))
+    return "\n".join(lines)
+
+
+def tool_remember_fix(ctx, problem, fix, source=None):
+    """Save one bug-fix pair to ~/.hukix/pair-memory.md (issue #416)."""
+    if not isinstance(problem, str) or not problem.strip():
+        raise ToolError("remember_fix needs a non-empty problem")
+    if not isinstance(fix, str) or not fix.strip():
+        raise ToolError("remember_fix needs a non-empty fix")
+    problem = " ".join(problem.split())
+    fix = " ".join(fix.split())
+    for label, value in (("problem", problem), ("fix", fix)):
+        if len(value) > PAIR_MEMORY_MAX_FIELD_CHARS:
+            raise ToolError("%s is too long (%d chars; at most %d) - "
+                            "distil it to one line"
+                            % (label, len(value), PAIR_MEMORY_MAX_FIELD_CHARS))
+        # Never store secrets, same rules as auto-memory: the denylist
+        # catches "password is ..." and the redactor (#89) catches known
+        # key shapes, assignments, URL credentials and secret-looking
+        # environment values.
+        if _AUTO_MEMORY_DENY_RE.search(value) or _redact_secrets(value) != value:
+            raise ToolError("refusing to remember that: the %s looks like it "
+                            "contains a secret, and secrets are never stored "
+                            "in pair memory" % label)
+    origin = " ".join(str(source or "").split()) or (
+        "session %s" % ctx.session_name if getattr(ctx, "session_name", None)
+        else "current session")
+    if _redact_secrets(origin) != origin:
+        origin = "current session"
+    path = _pair_memory_file()
+    existing = load_pair_memory()
+    for entry in existing:
+        if (entry["problem"].lower() == problem.lower()
+                and entry["fix"].lower() == fix.lower()):
+            return "already remembered: %s => %s" % (problem, fix)
+    if len(existing) >= PAIR_MEMORY_MAX_ENTRIES:
+        raise ToolError("pair memory is full (%d entries in %s) - delete "
+                        "stale lines there first"
+                        % (len(existing), PAIR_MEMORY_REL.as_posix()))
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        text = ""
+    if not text.strip():
+        text = ("# Pair memory\n\n"
+                "<!-- How this user fixes bugs, remembered across sessions. "
+                "Edit or delete any line; the next session recalls what "
+                "remains. -->\n")
+    if not text.endswith("\n"):
+        text += "\n"
+    text += "- %s => %s (source: %s, %s)\n" % (
+        problem, fix, origin, datetime.now().strftime("%Y-%m-%d"))
+    ctx.checkpoint(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write_text(path, text)
+    return "remembered in ~/%s: %s => %s" % (
+        PAIR_MEMORY_REL.as_posix(), problem, fix)
 
 
 _SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".next", ".idea"}
@@ -7596,6 +7747,7 @@ TOOL_FUNCS = {
     "delete_file": tool_delete_file,
     "move_file": tool_move_file,
     "remember": tool_remember,
+    "remember_fix": tool_remember_fix,
     "list_files": tool_list_files,
     "repo_digest": tool_repo_digest,
     "repo_diagram": tool_repo_diagram,
@@ -7630,6 +7782,7 @@ TOOL_FUNCS = {
 }
 
 WRITE_TOOLS = {"write_file", "edit_file", "delete_file", "move_file", "remember",
+               "remember_fix",
                "run_shell", "shell_session", "write_stdin",
                "scaffold_project", "make_audio", "make_video", "make_automation",
                "remove_automation", "repo_wiki"}
@@ -12238,6 +12391,11 @@ def load_memory_files(root, include_project=True):
     user_file = _memory_file_in(Path.home() / USER_MEMORY_DIR)
     if user_file is not None:
         _add(user_file, "~/%s/%s" % (USER_MEMORY_DIR, user_file.name))
+    # Pair memory (issue #416) is user-level too: how the user fixes
+    # bugs follows them across projects, so it loads even when the
+    # project folder is untrusted.
+    _add(_pair_memory_file(), "~/%s/%s" % (
+        USER_MEMORY_DIR, PAIR_MEMORY_REL.name))
     if not include_project:
         if found:
             debug_log("memory", "loaded: " + ", ".join(
@@ -15904,6 +16062,7 @@ REPL_COMMANDS = [
     ("/skills", "list skills and their source"),
     ("/agents", "list sub-agent definitions and their source"),
     ("/memory", "list auto-memory facts and their origin"),
+    ("/pair-memory", "list remembered bug-fix pairs and their origin"),
     ("/init", "scan the project and draft a starter memory file (HUKIX.md)"),
     ("/scan [path]", "run the Loophalt security scan on a path"),
     ("/save [name]", "save the session (default name: last)"),
@@ -16187,6 +16346,9 @@ def handle_repl_command(line, session, input_fn=None):
         return True
     if line == "/memory":
         print(format_auto_memory(ctx.root))
+        return True
+    if line == "/pair-memory":
+        print(format_pair_memory())
         return True
     if line == "/plan":
         ctx.plan_mode = not ctx.plan_mode

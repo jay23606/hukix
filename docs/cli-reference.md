@@ -184,6 +184,7 @@ session itself.
 | `/skills` | List project skills. |
 | `/agents` | List sub-agent definitions (`.hukix/agents/*.md`, user-level `~/.hukix/agents/*.md`; legacy `.hukix/agents/` also works) with their tool restrictions and source. |
 | `/memory` | List auto-memory facts (`.hukix/memory.md`) and their origin. |
+| `/pair-memory` | List remembered bug-fix pairs (`~/.hukix/pair-memory.md`) and their origin. |
 | `/init` | Scan the project (layout, stack signals, test/build commands, conventions found in existing config) and draft a starter memory file. Shows the draft and writes `HUKIX.md` only after confirmation; when a memory file already exists, proposes additions to it instead of overwriting. See Project memory and `/init` below. |
 | `/scan [path]` | Run the Loophalt security scan on a path. |
 | `/save [name]` | Save the session (default name: `last`). |
@@ -335,6 +336,14 @@ already exists, `/init` never overwrites it; it proposes an
 additions block containing only the scan facts the file does not
 already state, and appends it on confirmation. Run `/init` again
 after the project changes shape to pick up new commands or layout.
+
+Pair memory is a separate, user-level store: the `remember_fix` tool
+appends one problem/fix pair per line to `~/.hukix/pair-memory.md`
+(plain Markdown the user can edit or delete), and every session loads
+those pairs into context so the agent remembers how this user fixes
+bugs, across projects and even in an untrusted folder. Secret-looking
+fields are refused, `/pair-memory` lists the pairs with their origin,
+and the same cap and duplicate rules as auto-memory apply.
 
 ## Session export
 
