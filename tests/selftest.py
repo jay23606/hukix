@@ -9195,6 +9195,35 @@ class TestProviderGuides(unittest.TestCase):
                          set(la.CONFIG_PROVIDERS))
 
 
+class TestTroubleshootingGuide(unittest.TestCase):
+    # docs/troubleshooting.md is the page for common install errors
+    # (issue #414); if an install step or requirement changes, the
+    # guide must keep covering the failure that step produces.
+
+    def test_guide_covers_common_install_errors(self):
+        guide = REPO_ROOT / "docs" / "troubleshooting.md"
+        self.assertTrue(guide.is_file())
+        text = guide.read_text(encoding="utf-8")
+        for needle in ("git clone", "python3 --version", "3.10",
+                       "externally-managed-environment",
+                       "Permission denied", "python3 -m pip",
+                       "pyproject.toml", "setuptools>=61",
+                       "--no-build-isolation", "command not found",
+                       "hukix doctor", "LOOPHALT_SCANNER", ".venv",
+                       "docs/providers.md"):
+            self.assertIn(needle, text, needle)
+        readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("docs/troubleshooting.md", readme)
+
+    def test_guide_relative_links_resolve(self):
+        guide = REPO_ROOT / "docs" / "troubleshooting.md"
+        text = guide.read_text(encoding="utf-8")
+        for target in re.findall(r"\]\(([^)#]+)(?:#[^)]*)?\)", text):
+            if "://" in target or target.startswith("#"):
+                continue
+            self.assertTrue((guide.parent / target).is_file(), target)
+
+
 class TestGitInfo(unittest.TestCase):
     # Read-only git_info tool (issue #318): status and log without
     # shelling out, no way to reach other git subcommands.
