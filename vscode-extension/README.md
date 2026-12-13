@@ -32,7 +32,11 @@ REPL already work exactly as designed.
 
 Copy this folder into your VS Code extensions directory
 (`~/.vscode/extensions/loophalt.hukix-0.1.0/`) and reload the window,
-or package it with `vsce package` and install the `.vsix`.
+or package it with `vsce package` and install the `.vsix`. The packaged
+`.vsix` ships only the runtime files (`extension.js`, `helpers.js`,
+`package.json`, this README, `icon.png` and `CHANGELOG.md`); tests and
+other dev files are excluded by `.vscodeignore`. It is not published on
+the Marketplace — that is a maintainer step.
 
 ## Tests
 
