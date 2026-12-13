@@ -14836,6 +14836,110 @@ def load_memory(root, include_project=True):
 
 
 # --------------------------------------------------------------------------
+# Project intent (issue #343, Memory Code v1): INTENT.md states why the
+# project exists and what must not change. It is read before planning:
+# loaded into the system context on session start, with a one-line
+# notice, and viewable/editable with /intent. A missing file is a
+# silent no-op. (load_project_intent, not load_intent: the latter
+# is the drift alarm's rule parser, issue #346.)
+# --------------------------------------------------------------------------
+
+INTENT_FILES = ("INTENT.md", ".hukix/INTENT.md")
+
+INTENT_TEMPLATE = """# Project intent
+
+Why this project exists, and what must not change. Hukix reads this
+file before planning (Memory Code v1); keep it short and current.
+
+## Why
+
+## Must not change
+
+## Out of scope
+"""
+
+
+def find_intent_file(root):
+    """The project's INTENT.md: repo root first, then .hukix/."""
+    root_path = Path(root)
+    for rel in INTENT_FILES:
+        candidate = root_path / rel
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def load_project_intent(root, include_project=True):
+    """Project intent as (label, text); (None, "") when absent.
+
+    INTENT.md is project-supplied text, so an untrusted folder
+    (include_project=False, issue #86) contributes none of it, exactly
+    like project memory. Text is capped at 12000 chars, as memory is.
+    """
+    if not include_project:
+        return None, ""
+    path = find_intent_file(root)
+    if path is None:
+        return None, ""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None, ""
+    # Resolve both sides: on macOS the temp/root path may go through
+    # a symlink (/var -> /private/var), and relpath of an unresolved
+    # path against a resolved root climbs out with ../ segments.
+    label = os.path.relpath(path.resolve(), Path(root).resolve())
+    return label, text[:12000]
+
+
+def intent_notice(root, include_project=True):
+    """One-line session-start notice, or None when there is no intent."""
+    label, _text = load_project_intent(root, include_project=include_project)
+    if label is None:
+        return None
+    return "Intent: %s loaded — /intent to view, /intent edit to edit." % label
+
+
+def format_intent(root):
+    """The /intent listing: the intent file and its contents."""
+    label, text = load_project_intent(root)
+    if label is None:
+        return ("No INTENT.md in this project. Create one at the repo "
+                "root (or .hukix/INTENT.md) stating why the project "
+                "exists and what must not change, or run /intent edit "
+                "to start from a template.")
+    return "Project intent (%s):\n\n%s" % (label, text.rstrip())
+
+
+def edit_intent(root, print_fn=print):
+    """Open INTENT.md in $VISUAL/$EDITOR, creating a template first.
+
+    Returns the path edited (or created, when no editor is set). The
+    caller rebuilds the system prompt so edits apply immediately.
+    """
+    path = find_intent_file(root)
+    if path is None:
+        path = Path(root) / "INTENT.md"
+        try:
+            path.write_text(INTENT_TEMPLATE, encoding="utf-8")
+        except OSError as e:
+            print_fn("error: could not create %s: %s" % (path, e))
+            return None
+        print_fn("Created %s from a template." % path)
+    editor = os.environ.get("VISUAL") or os.environ.get("EDITOR")
+    if not editor:
+        print_fn("Edit %s in your editor (set $EDITOR for /intent edit "
+                 "to open it here)." % path)
+        return path
+    try:
+        subprocess.call(shlex.split(editor) + [str(path)])
+    except OSError as e:
+        print_fn("error: could not run editor %r: %s" % (editor, e))
+        return None
+    return path
+
+
+# --------------------------------------------------------------------------
 # /init: draft a starter memory file from a project scan (issue #46)
 # --------------------------------------------------------------------------
 
@@ -19230,6 +19334,7 @@ REPL_COMMANDS = [
     ("/diary [weekly|add <category> <summary>]", "list the error diary, "
      "run its weekly review (promoting recurring lessons to auto-memory), "
      "or record an error"),
+    ("/intent [edit]", "show the project intent (INTENT.md), or edit it"),
     ("/init", "scan the project and draft a starter memory file (HUKIX.md)"),
     ("/scan [path]", "run the Loophalt security scan on a path"),
     ("/save [name]", "save the session (default name: last)"),
@@ -19301,9 +19406,12 @@ def build_system_prompt(ctx):
     2. Project memory (load_memory_files): the user-level file, then
        one memory file per ancestor directory down to the project
        root, nearer directories later.
-    3. Skills catalogue.
-    4. Sub-agents catalogue (issue #58).
-    5. The --append-system-prompt text, when given — always after the
+    3. Project intent (issue #343): root INTENT.md rides with the
+       project memory above (issue #346); a .hukix/INTENT.md
+       fallback gets its own section here.
+    4. Skills catalogue.
+    5. Sub-agents catalogue (issue #58).
+    6. The --append-system-prompt text, when given — always after the
        memory file, so appended instructions can build on it.
 
     Built once at startup and rebuilt by /clear, so a cleared
@@ -19313,10 +19421,20 @@ def build_system_prompt(ctx):
     """
     base = getattr(ctx, "system_prompt", None)
     system = base if base is not None else SYSTEM_PROMPT
-    mem_name, mem_text = load_memory(
-        ctx.root, include_project=getattr(ctx, "trusted", True))
+    trusted = getattr(ctx, "trusted", True)
+    mem_name, mem_text = load_memory(ctx.root, include_project=trusted)
     if mem_text:
         system += "\n\nProject memory (%s):\n%s" % (mem_name, mem_text)
+    # Root INTENT.md already loads with project memory (issue #346);
+    # only the .hukix/INTENT.md fallback needs its own section here,
+    # so the intent text never appears twice in the prompt.
+    intent_label, intent_text = load_project_intent(
+        ctx.root, include_project=trusted)
+    if intent_text and intent_label != INTENT_FILENAME:
+        system += ("\n\nProject intent (%s) — read this before "
+                   "planning; it states why the project exists and "
+                   "what must not change:\n%s"
+                   % (intent_label, intent_text))
     sys_style = tool_repo_style(ctx)
     if sys_style:
         system += "\n\nRepo style conventions:\n%s" % sys_style
@@ -19555,6 +19673,14 @@ def handle_repl_command(line, session, input_fn=None):
                   "`add <category> <summary>`")
             return True
         print(format_error_diary(ctx.root))
+        return True
+    if line == "/intent":
+        print(format_intent(ctx.root))
+        return True
+    if line == "/intent edit":
+        if edit_intent(ctx.root) is not None:
+            session.system = build_system_prompt(ctx)
+            _debug_system_prompt(session.system)
         return True
     if line == "/plan":
         ctx.plan_mode = not ctx.plan_mode
@@ -21592,6 +21718,9 @@ def main(argv=None):
              ", PLAN MODE" if ctx.plan_mode else "",
              ", NO-NETWORK" if ctx.no_network else ""),
           file=sys.stderr if machine_mode else sys.stdout)
+    notice = intent_notice(ctx.root, include_project=trusted)
+    if notice:
+        print(notice, file=sys.stderr if machine_mode else sys.stdout)
     # Lifecycle hook (issue #71): the session has started. A failing
     # hook warns once and never blocks startup.
     run_lifecycle_hook(ctx, "SessionStart", {"cwd": str(ctx.root)})

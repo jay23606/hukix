@@ -193,6 +193,7 @@ session itself.
 | `/agents` | List sub-agent definitions (`.hukix/agents/*.md`, user-level `~/.hukix/agents/*.md`; legacy `.hukix/agents/` also works) with their tool restrictions and source. |
 | `/memory` | List auto-memory facts (`.hukix/memory.md`) and their origin. |
 | `/diary [weekly\|add <category> <summary>]` | List the error diary; with `weekly`, run the weekly review and promote recurring lessons to auto-memory; with `add`, record one error under a category. |
+| `/intent [edit]` | Show the project intent (`INTENT.md`, or `.hukix/INTENT.md`), loaded into the system context on session start; `edit` opens it in `$VISUAL`/`$EDITOR`, creating a template first when missing. |
 | `/init` | Scan the project (layout, stack signals, test/build commands, conventions found in existing config) and draft a starter memory file. Shows the draft and writes `HUKIX.md` only after confirmation; when a memory file already exists, proposes additions to it instead of overwriting. See Project memory and `/init` below. |
 | `/scan [path]` | Run the Loophalt security scan on a path. |
 | `/save [name]` | Save the session (default name: `last`). |
@@ -323,6 +324,8 @@ also listed per provider in docs/providers.md.
 | `CI` | unset | When set, a run never prompts for folder trust: an unremembered folder runs untrusted, built-in tools only (see Folder trust below). |
 | `LOOPHALT_SCANNER` | auto-detected | Path to `loophalt.py`; the `--scanner` flag overrides it. |
 | `SHELL` | `/bin/sh` | Interactive shell started by `shell_session` when no command is given. |
+| `VISUAL` | — | Editor opened by `/intent edit`; takes precedence over `EDITOR`. |
+| `EDITOR` | — | Editor opened by `/intent edit` when `VISUAL` is unset; with neither set, `/intent edit` prints the path to edit instead. |
 | `REELFORGE_PATH` | auto-detected | Path to `reelforge.py` for the video tool. |
 | `YEP_API_KEY` | — | API key for the web-search tool (free key: platform.yep.com). Without it (and without a connected Yep account) `web_search` falls back to keyless DuckDuckGo Lite. |
 | `HUKIX_DDG_LITE_URL` | `https://lite.duckduckgo.com/lite/` | Override the DuckDuckGo Lite endpoint used by the `web_search` fallback (test hook for a local fake endpoint). |
@@ -364,6 +367,15 @@ already exists, `/init` never overwrites it; it proposes an
 additions block containing only the scan facts the file does not
 already state, and appends it on confirmation. Run `/init` again
 after the project changes shape to pick up new commands or layout.
+
+`INTENT.md` (Memory Code v1, issue #343) is the companion statement
+of *why* the project exists and what must not change. The root file
+loads with the project memory (above); a `.hukix/INTENT.md`
+fallback loads into the system context on session start instead —
+after project memory, before planning — and either way a one-line
+notice is shown. A missing file is a silent no-op. `/intent` shows
+it and `/intent edit` opens it in your editor (creating a template
+first when missing), applying edits to the running session.
 
 ### `INTENT.md` and the intent drift alarm
 
