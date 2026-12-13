@@ -15819,6 +15819,9 @@ class TestOwnershipMap(unittest.TestCase):
         self.assertIn("ownership_map", la.TOOL_FUNCS)
         names = [s["name"] for s in la.all_tool_specs()]
         self.assertIn("ownership_map", names)
+        # Read-only (list/stat only), so plan/explore agents may use it.
+        self.assertIn("ownership_map", la.READ_ONLY_TOOLS)
+        self.assertNotIn("ownership_map", la.WRITE_TOOLS)
 
     def test_ownership_map_basic(self):
         self._write("app.py", "def hello():\n    return \"world\"\n")
