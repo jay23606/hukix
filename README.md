@@ -329,6 +329,7 @@ a `.vsix`; settings and the command list are in
 | `remove_automation` | Delete an automation by name |
 | `use_skill` | Load a skill's full instructions by name — skills live in `~/.hukix/skills/` or the project's `.hukix/skills/` (project names win) and are listed in the system prompt with a one-line description each |
 | `make_audio` | Generate narration audio (MP3) from text with a local TTS engine (`edge-tts`); needs the engine installed |
+| `transcribe_audio` | Transcribe an audio or video file to text with a local speech-to-text engine (`whisper`); optional `out` writes the transcript; needs the engine installed |
 | `make_video` | Build a finished vertical video (MP4, subtitles burned in) from a narration script file using ReelForge |
 
 The table is checked against the tool specs in code by the selftest (`TestReadmeToolsTable`), so a tool added in code without a row here fails the suite.
