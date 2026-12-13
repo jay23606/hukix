@@ -193,7 +193,11 @@ conflicts; the loaded set and order show in the startup banner, in
 session. A memory file can split instructions across focused files with
 an `@path` line (e.g. `@testing.md`), resolved relative to the memory
 file; import cycles are reported and missing files warn instead of
-crashing.
+crashing. Pair memory is separate and user-level: bug-fix pairs the
+agent saves with `remember_fix` live in `~/.hukix/pair-memory.md` and
+load into every session (even an untrusted folder), so it remembers
+how you fix bugs across projects; `/pair-memory` lists them with their
+origin.
 `--system-prompt` / `--system-prompt-file` replace the built-in base
 prompt, and `--append-system-prompt` / `--append-system-prompt-file`
 append extra instructions; the effective prompt is always composed in
@@ -237,6 +241,7 @@ a `.vsix`; settings and the command list are in
 |---|---|
 | `read_file` / `read_many_files` / `view_image` / `write_file` / `edit_file` / `delete_file` / `move_file` | File work, confined to the project root; deletes and moves are undoable. `read_file` renders a Jupyter notebook (`.ipynb`) cell by cell, summarising cell outputs instead of dumping them. `read_many_files` reads several files (each optionally a line range) in one call, with a per-file error section for missing or unreadable files. `view_image` shows a local image (png/jpg/gif/webp) to the model for visual verification of a site it built |
 | `remember` | Save one distilled project fact to auto-memory (`.hukix/memory.md`, plain Markdown) so later sessions load it into context; secret-looking facts are refused, and `/memory` lists facts with their origin |
+| `remember_fix` | Save one bug-fix pair (problem and fix) to pair memory (`~/.hukix/pair-memory.md`, plain Markdown, user-level) so later sessions recall how this user fixes bugs; secret-looking fields are refused, and `/pair-memory` lists pairs with their origin |
 | `list_files` / `grep` | Project navigation and regex search; `list_files` takes an optional glob pattern (e.g. `src/**/*.py`) and respects `.gitignore` unless `include_ignored` is set |
 | `repo_digest` | Pack a directory into one prompt-ready text digest: summary (files, bytes, estimated tokens), directory tree, then delimited file contents. Respects `.gitignore`, skips binary and secret-looking files (`.env`, `*.pem`, `*.key`) by name, and stops at a `max_chars` budget naming the files left out. Optional glob `pattern` |
 | `repo_diagram` | Draw a Mermaid architecture diagram from the real import graph (Python `ast`, JS/TS import/require scan), grouped by top-level directory, capped at `max_components` components (default 34). Every node links to a real file/directory path, validated before rendering; paste the output into any Mermaid renderer unchanged |
@@ -385,7 +390,7 @@ to its token count; `HUKIX_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 813 tests, no network or API key —
+python3 -m unittest tests.selftest   # 821 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```
