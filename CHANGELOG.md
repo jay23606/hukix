@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Honest-agent mistake log (fixes #366): tool errors, non-zero shell
+  exits and scan/check findings are now admitted openly in the
+  user-visible log the moment they happen (`(mistake: <tool>: ...)`),
+  a later successful call to the same tool closes them with
+  `(fixed: ...)` once the fix is re-verified, and every turn ends by
+  naming what was fixed or what is still unresolved
+  (`ctx.last_turn_mistakes`). The system prompt now also requires the
+  agent to admit a failure in its reply before fixing it, name the
+  evidence that proves a fix, and list mistakes (or anything still
+  broken) in its final summary instead of claiming a clean finish.
+  7 new selftests.
+
 - `.gitignore` leading-slash patterns now work: `/generated/` and
   `/root-only.txt` anchor to the project root (and `!/important.log`
   re-includes only the root file), as git specifies and the
