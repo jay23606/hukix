@@ -13958,6 +13958,60 @@ class TestTranslateCommand(unittest.TestCase):
             self.assertEqual(provider.calls, 0, line)
 
 
+class TestCodeWeather(unittest.TestCase):
+    """Issue #369: /weather — forecast risk per module."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=lambda s: None)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _run(self, line):
+        provider = ScriptedProvider([])
+        provider.model = "mock-model"
+        session = la.ReplSession(provider, self.ctx, [], {}, {},
+                                 max_steps=40)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertTrue(la.handle_repl_command(line, session))
+        return buf.getvalue()
+
+    def test_weather_ranks_risky_module_first(self):
+        (self.root / "calm.py").write_text(
+            "def add(a, b):\n    return a + b\n", encoding="utf-8")
+        risky = ["# TODO fix", "# FIXME broken", "# HACK workaround"]
+        risky += ["if x and y or z: pass  # " + "x" * 120] * 60
+        (self.root / "risky.py").write_text(
+            "\n".join(risky) + "\n", encoding="utf-8")
+        out = self._run("/weather")
+        self.assertIn("2 module(s)", out)
+        self.assertLess(out.index("risky.py"), out.index("calm.py"))
+        self.assertIn("sunny", out)
+        self.assertIn("3 TODO/FIXME", out)
+
+    def test_weather_scopes_to_path_and_skips_vendored(self):
+        pkg = self.root / "pkg"
+        pkg.mkdir()
+        (pkg / "a.py").write_text("x = 1\n", encoding="utf-8")
+        vendored = self.root / "node_modules"
+        vendored.mkdir()
+        (vendored / "b.js").write_text("var x = 1;\n", encoding="utf-8")
+        out = self._run("/weather pkg")
+        self.assertIn("1 module(s)", out)
+        self.assertIn("pkg/a.py", out.replace("\\", "/"))
+        self.assertNotIn("node_modules", out)
+
+    def test_weather_clean_errors(self):
+        self.assertIn("no source files", self._run("/weather"))
+        self.assertIn("no such path", self._run("/weather missing"))
+        self.assertIn("outside the project",
+                      self._run("/weather ../elsewhere"))
+
+
 class TestPriorReadEnforcement(unittest.TestCase):
     """Issue #23: refuse to edit files the agent has not read."""
 
