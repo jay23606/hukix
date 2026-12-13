@@ -17530,6 +17530,23 @@ Output, in this order:
 
 Be specific and brief. Do not invent issues to fill the list: an honest "no findings" is a valid review. You cannot edit anything in this mode."""
 
+# Friendly review of local changes (issue #418): the REPL
+# /friendly-review command. Named in full so it never shadows a user's
+# own custom /review command (built-ins are checked before custom
+# commands in the REPL dispatcher).
+# Same diff and scanner input as REVIEW_SYSTEM above, but written for the
+# author of the change rather than a merge gate: plain words, what looks
+# good, and suggestions phrased as help, not blockers.
+FRIENDLY_REVIEW_SYSTEM = """You are Hukix giving a friendly review of the author's own local changes. You are given a git diff and Loophalt scanner findings for the changed files. Review ONLY what the diff changes. Write for a busy developer who wants to know, in plain words, what they changed, whether it looks sound, and what is worth a second look before they commit or share it. You are not a merge gate: help, do not block.
+
+Output, in this order:
+1. WHAT CHANGED: two or three plain sentences on what this change does and what a user or teammate would notice. Name the files when that helps.
+2. WHAT LOOKS GOOD: a line or two on anything that is done well (a clear name, a safe default, a tidy edge case). Only say what is really there; skip this section rather than invent praise.
+3. WORTH A SECOND LOOK: grouped by severity (critical, high, medium, low), most important first. Each point: file:line, what could surprise or break, why it matters in plain words, and the concrete fix you would suggest. Security problems and correctness bugs first; style nits last and only if they are real. If the scanner reported something, check it against the diff before repeating it: do not echo false positives. If there is nothing in a group, leave the group out.
+4. VERDICT: one friendly line starting with "VERDICT: looks good to me" when the change is fine as it is, or "VERDICT: worth a second look" when something above should be fixed first, followed by the single most important reason.
+
+Be specific and brief. Do not invent issues to fill the list: an honest "no concerns" is a valid review. Encourage where it is earned, but never soften a real bug into praise. You cannot edit anything in this mode."""
+
 
 def _git(root, args):
     proc = subprocess.run(["git", "-C", str(root)] + args,
@@ -18028,6 +18045,29 @@ def post_pr_comment(owner, repo, number, body, urlopen=None):
     return data.get("html_url") or ""
 
 
+def _review_scan_notes(ctx, files):
+    """Loophalt findings on the changed files, one block per file.
+
+    Shared by the --review turn and /friendly-review so both
+    review the same scanner input. Returns [] when no scanner is found
+    or a file cannot be scanned (the prompt says so either way).
+    """
+    scan_notes = []
+    scanner = _find_scanner(ctx)
+    if scanner:
+        for f in files[:20]:
+            try:
+                out = subprocess.run(
+                    [sys.executable, scanner, str(ctx.root / f)],
+                    capture_output=True, text=True, timeout=120,
+                    env=_child_env(ctx))
+                if out.stdout.strip():
+                    scan_notes.append("== %s ==\n%s" % (f, out.stdout.strip()[:1500]))
+            except Exception:
+                continue
+    return scan_notes
+
+
 def run_review(provider, ctx, base="", post=False, pr_fetcher=None,
                pr_poster=None):
     """One read-only review turn over the current diff — or, when `base`
@@ -18060,19 +18100,7 @@ def run_review(provider, ctx, base="", post=False, pr_fetcher=None,
         diff, files, untracked = gather_review(ctx.root, base)
     if not diff.strip() and not untracked:
         return "Nothing to review — no changes found."
-    scan_notes = []
-    scanner = _find_scanner(ctx)
-    if scanner:
-        for f in files[:20]:
-            try:
-                out = subprocess.run(
-                    [sys.executable, scanner, str(ctx.root / f)],
-                    capture_output=True, text=True, timeout=120,
-                    env=_child_env(ctx))
-                if out.stdout.strip():
-                    scan_notes.append("== %s ==\n%s" % (f, out.stdout.strip()[:1500]))
-            except Exception:
-                continue
+    scan_notes = _review_scan_notes(ctx, files)
     if pr is not None:
         prompt = ["Review pull request #%d (%s/%s): %s"
                   % (pr["number"], owner, repo, pr["title"]),
@@ -18105,6 +18133,64 @@ def run_review(provider, ctx, base="", post=False, pr_fetcher=None,
         url = poster(owner, repo, pr["number"], text)
         ctx.print_fn("Posted review as a comment on PR #%d%s"
                      % (pr["number"], (": " + url) if url else ""))
+    return text
+
+
+def run_friendly_review(provider, ctx, base=""):
+    """The /friendly-review REPL command (issue #418): a friendly
+    review of the local changes.
+
+    `base` is an optional base ref (review the committed range
+    base...HEAD, e.g. /friendly-review main); without it the
+    uncommitted changes against HEAD are reviewed, untracked files
+    named. Pull request targets are refused before any model call:
+    /friendly-review is local-only,
+    and `hukix --review <number|URL>` is the PR path.
+
+    One direct provider chat over the diff plus the Loophalt findings
+    on the changed files, like /commit: no tools run, nothing is
+    edited, and no conversation checkpoint is recorded, so the review
+    cannot disturb the live session or its /rewind history. Returns
+    the review text to show; raises ToolError with a user-facing
+    message on failure.
+    """
+    if shutil.which("git") is None:
+        raise ToolError(
+            "git is not on PATH: /friendly-review needs git installed")
+    base = (base or "").strip()
+    if parse_pr_ref(base) is not None:
+        raise ToolError(
+            "/friendly-review reviews local changes only: for a pull "
+            "request use "
+            "`hukix --review <number|URL>` from the shell")
+    diff, files, untracked = gather_review(ctx.root, base)
+    if not diff.strip() and not untracked:
+        return ("Nothing to review yet: no local changes found. Make a "
+                "change first, or pass a base ref "
+                "(e.g. /friendly-review main).")
+    scan_notes = _review_scan_notes(ctx, files)
+    prompt = ["Give a friendly review of this local change.", "",
+              "Changed files: %s" % (", ".join(files) or "(none)")]
+    if untracked:
+        prompt.append("Untracked files (not in the diff): %s"
+                      % ", ".join(untracked))
+    prompt.append("")
+    prompt.append("Loophalt scanner findings on the changed files:")
+    prompt.append("\n".join(scan_notes) if scan_notes
+                  else "(none / scanner unavailable)")
+    prompt.append("")
+    prompt.append("DIFF:")
+    prompt.append(_truncate(diff, 60000))
+    try:
+        resp = provider.chat(FRIENDLY_REVIEW_SYSTEM,
+                             [{"role": "user", "content": "\n".join(prompt)}])
+    except ToolError:
+        raise
+    except Exception as e:
+        raise ToolError("could not run the friendly review: %s" % e)
+    text = (resp.get("text") or "").strip()
+    if not text:
+        raise ToolError("the model returned an empty review")
     return text
 
 
@@ -19352,6 +19438,9 @@ REPL_COMMANDS = [
     ("/undo", "revert the last file change"),
     ("/undo-task", "revert every file change from the last task (conversation kept; repeat to step back further)"),
     ("/diff", "show everything this session has changed"),
+    ("/friendly-review [base]", "give a friendly review of your local "
+                               "changes (optionally against a base ref, "
+                               "e.g. /friendly-review main)"),
     ("/commit [hint]", "draft a commit message from the session diff and commit the session-changed files after confirmation"),
     ("/copy [code]", "copy the last response to the clipboard via OSC 52 "
                      "(with `code`, copy the last fenced code block)"),
@@ -19716,6 +19805,20 @@ def handle_repl_command(line, session, input_fn=None):
         return True
     if line == "/diff":
         print(format_session_diff(ctx))
+        return True
+    if line == "/friendly-review" or line.startswith("/friendly-review "):
+        parts = line[len("/friendly-review"):].strip().split()
+        if len(parts) > 1:
+            print("error: /friendly-review takes at most one argument, "
+                  "a base ref (e.g. /friendly-review main)")
+            return True
+        try:
+            text = run_friendly_review(session.provider, ctx,
+                                       parts[0] if parts else "")
+        except ToolError as e:
+            print("error: %s" % e)
+            return True
+        print(text)
         return True
     if line == "/commit" or line.startswith("/commit "):
         run_commit_command(ctx, session.provider,
