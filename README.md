@@ -96,6 +96,7 @@ hukix --plan "redesign the checkout flow"   # plan mode: read-only, no writes
 hukix --allowed-tools read_file,grep,list_files "explain the auth flow"   # exploration run, no writes or shell
 hukix --disallowed-tools web_search,read_url "update the API docs"        # drop web tools (MCP: full name, e.g. mcp__docs__search)
 hukix --resume my-session                   # pick a saved session back up
+hukix health                                # Living Code health report: weak parts list on demand
 hukix --automate "check PRs every 15m"      # design + save an automation (see below)
 hukix --run-automations                     # run every due automation once (for cron)
 hukix --system-prompt "You are terse." "..."       # replace the built-in system prompt
@@ -134,7 +135,7 @@ save the output as `_hukix` in a directory on `$fpath` and run
 
 Inside a session: `/help` lists every command with a one-line
 description — `/doctor` (setup checkup), `/plan`,
-`/scan`, `/undo` (checkpoint rollback),
+`/scan`, `/health` (Living Code health report), `/undo` (checkpoint rollback),
 `/save` / `/resume`, `/sessions` (list saved sessions with message
 count and model) and `/sessions search <query>` (full-text search over
 saved sessions), `/compact`, `/skills`, `/agents`, `/exit`. `/model` shows
@@ -264,6 +265,7 @@ a `.vsix`; settings and the command list are in
 | `repo_style` | Sample the repo and return a short style summary inferring naming conventions, formatting, and test placement from the existing code: layout and root files, Python naming (snake_case/mixedCase functions, UPPER_SNAKE_CASE constants), formatting config (`.editorconfig`, Black/Ruff/mypy), test placement, and CI workflows, all verified on disk. No summary when the repo is empty; the summary is also loaded into the system prompt |
 | `repo_wiki` | Generate the repo wiki: index the tree, manifests, entry points and per-directory summaries, cached under `.hukix/wiki/` keyed by git HEAD, and write an overview plus one page per top-level module (with a mermaid architecture diagram from the import graph). Steering in `.hukix/wiki.json` excludes paths and forces top-level pages. Action `ask` answers a question over the index, citing real file paths; an answer with no matching source is labelled inference |
 | `setup_manual` | Derive a per-OS setup runbook from the repo's own evidence files only (README, CONTRIBUTING, manifests, Dockerfile, `.env.example`, lockfiles): licence, runtimes with versions, package manager, databases/services, required env var names (never values), ordered setup steps for the current OS, and the repo's documented commands quoted with secrets redacted. Unknowns are stated, never guessed; read-only, writes and runs nothing |
+| `code_health` | Living Code health report on demand: scan a directory and list its weak parts strongest first (oversized files, TODO/FIXME/HACK/XXX markers with line numbers, long lines; for Python, long functions, deep nesting, wide parameter lists, bare or pass-only except blocks, unparseable files) plus files of 50+ lines with no matching test file. Deterministic thresholds and points are printed with the report; respects `.gitignore`, scans source suffixes only, counts test files without listing them; read-only |
 | `search_code` | Regex search via ripgrep (pure-Python fallback); file:line matches with one line of context, optional glob, respects `.gitignore`, capped at 100 matches |
 | `lsp` | Ask a Python language server (pyright or jedi-language-server, started lazily on first use and shut down with the session) for the definition or references of the symbol at a 1-based line/column, or a file's diagnostics; locations come back as file:line:column with the source line, capped at 100. Needs a server installed (`pip install pyright` or `pip install jedi-language-server`; override the command with `HUKIX_LSP_PYTHON`) — without one it returns a clear error naming what to install |
 | `run_shell` | Shell commands — approval first unless allowed by config; `run_in_background` starts a long command (dev server, build, watcher) and returns a task id at once. Secret-looking environment variables are scrubbed from the command's environment (allowlist by name with `shell_env_allowlist` / `--allow-shell-env`), and `--no-network` blocks outbound network access where the platform supports it |
@@ -424,7 +426,7 @@ to its token count; `HUKIX_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 893 tests, no network or API key —
+python3 -m unittest tests.selftest   # 899 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```
