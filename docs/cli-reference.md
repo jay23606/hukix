@@ -21,6 +21,7 @@ hukix runs list                             # list detached background runs (log
 hukix config validate                       # check .hukix.json without starting a session
 hukix doctor                                  # run the setup checkup without starting a session (see below)
 hukix wiki [build|ask|status]               # generate the repo wiki: overview + one page per top-level module under .hukix/wiki/ (ask takes a question; see below)
+hukix health [path]                         # Living Code health report: weak parts list on demand (see Tools below)
 hukix sessions export my-session            # render a saved session as Markdown (see below)
 hukix completions bash                      # print a bash completion script (zsh and fish also available)
 hukix mcp login remote                      # OAuth login for a remote MCP server (hukix mcp logout remote removes the token)
@@ -88,6 +89,7 @@ interactive session.
 |------------|-------|--------|
 | `hukix config validate` | `--cwd PATH` (default `.`) | Validate `<cwd>/.hukix.json` and a project `<cwd>/.mcp.json` (when present) without starting a session. Exit 0 when the config is valid (or no config file exists — defaults are valid); exit 2 when validation errors are found. Unknown keys warn but do not fail. |
 | `hukix doctor` | `--cwd PATH` (default `.`) | Run the setup checkup without starting a session (see Doctor below). Exit 0 when every check passes (warnings allowed); exit 1 when any check fails, so it can gate scripts. |
+| `hukix health [path]` | `--cwd PATH` (default `.`), `--max-findings` `N` (default 20, at most 100) | Print the Living Code health report (issue #360) for `path` (default: the project root) without starting a session: the weak parts of the tree, strongest first, from file evidence only (see Tools below). Exit 0 on success, 2 for a usage error (a missing or non-directory path, or a bad `--max-findings`). |
 | `hukix wiki [build\|ask\|status]` | `--cwd PATH` (default `.`) | Generate the repo wiki (issue #299): index the tree, manifests, entry points and per-directory summaries, cached under `.hukix/wiki/` keyed by git HEAD, and write `.hukix/wiki/overview.md` plus `.hukix/wiki/modules/<module>.md` (one page per top-level module, with a mermaid architecture diagram from the import graph). Steering in `.hukix/wiki.json` excludes paths (`exclude` globs) and forces top-level pages (`top_level` paths). `ask <question>` answers from the index, citing real file paths (and lines for symbols); an answer with no matching source is labelled inference. `status` reports whether the cached index matches the current HEAD. Exit 0 on success, 2 for a usage error. |
 | `hukix run <task...>` | `--detach`, `--cwd PATH` (default `.`) | Run one task: in the foreground exactly like a bare one-shot prompt, or detached in the background with `--detach` (see Detached background runs below). Exit 2 when no provider can be built. |
 | `hukix runs list` | `--cwd PATH` (default `.`) | List detached background runs, newest first, with status, start time and task. |
@@ -187,6 +189,7 @@ session itself.
 | `/memory` | List auto-memory facts (`.hukix/memory.md`) and their origin. |
 | `/init` | Scan the project (layout, stack signals, test/build commands, conventions found in existing config) and draft a starter memory file. Shows the draft and writes `HUKIX.md` only after confirmation; when a memory file already exists, proposes additions to it instead of overwriting. See Project memory and `/init` below. |
 | `/scan [path]` | Run the Loophalt security scan on a path. |
+| `/health [path]` | Show the Living Code health report (weak parts list) for a path, the same report as the `code_health` tool and `hukix health`. |
 | `/save [name]` | Save the session (default name: `last`). |
 | `/resume [name]` | Resume a saved session (default name: `last`). If the live conversation has changes that are not in that session's saved copy, `/resume` asks for confirmation before replacing it. Resuming restores the session's checkpoint stacks, so `/undo` cannot reach into the previous session's files. |
 | `/export [name]` | Export a session transcript to Markdown (`<name>.md` in the project root; default exports the live session as `last.md`). |
@@ -243,6 +246,26 @@ or fonts with no Unicode mapping produce an error that names the
 limitation, never undecoded bytes presented as text. It is
 read-only, so it stays available in plan mode and to the read-only
 sub-agent roles.
+
+The `code_health` tool is the Living Code health report (issue #360):
+on demand, it scans a directory (source suffixes only, `.gitignore`
+respected) and lists the weak parts strongest first. Signals, each
+with fixed points printed in the report footer: files over 500 lines
+(+10, +10 more over 1000); TODO/FIXME/HACK/XXX markers (+2 each, cap
+12, with line numbers); 10 or more lines over 120 chars (+3); for
+Python files via `ast`, functions over 80 lines (+5 each, cap 15),
+functions nested 5 or more levels deep (+5 each, cap 10), functions
+with over 6 parameters (+3 each, cap 9), bare `except:` or
+except-blocks that only `pass` (+4 each, cap 12), and files that do
+not parse as Python (+10); and source files of 50 or more lines with
+no name-matching test file (+4). Test files are counted but never
+listed, and the report prints only counts, line numbers and Python
+symbol names. It is a heuristic list from file evidence only, not a
+coverage or complexity measurement. `hukix health [path]` prints the
+same report without a session, and `/health [path]` in the REPL does
+too. `max_findings` (default 20, at most 100) caps the list length.
+It is read-only, so it stays available in plan mode and to the
+read-only sub-agent roles.
 
 ## Configuration file (`.hukix.json`)
 

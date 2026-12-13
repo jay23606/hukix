@@ -40,12 +40,14 @@ Usage:
   hukix --output-format stream-json "..."  # one-shot; NDJSON events as they happen
   hukix skills install <git-url>   # install a skill pack (list / update / remove manage it)
   hukix wiki [build|ask|status]   # generate the repo wiki under .hukix/wiki/ (overview + module pages)
+  hukix health [path]             # Living Code health report: the weak parts of a tree, on demand
 
 Part of the Loophalt family: https://github.com/loophalt
 Scanner: https://github.com/loophalt/loophalt
 """
 
 import argparse
+import ast
 import base64
 import codecs
 import copy
@@ -510,6 +512,26 @@ TOOL_SPECS = [
                         "runs nothing. Use it before running an unfamiliar project."),
         "properties": {
             "path": {"type": "string", "description": "Directory relative to the project root (default: the root)"},
+        },
+        "required": [],
+    },
+    {
+        "name": "code_health",
+        "description": ("Living Code health report on demand (issue #360): scan a project "
+                        "directory and list its weak parts, strongest first, from file "
+                        "evidence only - oversized files, TODO/FIXME/HACK/XXX markers, "
+                        "long lines, and for Python files (via ast) long functions, "
+                        "deeply nested code, wide parameter lists, bare or pass-only "
+                        "except blocks and unparseable files, plus source files of 50+ "
+                        "lines with no matching test file. Respects .gitignore and "
+                        "scans source suffixes only; test files are counted but never "
+                        "listed. Read-only: writes nothing and runs nothing. Use it "
+                        "when asked where a codebase is weak, what to tidy first, or "
+                        "for a health report; the points behind each ranking are "
+                        "printed with the report."),
+        "properties": {
+            "path": {"type": "string", "description": "Directory relative to the project root (default: the root)"},
+            "max_findings": {"type": "integer", "description": "Maximum weak parts to list (default 20, at most 100)"},
         },
         "required": [],
     },
@@ -4107,6 +4129,293 @@ def tool_setup_manual(ctx, path=".", os_name=None):
     lines.append("Unknowns: %s" % "; ".join(unknowns))
     lines.append("Read-only: nothing was written and no command was "
                  "run; run the steps through run_shell approval.")
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------
+# Living Code health report (issue #360)
+#
+# An on-demand weak-parts list for a tree, from file evidence only:
+# oversized files, TODO/FIXME/HACK/XXX markers, long lines, and (for
+# Python, via ast) long functions, deep nesting, wide parameter lists,
+# bare or pass-only except blocks and unparseable files, plus source
+# files of 50+ lines with no name-matching test file. Every signal is
+# a fixed, printed threshold with fixed points, so the ranking is
+# deterministic and explainable; it is a heuristic list, not a coverage
+# or complexity measurement. Read-only: writes nothing, runs nothing,
+# and only ever prints counts, line numbers and Python symbol names.
+# --------------------------------------------------------------------------
+
+_HEALTH_SOURCE_SUFFIXES = frozenset({
+    ".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".go", ".rs",
+    ".rb", ".java", ".c", ".h", ".cpp", ".hpp", ".cc", ".cs", ".php", ".sh",
+})
+_HEALTH_MARKER_RE = re.compile(r"\b(TODO|FIXME|HACK|XXX)\b")
+_HEALTH_MARKER_KINDS = ("TODO", "FIXME", "HACK", "XXX")
+_HEALTH_TEST_DIRS = frozenset({"test", "tests", "spec", "specs", "__tests__"})
+_HEALTH_LARGE_LINES = 500
+_HEALTH_VERY_LARGE_LINES = 1000
+_HEALTH_LONG_LINE_CHARS = 120
+_HEALTH_LONG_LINE_MIN = 10
+_HEALTH_LONG_FUNCTION_LINES = 80
+_HEALTH_DEEP_NESTING = 4
+_HEALTH_WIDE_PARAMS = 6
+_HEALTH_UNTESTED_MIN_LINES = 50
+_HEALTH_MAX_FILE_BYTES = 1000000
+_HEALTH_DEFAULT_MAX_FINDINGS = 20
+
+
+def _health_is_test_file(rel):
+    """True when a project-relative path names a test/spec file."""
+    parts = [p.lower() for p in Path(rel).parts]
+    if any(p in _HEALTH_TEST_DIRS for p in parts[:-1]):
+        return True
+    base = parts[-1] if parts else ""
+    return (base.startswith("test_") or base.startswith("test.")
+            or "_test." in base or ".test." in base or ".spec." in base
+            or "_spec." in base or base.startswith("spec_"))
+
+
+def _health_has_test(rel, all_lower):
+    """True when some listed test file's name matches this source stem.
+
+    Matching is by name tokens (test_<stem>, <stem>_test, <stem>.test,
+    a stem token in a test directory), never by substring, so a stem
+    like "api" does not match an unrelated "test_capital.py".
+    """
+    stem = Path(rel).stem.lower()
+    for other in all_lower:
+        if other == rel.lower() or not _health_is_test_file(other):
+            continue
+        base = other.rsplit("/", 1)[-1]
+        if (base.startswith("test_" + stem) or base.startswith("test-" + stem)
+                or base.startswith(stem + "_") or base.startswith(stem + "-")
+                or base.startswith(stem + ".")
+                or stem in re.split(r"[^a-z0-9]+", base)):
+            return True
+    return False
+
+
+def _health_nesting_depth(func_node):
+    """Deepest if/for/while/try/with nesting inside one function.
+
+    Nested function definitions are skipped: each function is measured
+    on its own by the caller.
+    """
+    def visit(node, depth):
+        best = depth
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            inner = depth
+            if isinstance(child, (ast.If, ast.For, ast.AsyncFor, ast.While,
+                                  ast.Try, ast.With, ast.AsyncWith, ast.IfExp)):
+                inner = depth + 1
+            best = max(best, visit(child, inner))
+        return best
+
+    return visit(func_node, 0)
+
+
+def _health_python_reasons(text):
+    """(points, reasons) from an ast scan of one Python file."""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError as e:
+        return 10, ["does not parse as Python (%s at line %s)"
+                    % (e.msg or "syntax error", e.lineno or "?")]
+    long_funcs, deep_funcs, wide_funcs = [], [], []
+    bare_except = pass_except = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ExceptHandler):
+            if node.type is None:
+                bare_except += 1
+            elif len(node.body) == 1 and isinstance(node.body[0], ast.Pass):
+                pass_except += 1
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        end = getattr(node, "end_lineno", None) or node.lineno
+        span = end - node.lineno + 1
+        if span > _HEALTH_LONG_FUNCTION_LINES:
+            long_funcs.append("long function %s:%d (%d lines)"
+                              % (node.name, node.lineno, span))
+        depth = _health_nesting_depth(node)
+        if depth > _HEALTH_DEEP_NESTING:
+            deep_funcs.append("function %s:%d nested %d levels deep"
+                              % (node.name, node.lineno, depth))
+        args = node.args
+        params = (len(getattr(args, "posonlyargs", [])) + len(args.args)
+                  + len(args.kwonlyargs))
+        first = ((getattr(args, "posonlyargs", []) or args.args)
+                 or [None])[0]
+        if first is not None and getattr(first, "arg", None) in ("self", "cls"):
+            params -= 1
+        if params > _HEALTH_WIDE_PARAMS:
+            wide_funcs.append("function %s:%d has %d parameters"
+                              % (node.name, node.lineno, params))
+    points, reasons = 0, []
+
+    def _add(found, each, cap, label):
+        nonlocal points
+        if not found:
+            return
+        points += min(cap, each * len(found))
+        shown = "; ".join(found[:3])
+        if len(found) > 3:
+            shown += " (and %d more)" % (len(found) - 3)
+        reasons.append("%s: %s" % (label, shown))
+
+    _add(long_funcs, 5, 15, "long functions")
+    _add(deep_funcs, 5, 10, "deep nesting")
+    _add(wide_funcs, 3, 9, "wide parameter lists")
+    except_parts = []
+    if bare_except:
+        except_parts.append("%d bare except block(s)" % bare_except)
+    if pass_except:
+        except_parts.append("%d except block(s) that only pass" % pass_except)
+    if except_parts:
+        points += min(12, 4 * (bare_except + pass_except))
+        reasons.append("; ".join(except_parts))
+    return points, reasons
+
+
+def tool_code_health(ctx, path=".", max_findings=None):
+    """Living Code health report (issue #360): weak parts, strongest first."""
+    base = _resolve(ctx, path)
+    if not base.is_dir():
+        raise ToolError("code_health needs a directory: %s" % path)
+    try:
+        cap = (int(max_findings) if max_findings is not None
+               else _HEALTH_DEFAULT_MAX_FINDINGS)
+    except (TypeError, ValueError):
+        raise ToolError("max_findings must be an integer")
+    if cap < 1 or cap > 100:
+        raise ToolError("max_findings must be between 1 and 100")
+    listing = tool_list_files(ctx, path=path)
+    listed = listing.splitlines()
+    listing_capped = any(ln.startswith("... [listing capped") for ln in listed)
+    rels = [ln for ln in listed if ln and not ln.startswith("... [listing capped")]
+    all_lower = [r.lower() for r in rels]
+    source_rels = [r for r in rels
+                   if Path(r).suffix.lower() in _HEALTH_SOURCE_SUFFIXES]
+    test_count = sum(1 for r in source_rels if _health_is_test_file(r))
+
+    findings = []  # (points, rel, line_count, reasons)
+    skipped = []
+    marker_totals = {kind: 0 for kind in _HEALTH_MARKER_KINDS}
+    total_lines = scanned = untested = untestable = 0
+    largest = None  # (rel, lines)
+    for rel in source_rels:
+        if _health_is_test_file(rel):
+            continue
+        f = ctx.root / rel
+        try:
+            raw = f.read_bytes()
+        except OSError:
+            skipped.append("%s (unreadable)" % rel)
+            continue
+        if b"\x00" in raw[:8192]:
+            skipped.append("%s (binary)" % rel)
+            continue
+        if len(raw) > _HEALTH_MAX_FILE_BYTES:
+            skipped.append("%s (over the %d-byte scan cap)"
+                           % (rel, _HEALTH_MAX_FILE_BYTES))
+            continue
+        text = raw.decode("utf-8", errors="replace")
+        file_lines = text.splitlines()
+        n_lines = len(file_lines)
+        scanned += 1
+        total_lines += n_lines
+        if largest is None or n_lines > largest[1]:
+            largest = (rel, n_lines)
+        points, reasons = 0, []
+        if n_lines > _HEALTH_LARGE_LINES:
+            points += 10 + (10 if n_lines > _HEALTH_VERY_LARGE_LINES else 0)
+            reasons.append("large file")
+        counts = {kind: 0 for kind in _HEALTH_MARKER_KINDS}
+        marker_lines = []
+        for idx, line in enumerate(file_lines, 1):
+            for match in _HEALTH_MARKER_RE.finditer(line):
+                counts[match.group(1)] += 1
+                marker_totals[match.group(1)] += 1
+                marker_lines.append(idx)
+        n_markers = sum(counts.values())
+        if n_markers:
+            points += min(12, 2 * n_markers)
+            kinds = ", ".join("%d %s" % (counts[k], k)
+                              for k in _HEALTH_MARKER_KINDS if counts[k])
+            shown_lines = ", ".join(str(n) for n in marker_lines[:5])
+            if len(marker_lines) > 5:
+                shown_lines += ", ..."
+            reasons.append("%d marker(s) (%s) at lines %s"
+                           % (n_markers, kinds, shown_lines))
+        long_lines = sum(1 for ln in file_lines
+                         if len(ln) > _HEALTH_LONG_LINE_CHARS)
+        if long_lines >= _HEALTH_LONG_LINE_MIN:
+            points += 3
+            reasons.append("%d lines over %d chars"
+                           % (long_lines, _HEALTH_LONG_LINE_CHARS))
+        if Path(rel).suffix.lower() == ".py":
+            py_points, py_reasons = _health_python_reasons(text)
+            points += py_points
+            reasons.extend(py_reasons)
+        stem = Path(rel).stem.lower()
+        if n_lines >= _HEALTH_UNTESTED_MIN_LINES and stem not in ("__init__", "__main__"):
+            untestable += 1
+            if not _health_has_test(rel, all_lower):
+                untested += 1
+                points += 4
+                reasons.append("no matching test file (by name)")
+        if points:
+            findings.append((points, rel, n_lines, reasons))
+    findings.sort(key=lambda item: (-item[0], item[1]))
+
+    marker_total = sum(marker_totals.values())
+    marker_summary = (", ".join("%d %s" % (marker_totals[k], k)
+                                for k in _HEALTH_MARKER_KINDS
+                                if marker_totals[k]) or "none")
+    lines = [
+        "Living Code health report for %s" % (path or "."),
+        "Source files scanned: %d (%d test files counted, not listed) "
+        "of %d listed files; %d lines total"
+        % (scanned, test_count, len(rels), total_lines),
+        "Markers: %d (%s)" % (marker_total, marker_summary),
+        "Largest file: %s" % ("%s (%d lines)" % largest if largest else "none"),
+        "Files of %d+ lines with no matching test file: %d of %d scanned"
+        % (_HEALTH_UNTESTED_MIN_LINES, untested, untestable),
+    ]
+    if listing_capped:
+        lines.append("Note: file listing hit its cap; narrow path for the rest.")
+    if skipped:
+        lines.append("Skipped: %s" % ", ".join(skipped))
+    lines.append("")
+    omitted = max(0, len(findings) - cap)
+    if findings:
+        lines.append("Weak parts (strongest first):")
+        for i, (points, rel, n_lines, reasons) in enumerate(findings[:cap], 1):
+            lines.append("%d. %s - %d pts - %d lines - %s"
+                         % (i, rel, points, n_lines, "; ".join(reasons)))
+        if omitted:
+            lines.append("... and %d more weak parts omitted "
+                         "(max_findings=%d)" % (omitted, cap))
+    else:
+        lines.append("Weak parts: none found by these signals.")
+    lines.append("")
+    lines.append(
+        "Signals: large file over %d lines (+10, +10 more over %d); "
+        "TODO/FIXME/HACK/XXX markers (+2 each, cap 12); %d+ lines over "
+        "%d chars (+3); Python functions over %d lines (+5 each, cap 15), "
+        "nested %d+ levels (+5 each, cap 10), over %d parameters (+3 each, "
+        "cap 9), bare except or except-pass (+4 each, cap 12), unparseable "
+        "Python (+10); no matching test file on a file of %d+ lines (+4). "
+        "Test files are counted but never listed. This is a heuristic "
+        "list from file evidence only, not a coverage or complexity "
+        "measurement."
+        % (_HEALTH_LARGE_LINES, _HEALTH_VERY_LARGE_LINES,
+           _HEALTH_LONG_LINE_MIN, _HEALTH_LONG_LINE_CHARS,
+           _HEALTH_LONG_FUNCTION_LINES, _HEALTH_DEEP_NESTING + 1,
+           _HEALTH_WIDE_PARAMS, _HEALTH_UNTESTED_MIN_LINES))
+    lines.append("Read-only: nothing was written and no command was run.")
     return "\n".join(lines)
 
 
@@ -8791,6 +9100,7 @@ TOOL_FUNCS = {
     "repo_wiki": tool_repo_wiki,
     "repo_style": tool_repo_style,
     "setup_manual": tool_setup_manual,
+    "code_health": tool_code_health,
     "grep": tool_grep,
     "search_code": tool_search_code,
     "lsp": tool_lsp,
@@ -8833,7 +9143,7 @@ WRITE_TOOLS = {"write_file", "edit_file", "delete_file", "move_file", "remember"
 # a selftest pins READ_ONLY_TOOLS and WRITE_TOOLS disjoint.
 READ_ONLY_TOOLS = frozenset({
     "read_file", "read_many_files", "view_image", "read_pdf", "list_files",
-    "repo_digest", "repo_diagram", "setup_manual", "grep",
+    "repo_digest", "repo_diagram", "setup_manual", "code_health", "grep",
     "search_code", "lsp", "task_output", "read_url", "web_search", "site_info",
     "site_check", "loophalt_scan", "use_skill", "list_automations",
     "git_info",
@@ -17892,6 +18202,21 @@ def run_wiki_command(action, question, cwd, print_fn=print):
     return EXIT_OK
 
 
+def run_health_command(path, max_findings, cwd, print_fn=print):
+    """`hukix health`: the code_health tool without starting a session.
+
+    Exit 0 when the report is produced; 2 for a usage error.
+    """
+    ctx = Context(cwd, print_fn=lambda *a: None)
+    try:
+        out = tool_code_health(ctx, path=path, max_findings=max_findings)
+    except ToolError as e:
+        print("error: %s" % e, file=sys.stderr)
+        return 2
+    print_fn(out)
+    return EXIT_OK
+
+
 # --------------------------------------------------------------------------
 # Interactive REPL commands
 # --------------------------------------------------------------------------
@@ -17917,6 +18242,7 @@ REPL_COMMANDS = [
     ("/memory", "list auto-memory facts and their origin"),
     ("/init", "scan the project and draft a starter memory file (HUKIX.md)"),
     ("/scan [path]", "run the Loophalt security scan on a path"),
+    ("/health [path]", "show the Living Code health report (weak parts list)"),
     ("/save [name]", "save the session (default name: last)"),
     ("/resume [name]", "resume a saved session (default name: last)"),
     ("/export [name]", "export a session transcript to Markdown (default: current session)"),
@@ -18429,6 +18755,10 @@ def handle_repl_command(line, session, input_fn=None):
         target = line[5:].strip() or "."
         print(run_tool(ctx, "loophalt_scan", {"path": target}))
         return True
+    if line == "/health" or line.startswith("/health "):
+        target = line[len("/health"):].strip() or "."
+        print(run_tool(ctx, "code_health", {"path": target}))
+        return True
     if line.startswith("/"):
         result = _handle_mcp_prompt_command(line, session)
         if result is not False:
@@ -18693,6 +19023,27 @@ def _build_wiki_parser():
     wiki_ap.add_argument("--cwd", default=".",
                          help="project root (default: current directory)")
     return wiki_ap
+
+
+def _build_health_parser():
+    health_ap = argparse.ArgumentParser(
+        prog="hukix health",
+        description="Living Code health report (issue #360): list a project's "
+                    "weak parts on demand - oversized files, TODO/FIXME "
+                    "markers, long lines, long or deeply nested Python "
+                    "functions, and files with no matching test file - "
+                    "strongest first, from file evidence only. "
+                    "Read-only: writes nothing and runs nothing.")
+    health_ap.add_argument("path", nargs="?", default=".",
+                           help="directory relative to the project root "
+                                "(default: the root)")
+    health_ap.add_argument("--max-findings", type=int, default=None,
+                           metavar="N",
+                           help="maximum weak parts to list "
+                                "(default 20, at most 100)")
+    health_ap.add_argument("--cwd", default=".",
+                           help="project root (default: current directory)")
+    return health_ap
 
 
 def _add_mcp_add_options(parser):
@@ -19005,6 +19356,7 @@ def _bash_completions_script():
     flags = " ".join(_completion_flags(_build_main_parser()))
     export_flags = " ".join(_completion_flags(_build_export_parser()))
     validate_flags = " ".join(_completion_flags(_build_validate_parser()))
+    health_flags = " ".join(_completion_flags(_build_health_parser()))
     skills_flags = " ".join(_subcommand_flags(_build_skills_parser()))
     providers = " ".join(sorted(CONFIG_PROVIDERS))
     path_flags = " || ".join('"$prev" == "%s"' % f for f in _PATH_FLAGS)
@@ -19043,6 +19395,9 @@ _hukix_complete() {
             config)
                 COMPREPLY=( $(compgen -W "%(validate_flags)s" -- "$cur") )
                 ;;
+            health)
+                COMPREPLY=( $(compgen -W "%(health_flags)s" -- "$cur") )
+                ;;
             skills)
                 COMPREPLY=( $(compgen -W "%(skills_flags)s" -- "$cur") )
                 ;;
@@ -19053,7 +19408,7 @@ _hukix_complete() {
         return 0
     fi
     if [[ $COMP_CWORD -eq 1 ]]; then
-        COMPREPLY=( $(compgen -W "completions config doctor mcp plugins run runs sessions skills trust" -- "$cur") )
+        COMPREPLY=( $(compgen -W "completions config doctor health mcp plugins run runs sessions skills trust" -- "$cur") )
         return 0
     fi
     case "${COMP_WORDS[1]}" in
@@ -19109,6 +19464,14 @@ _hukix_complete() {
             fi
             return 0
             ;;
+        health)
+            if [[ $COMP_CWORD -eq 2 ]]; then
+                COMPREPLY=( $(compgen -f -- "$cur") )
+            else
+                COMPREPLY=( $(compgen -W "%(health_flags)s" -- "$cur") )
+            fi
+            return 0
+            ;;
     esac
     COMPREPLY=( $(compgen -W "%(flags)s" -- "$cur") )
     return 0
@@ -19116,6 +19479,7 @@ _hukix_complete() {
 complete -F _hukix_complete hukix hukix
 """ % {"providers": providers, "path_flags": path_flags,
        "export_flags": export_flags, "validate_flags": validate_flags,
+       "health_flags": health_flags,
        "skills_flags": skills_flags, "flags": flags}
 
 
@@ -19151,7 +19515,8 @@ _hukix() {
         _describe -t subcommands 'hukix subcommand' \\
             'sessions:saved session commands' \\
             'config:configuration commands' \\
-            'doctor:run the setup checkup' \\
+            'doctor:run the setup checkup' \
+            'health:show the Living Code health report' \\
             'run:run one task (foreground or detached)' \
             'runs:manage detached background runs' \
             'completions:print shell completion scripts' \
@@ -19189,6 +19554,14 @@ _hukix() {
             _arguments \\
                 '--cwd[project root]:path:_files -/' \\
                 '--help[show help]'
+            return
+            ;;
+        health)
+            _arguments \\
+                '--cwd[project root]:path:_files -/' \\
+                '--max-findings[maximum weak parts to list]:number:' \\
+                '--help[show help]' \\
+                '1:path:_files -/'
             return
             ;;
         trust)
@@ -19277,6 +19650,7 @@ def _fish_completions_script():
     flags = _completion_flags(_build_main_parser())
     export_flags = _completion_flags(_build_export_parser())
     validate_flags = _completion_flags(_build_validate_parser())
+    health_flags = _completion_flags(_build_health_parser())
     skills_flags = _subcommand_flags(_build_skills_parser())
     providers = " ".join(sorted(CONFIG_PROVIDERS))
     lines = [
@@ -19291,7 +19665,7 @@ def _fish_completions_script():
     for cmd in ("hukix", "hukix"):
         lines += [
             "complete -c %s -f" % cmd,
-            "complete -c %s -n 'not __fish_seen_subcommand_from completions config doctor mcp plugins run runs sessions skills trust' -a 'completions config doctor mcp plugins run runs sessions skills trust'" % cmd,
+            "complete -c %s -n 'not __fish_seen_subcommand_from completions config doctor health mcp plugins run runs sessions skills trust' -a 'completions config doctor health mcp plugins run runs sessions skills trust'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from sessions' -a 'export'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from config' -a 'validate'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from runs' -a 'list logs attach stop'" % cmd,
@@ -19311,6 +19685,8 @@ def _fish_completions_script():
             lines.append("complete -c %s -n '__fish_seen_subcommand_from sessions' -l %s" % (cmd, flag.lstrip("-")))
         for flag in validate_flags:
             lines.append("complete -c %s -n '__fish_seen_subcommand_from config' -l %s" % (cmd, flag.lstrip("-")))
+        for flag in health_flags:
+            lines.append("complete -c %s -n '__fish_seen_subcommand_from health' -l %s" % (cmd, flag.lstrip("-")))
         for flag in skills_flags:
             lines.append("complete -c %s -n '__fish_seen_subcommand_from skills' -l %s" % (cmd, flag.lstrip("-")))
     return "\n".join(lines) + "\n"
@@ -19829,6 +20205,10 @@ def main(argv=None):
             return 2
         return run_wiki_command(wiki_ns.action, wiki_ns.question,
                                 wiki_ns.cwd)
+    if args[:1] == ["health"]:
+        health_ns = _build_health_parser().parse_args(args[1:])
+        return run_health_command(health_ns.path, health_ns.max_findings,
+                                  health_ns.cwd)
     if args[:1] == ["plugins"]:
         if len(args) < 2:
             _build_plugins_parser().print_help()
