@@ -13659,9 +13659,21 @@ def _parse_skill(text):
             for line in text[3:end].splitlines():
                 if ":" in line:
                     k, v = line.split(":", 1)
-                    meta[k.strip().lower()] = v.strip()
+                    meta[k.strip().lower()] = _unquote_frontmatter_value(v.strip())
             body = text[end + 4:].lstrip("\n")
     return meta, body
+
+
+def _unquote_frontmatter_value(value):
+    """Drop one pair of matching quotes around a frontmatter value.
+
+    Skill and agent files written for YAML-based tools often quote values
+    (description: "Use when ...: ..."), and the quotes are not part of the
+    name or description.
+    """
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        return value[1:-1]
+    return value
 
 
 def _load_skills_dir(skills, d, source, prefix=""):
