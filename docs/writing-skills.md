@@ -164,6 +164,16 @@ Run them with `python3 tests/selftest.py`. A new skill that ships in
 a repo deserves the same treatment — a test that loads it and asserts
 on its name, description and key steps, so a bad edit fails loudly.
 
+## Planned batches
+
+Batches of future skills are detailed before they are implemented,
+so names and triggers do not collide: the Security batch (the next
+50) is specified row by row in
+[security-skills-batch.md](security-skills-batch.md), with the
+trigger and checks for each skill. Implementing a row means shipping
+it as a normal `.hukix/skills/<name>/SKILL.md` with selftest coverage,
+as described above.
+
 ## Common mistakes
 
 - **Oversized description.** Every skill's description rides in the
