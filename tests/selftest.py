@@ -23,6 +23,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -757,6 +758,234 @@ class ToolTest(unittest.TestCase):
             self.assertIn("ok.txt", list_out)
             self.assertIn("escapes the project root",
                           la.run_tool(self.ctx, "read_file", {"path": "leak.txt"}))
+
+
+class TestFileEditTools(unittest.TestCase):
+    """File edit tools (issue #378): the write_file / edit_file /
+    delete_file / move_file branches not already pinned by ToolTest,
+    TestPriorReadEnforcement and TestStaleWriteProtection. Every test
+    drives the real dispatcher (run_tool) so refusal messages, file
+    contents and checkpoint state are all checked end to end."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=lambda s: None)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def seed(self, name, content):
+        """Create a file on disk and read it, so edits satisfy the
+        prior-read guard."""
+        target = self.root / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(content, bytes):
+            target.write_bytes(content)
+        else:
+            target.write_text(content, encoding="utf-8")
+        la.run_tool(self.ctx, "read_file", {"path": name})
+        return target
+
+    def test_write_and_edit_refuse_paths_escaping_root(self):
+        outside_name = "hukix-escape-%d.txt" % os.getpid()
+        outside = self.root.parent / outside_name
+        outside.unlink(missing_ok=True)
+        try:
+            for name, args in (
+                    ("write_file", {"path": "../" + outside_name,
+                                    "content": "pwned"}),
+                    ("edit_file", {"path": "../" + outside_name,
+                                   "old_text": "a", "new_text": "b"})):
+                result = la.run_tool(self.ctx, name, args)
+                self.assertTrue(result.startswith("error:"), result)
+                self.assertIn("escapes the project root", result)
+                self.assertFalse(outside.exists(), name)
+            self.assertEqual(self.ctx.checkpoints, [])
+        finally:
+            outside.unlink(missing_ok=True)
+
+    def test_edit_file_missing_and_directory_leave_no_checkpoint(self):
+        before = len(self.ctx.checkpoints)
+        result = la.run_tool(self.ctx, "edit_file",
+                             {"path": "nope.txt", "old_text": "a",
+                              "new_text": "b"})
+        self.assertIn("no such file: nope.txt", result)
+        (self.root / "adir").mkdir()
+        result = la.run_tool(self.ctx, "edit_file",
+                             {"path": "adir", "old_text": "a",
+                              "new_text": "b"})
+        self.assertIn("cannot edit adir: it is a directory", result)
+        self.assertTrue((self.root / "adir").is_dir())
+        self.assertEqual(len(self.ctx.checkpoints), before)
+
+    def test_write_file_to_directory_is_clean_error_without_checkpoint(self):
+        (self.root / "adir").mkdir()
+        before = len(self.ctx.checkpoints)
+        result = la.run_tool(self.ctx, "write_file",
+                             {"path": "adir", "content": "x"})
+        self.assertTrue(result.startswith("error:"), result)
+        self.assertIn("cannot write adir: it is a directory", result)
+        self.assertNotIn("IsADirectoryError", result)
+        self.assertTrue((self.root / "adir").is_dir())
+        self.assertEqual(list(self.root.iterdir()), [self.root / "adir"])
+        self.assertEqual(len(self.ctx.checkpoints), before)
+
+    def test_edit_file_multiline_replace_and_delete_via_empty_new_text(self):
+        target = self.seed("m.txt", "one\ntwo\nthree\n")
+        out = la.run_tool(self.ctx, "edit_file",
+                          {"path": "m.txt", "old_text": "one\ntwo",
+                           "new_text": "ONE\nTWO"})
+        self.assertEqual(out, "edited m.txt")
+        self.assertEqual(target.read_text(encoding="utf-8"),
+                         "ONE\nTWO\nthree\n")
+        out = la.run_tool(self.ctx, "edit_file",
+                          {"path": "m.txt", "old_text": "TWO\n",
+                           "new_text": ""})
+        self.assertEqual(out, "edited m.txt")
+        self.assertEqual(target.read_text(encoding="utf-8"), "ONE\nthree\n")
+
+    def test_edit_file_failed_edits_leave_file_and_checkpoints_untouched(self):
+        target = self.seed("f.txt", "dup\ndup\n")
+        before = len(self.ctx.checkpoints)
+        for old_text in ("dup", "not-present"):
+            result = la.run_tool(self.ctx, "edit_file",
+                                 {"path": "f.txt", "old_text": old_text,
+                                  "new_text": "y"})
+            self.assertTrue(result.startswith("error:"), result)
+            self.assertEqual(target.read_text(encoding="utf-8"), "dup\ndup\n")
+            self.assertEqual(len(self.ctx.checkpoints), before)
+        empty_old = la.run_tool(self.ctx, "edit_file",
+                                {"path": "f.txt", "old_text": "",
+                                 "new_text": "y"})
+        self.assertIn("old_text is empty", empty_old)
+
+    def test_edit_file_on_empty_file_reports_empty_hint(self):
+        target = self.seed("empty.txt", "")
+        result = la.run_tool(self.ctx, "edit_file",
+                             {"path": "empty.txt", "old_text": "x",
+                              "new_text": "y"})
+        self.assertIn("old_text not found", result)
+        self.assertIn("The file is empty.", result)
+        self.assertEqual(target.read_bytes(), b"")
+
+    def test_edit_file_preserves_missing_trailing_newline(self):
+        target = self.seed("nonl.txt", "alpha")
+        out = la.run_tool(self.ctx, "edit_file",
+                          {"path": "nonl.txt", "old_text": "alpha",
+                           "new_text": "beta"})
+        self.assertEqual(out, "edited nonl.txt")
+        self.assertEqual(target.read_bytes(), b"beta")
+
+    def test_write_file_preserves_mode_and_reports_utf8_bytes(self):
+        if os.name == "nt":
+            self.skipTest("POSIX mode bits are not checked on Windows")
+        target = self.seed("run.sh", "#!/bin/sh\nold\n")
+        target.chmod(0o755)
+        out = la.run_tool(self.ctx, "write_file",
+                          {"path": "run.sh", "content": "café\n"})
+        # 5 characters but 6 UTF-8 bytes: the report counts bytes.
+        self.assertEqual(out, "wrote run.sh (6 bytes)")
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o755)
+        self.assertEqual(target.read_text(encoding="utf-8"), "café\n")
+
+    def test_edit_tools_refuse_symlink_escaping_root(self):
+        with tempfile.TemporaryDirectory() as outside_dir:
+            secret = Path(outside_dir) / "secret.txt"
+            secret.write_text("secret\n", encoding="utf-8")
+            try:
+                (self.root / "leak.txt").symlink_to(secret)
+            except OSError:
+                self.skipTest("symlinks not supported here")
+            for name, args in (
+                    ("write_file", {"path": "leak.txt", "content": "pwned\n"}),
+                    ("edit_file", {"path": "leak.txt", "old_text": "secret",
+                                   "new_text": "pwned"}),
+                    ("delete_file", {"path": "leak.txt"}),
+                    ("move_file", {"src": "leak.txt", "dst": "copy.txt"})):
+                result = la.run_tool(self.ctx, name, args)
+                self.assertIn("escapes the project root", result, name)
+            self.assertEqual(secret.read_text(encoding="utf-8"), "secret\n")
+            self.assertTrue((self.root / "leak.txt").is_symlink())
+            self.assertFalse((self.root / "copy.txt").exists())
+
+    def test_write_and_edit_through_internal_symlink_keep_link(self):
+        target = self.seed("real.txt", "old\n")
+        try:
+            (self.root / "link.txt").symlink_to(target)
+        except OSError:
+            self.skipTest("symlinks not supported here")
+        la.run_tool(self.ctx, "read_file", {"path": "link.txt"})
+        out = la.run_tool(self.ctx, "write_file",
+                          {"path": "link.txt", "content": "new\n"})
+        self.assertIn("wrote link.txt", out)
+        self.assertTrue((self.root / "link.txt").is_symlink())
+        self.assertEqual(target.read_text(encoding="utf-8"), "new\n")
+        out = la.run_tool(self.ctx, "edit_file",
+                          {"path": "link.txt", "old_text": "new",
+                           "new_text": "newer"})
+        self.assertEqual(out, "edited link.txt")
+        self.assertTrue((self.root / "link.txt").is_symlink())
+        self.assertEqual(target.read_text(encoding="utf-8"), "newer\n")
+
+    def test_plan_mode_blocks_edit_file(self):
+        target = self.seed("a.txt", "x = 1\n")
+        self.ctx.plan_mode = True
+        result = la.run_tool(self.ctx, "edit_file",
+                             {"path": "a.txt", "old_text": "x = 1",
+                              "new_text": "x = 2"})
+        self.assertTrue(result.startswith("error: plan mode is ON"), result)
+        self.assertIn("edit_file is blocked", result)
+        self.assertEqual(target.read_text(encoding="utf-8"), "x = 1\n")
+
+    def test_delete_and_move_refuse_project_root(self):
+        (self.root / "keep.txt").write_text("keep\n", encoding="utf-8")
+        result = la.run_tool(self.ctx, "delete_file", {"path": "."})
+        self.assertIn("refusing to delete the project root", result)
+        result = la.run_tool(self.ctx, "move_file",
+                             {"src": ".", "dst": "moved"})
+        self.assertIn("refusing to move the project root", result)
+        self.assertTrue((self.root / "keep.txt").exists())
+        self.assertFalse((self.root / "moved").exists())
+        self.assertEqual(self.ctx.checkpoints, [])
+
+    def test_move_file_same_path_via_alias_refused(self):
+        target = self.seed("a.txt", "data\n")
+        result = la.run_tool(self.ctx, "move_file",
+                             {"src": "./a.txt", "dst": "a.txt"})
+        self.assertIn("source and destination are the same", result)
+        self.assertEqual(target.read_text(encoding="utf-8"), "data\n")
+
+    def test_file_edit_tool_specs_and_write_classification(self):
+        specs = {spec["name"]: spec for spec in la.TOOL_SPECS}
+        expected_required = {
+            "write_file": ["path", "content"],
+            "edit_file": ["path", "old_text", "new_text"],
+            "delete_file": ["path"],
+            "move_file": ["src", "dst"],
+        }
+        for name, required in expected_required.items():
+            self.assertEqual(specs[name]["required"], required, name)
+            self.assertTrue(set(required) <= set(specs[name]["properties"]),
+                            name)
+            self.assertIn(name, la.WRITE_TOOLS)
+            self.assertNotIn(name, la.READ_ONLY_TOOLS)
+
+    def test_file_edit_tools_missing_arguments_are_clean_errors(self):
+        cases = (
+            ("write_file", {"path": "x.txt"}),
+            ("edit_file", {"path": "x.txt"}),
+            ("delete_file", {}),
+            ("move_file", {"src": "x.txt"}),
+        )
+        for name, args in cases:
+            result = la.run_tool(self.ctx, name, args)
+            self.assertTrue(
+                result.startswith("error: bad arguments for %s:" % name),
+                result)
+        self.assertFalse((self.root / "x.txt").exists())
+        self.assertEqual(self.ctx.checkpoints, [])
 
 
 class TestRepoWiki(unittest.TestCase):
