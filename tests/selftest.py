@@ -5311,8 +5311,9 @@ class TestSkills(unittest.TestCase):
         self.assertIn("test-writing", skills)
         self.assertIn("backend-patterns", skills)
         self.assertIn("change-impact", skills)
+        self.assertIn("future-self-review", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
-                     "change-impact"):
+                     "change-impact", "future-self-review"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -5334,6 +5335,28 @@ class TestSkills(unittest.TestCase):
         self.assertLessEqual(len(bp_body), 16000)
         self.assertIn("unverified", skills["change-impact"]["body"])
         self.assertIn("git diff", skills["change-impact"]["body"])
+        self.assertIn("two years",
+                      skills["future-self-review"]["body"])
+
+    def test_future_self_review_skill(self):
+        # Issue #376: the shipped future-self-review skill must load
+        # from the repo root, appear in the catalogue under its
+        # one-line trigger, and carry the cold-start review steps
+        # (reconstruct, trace with file:line, verdict, unknowns).
+        skills = la.load_skills(REPO_ROOT)
+        skill = skills["future-self-review"]
+        for needle in ("two years", "file:line", "Verdict",
+                       "Cold reconstruction", "Tribal knowledge",
+                       "rolled back", "Review only"):
+            self.assertIn(needle, skill["body"], needle)
+        cat = la.skills_catalogue(skills)
+        self.assertIn(f"- future-self-review: {skill['description']}",
+                      cat)
+        ctx = la.Context(self.tmp, print_fn=lambda s: None)
+        ctx.skills = skills
+        out = la.run_tool(ctx, "use_skill",
+                          {"name": "future-self-review"})
+        self.assertIn("Tribal knowledge", out)
 
     def test_shipped_examples_usable_via_use_skill(self):
         ctx = la.Context(self.tmp, print_fn=lambda s: None)
@@ -5347,6 +5370,9 @@ class TestSkills(unittest.TestCase):
         self.assertIn("Express", out)
         out = la.run_tool(ctx, "use_skill", {"name": "change-impact"})
         self.assertIn("git diff", out)
+        out = la.run_tool(ctx, "use_skill",
+                          {"name": "future-self-review"})
+        self.assertIn("two years", out)
 
     def test_guide_exists_and_matches_examples(self):
         guide = REPO_ROOT / "docs" / "writing-skills.md"
@@ -5354,7 +5380,7 @@ class TestSkills(unittest.TestCase):
         text = guide.read_text(encoding="utf-8")
         lowered = text.lower()
         for needle in ("release-notes", "test-writing", "backend-patterns",
-                       "change-impact", "frontmatter",
+                       "change-impact", "future-self-review", "frontmatter",
                        "slash command", "common mistakes", "16,000"):
             self.assertIn(needle, lowered, needle)
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
