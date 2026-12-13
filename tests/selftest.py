@@ -10367,6 +10367,143 @@ class TestGitInfo(unittest.TestCase):
         self.assertIn("git_info", la.READ_ONLY_TOOLS)
 
 
+class TestDream(unittest.TestCase):
+    # Dreaming Agent (issue #361): the deterministic nightly repo
+    # improvement list — markers, untested modules, oversized files.
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ctx = la.Context(self.root, auto_yes=True, print_fn=lambda s: None)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_dream_finds_markers_ranked(self):
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "billing.py",
+                     "content": "# TODO tidy this\nx = 1\n# FIXME broken edge\n"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "ledger.py", "content": "# TODO later\n"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "tests/test_billing.py",
+                     "content": "import billing\nimport ledger\n"})
+        out = la.run_tool(self.ctx, "dream", {})
+        self.assertIn("3 candidates (3 markers, 0 untested modules, "
+                      "0 oversized files); showing top 3.", out)
+        self.assertLess(out.index("billing.py:3"),
+                        out.index("billing.py:1"))  # FIXME before TODO
+        self.assertIn("[marker] billing.py:3 — FIXME", out)
+        self.assertIn("[marker] ledger.py:1 — TODO", out)
+        self.assertIn("dream", la.READ_ONLY_TOOLS)
+
+    def test_dream_oversized_files(self):
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "big.py",
+                     "content": "".join("x = %d\n" % i for i in range(600))})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "tests/test_big.py", "content": "import big\n"})
+        out = la.run_tool(self.ctx, "dream", {})
+        self.assertIn("1 candidate (0 markers, 0 untested modules, "
+                      "1 oversized file); showing top 1.", out)
+        self.assertIn("[oversized] big.py — 600 lines, consider splitting it",
+                      out)
+
+    def test_dream_untested_modules(self):
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "billing.py", "content": "x = 1\n"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "ledger.py", "content": "y = 2\n"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "tests/test_billing.py",
+                     "content": "import billing\n"})
+        out = la.run_tool(self.ctx, "dream", {})
+        self.assertIn("[untested] ledger.py — Python module no test file "
+                      "mentions", out)
+        self.assertNotIn("billing.py", out)
+
+    def test_dream_limit(self):
+        for i in range(3):
+            la.run_tool(self.ctx, "write_file",
+                        {"path": "mod%d.py" % i,
+                         "content": "# TODO item %d\n" % i})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "tests/test_mods.py",
+                     "content": "import mod0\nimport mod1\nimport mod2\n"})
+        out = la.run_tool(self.ctx, "dream", {"limit": 1})
+        self.assertIn("showing top 1.", out)
+        self.assertEqual(len([ln for ln in out.splitlines()
+                              if ln.startswith("## ")]), 1)
+
+    def test_dream_empty_repo(self):
+        out = la.run_tool(self.ctx, "dream", {})
+        self.assertIn("no improvement candidates", out)
+
+    def test_dream_ignores_marker_words_in_code(self):
+        # The word inside code, a string or mid-prose is not a stale
+        # marker — the dream's own source must not flag itself.
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "words.py",
+                     "content": "WORDS = {\"FIXME\": 0, \"TODO\": 1}\n"
+                                "\"\"\"Handles TODO items.\"\"\"\n"
+                                "# TODO a real one\n"
+                                "REF = \"see issue #361 for the TODO plan\"\n"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "notes.md",
+                     "content": "The TODO list for this project is long.\n"
+                                "- TODO fix the intro\n"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "tests/test_words.py",
+                     "content": "import words\n"})
+        out = la.run_tool(self.ctx, "dream", {})
+        self.assertIn("2 candidates (2 markers, 0 untested modules, "
+                      "0 oversized files); showing top 2.", out)
+        self.assertIn("[marker] words.py:3 — TODO", out)
+        self.assertIn("[marker] notes.md:2 — TODO", out)
+        self.assertNotIn("words.py:1", out)
+        self.assertNotIn("words.py:2", out)
+        self.assertNotIn("words.py:4", out)  # #361 is an issue ref, not a comment
+        self.assertNotIn("notes.md:1", out)
+
+    def test_dream_errors(self):
+        self.assertIn("not a directory",
+                      la.run_tool(self.ctx, "dream", {"path": "nope"}))
+        self.assertIn("at least 1",
+                      la.run_tool(self.ctx, "dream", {"limit": 0}))
+
+    def test_dream_cli_through_main(self):
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "billing.py",
+                     "content": "# TODO tidy this\n"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "tests/test_billing.py",
+                     "content": "import billing\n"})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = la.main(["dream", "--cwd", str(self.root)])
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertIn("billing.py:1", out.getvalue())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = la.main(["dream", "--cwd", str(self.root),
+                          "--output", "DREAMING.md"])
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertTrue((self.root / "DREAMING.md").is_file())
+        self.assertIn("Dreaming Agent",
+                      (self.root / "DREAMING.md").read_text(
+                          encoding="utf-8"))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = la.main(["dream", "--cwd", str(self.root),
+                          "--path", "nope"])
+        self.assertEqual(rc, 2)
+
+    def test_dream_skill_loads(self):
+        self.ctx.skills = la.load_skills(REPO_ROOT)
+        self.assertIn("dreaming", self.ctx.skills)
+        out = la.run_tool(self.ctx, "use_skill", {"name": "dreaming"})
+        self.assertIn("DREAMING.md", out)
+
+
 class TestReadPdf(unittest.TestCase):
     # read_pdf tool (issue #317): text out of a local PDF with the
     # standard library only; what it cannot read is said, not guessed.
