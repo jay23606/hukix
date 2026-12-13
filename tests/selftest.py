@@ -169,6 +169,142 @@ class AgentLoopTest(unittest.TestCase):
             self.assertIn("NOT scanned", result)
 
 
+class TestHonestAgentMistakes(unittest.TestCase):
+    """Issue #366: mistakes are admitted and fixed openly in the log.
+
+    A failed tool call, a non-zero shell exit, or scan findings must
+    surface as a "(mistake: ...)" line via print_fn when they happen,
+    a same-tool success must close it with "(fixed: ...)", and the
+    turn must end by naming anything still unresolved - none of it
+    left to whatever the model's final summary chooses to mention.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.scan_tmp = tempfile.TemporaryDirectory()
+        self.scanner = Path(self.scan_tmp.name) / "fake_loophalt.py"
+        self.scanner.write_text(FAKE_SCANNER)
+        self.printed = []
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              scanner=str(self.scanner),
+                              print_fn=self.printed.append)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        self.scan_tmp.cleanup()
+
+    def _turn(self, script):
+        return la.agent_turn(ScriptedProvider(script), self.ctx, [],
+                             "do the thing")
+
+    def test_tool_error_admitted_then_fixed_on_same_tool_success(self):
+        self._turn([
+            {"text": "Reading first.", "tool_calls": [
+                call("1", "read_file", {"path": "a.txt"})]},
+            {"text": "That file was missing - my mistake, creating it.",
+             "tool_calls": [
+                 call("2", "write_file",
+                      {"path": "a.txt", "content": "hi\n"})]},
+            {"text": "Verifying.", "tool_calls": [
+                call("3", "read_file", {"path": "a.txt"})]},
+            {"text": "Done.", "tool_calls": []},
+        ])
+        printed = "\n".join(self.printed)
+        self.assertIn("(mistake: read_file:", printed)
+        self.assertIn("admitting it openly", printed)
+        self.assertIn("(fixed: read_file succeeded", printed)
+        self.assertIn("(mistakes this turn: 1 fixed)", printed)
+        self.assertEqual(len(self.ctx.last_turn_mistakes), 1)
+        entry = self.ctx.last_turn_mistakes[0]
+        self.assertEqual(entry["tool"], "read_file")
+        self.assertIn("error:", entry["message"])
+        self.assertTrue(entry["resolved"])
+
+    def test_unresolved_mistake_named_at_turn_end(self):
+        self._turn([
+            {"text": "Reading first.", "tool_calls": [
+                call("1", "read_file", {"path": "missing.txt"})]},
+            {"text": "Moving on anyway.", "tool_calls": []},
+        ])
+        printed = "\n".join(self.printed)
+        self.assertIn("(mistake: read_file:", printed)
+        self.assertIn("(unresolved mistakes this turn: read_file:",
+                      printed)
+        self.assertNotIn("(fixed:", printed)
+        self.assertEqual(len(self.ctx.last_turn_mistakes), 1)
+        self.assertFalse(self.ctx.last_turn_mistakes[0]["resolved"])
+
+    def test_failing_shell_command_admitted_and_rerun_resolves(self):
+        fail = "%s -c \"import sys; sys.exit(1)\"" % sys.executable
+        ok = "%s -c \"import sys; sys.exit(0)\"" % sys.executable
+        self._turn([
+            {"text": "Running the check.", "tool_calls": [
+                call("1", "run_shell", {"command": fail})]},
+            {"text": "It failed - fixing and re-running.", "tool_calls": [
+                call("2", "run_shell", {"command": ok})]},
+            {"text": "Done.", "tool_calls": []},
+        ])
+        printed = "\n".join(self.printed)
+        self.assertIn("(mistake: run_shell: exit code 1", printed)
+        self.assertIn("(fixed: run_shell succeeded", printed)
+        self.assertIn("(mistakes this turn: 1 fixed)", printed)
+        self.assertTrue(self.ctx.last_turn_mistakes[0]["resolved"])
+
+    def test_scan_findings_admitted_and_clean_rescan_resolves(self):
+        self._turn([
+            {"text": "Writing the file.", "tool_calls": [
+                call("1", "write_file",
+                     {"path": "app.py", "content": "x = eval(input())\n"})]},
+            {"text": "Scanning it.", "tool_calls": [
+                call("2", "loophalt_scan", {"path": "."})]},
+            {"text": "Fixing the finding.", "tool_calls": [
+                call("3", "edit_file",
+                     {"path": "app.py", "old_text": "x = eval(input())",
+                      "new_text": "x = int(input())"})]},
+            {"text": "Re-scanning to prove it.", "tool_calls": [
+                call("4", "loophalt_scan", {"path": "."})]},
+            {"text": "Done.", "tool_calls": []},
+        ])
+        printed = "\n".join(self.printed)
+        self.assertIn("(mistake: loophalt_scan:", printed)
+        self.assertIn("1 finding(s)", printed)
+        self.assertIn("(fixed: loophalt_scan succeeded", printed)
+        self.assertIn("(mistakes this turn: 1 fixed)", printed)
+        self.assertTrue(self.ctx.last_turn_mistakes[0]["resolved"])
+
+    def test_clean_turn_logs_no_mistake(self):
+        self._turn([{"text": "Done.", "tool_calls": []}])
+        self.assertEqual(self.ctx.last_turn_mistakes, [])
+        self.assertNotIn("mistake", "\n".join(self.printed))
+
+    def test_tool_mistake_classification(self):
+        self.assertIsNotNone(
+            la._tool_mistake("edit_file", "error: no match"))
+        self.assertIsNone(
+            la._tool_mistake("read_file", "Error handling notes"))
+        self.assertIsNotNone(
+            la._tool_mistake("run_shell", "exit code 2\nFAIL"))
+        self.assertIsNone(
+            la._tool_mistake("run_shell", "exit code 0\nok"))
+        self.assertIsNotNone(la._tool_mistake(
+            "loophalt_scan", "Loophalt scan of .: 1 finding(s)"))
+        self.assertIsNone(la._tool_mistake(
+            "loophalt_scan", "Loophalt scan of .: 0 findings. Clean."))
+        self.assertIsNotNone(la._tool_mistake(
+            "site_check", "Site check of .: 3 finding(s)"))
+        self.assertIsNone(la._tool_mistake(
+            "grep", "a.py:1: exit code 1 in a comment"))
+
+    def test_system_prompt_requires_open_admission(self):
+        self.assertIn("Be honest about mistakes, out loud",
+                      la.SYSTEM_PROMPT)
+        self.assertIn("Do not hide a failure behind a silent retry",
+                      la.SYSTEM_PROMPT)
+        self.assertIn("state plainly what is still broken",
+                      la.SYSTEM_PROMPT)
+
+
 class TestToolOutputSpill(unittest.TestCase):
     """Issue #22: oversized tool results spill to a file at capture time."""
 

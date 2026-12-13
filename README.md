@@ -205,6 +205,18 @@ requests/responses, retries, tool dispatch, compaction) to a plain-text
 file, and `--verbose` writes the same events to stderr; API keys and
 Authorization headers are redacted from the log.
 
+Mistakes are logged openly, not buried in a retry: when a tool call
+errors, a shell command exits non-zero, or a scan/check reports
+findings, the session log prints a `(mistake: <tool>: ...)` line at
+that moment, a later successful call to the same tool prints
+`(fixed: ...)` once the re-run, re-scan or re-check passes, and every
+turn ends by naming what is fixed (`(mistakes this turn: N fixed)`)
+or what is still broken (`(unresolved mistakes this turn: ...)`).
+The system prompt also requires the agent itself to admit a failure
+in its reply before fixing it, to name the evidence that proves a
+fix, and to list mistakes and their fixes (or anything still broken)
+in its final summary rather than claiming a clean finish.
+
 ## VS Code extension
 
 `vscode-extension/` runs the agent in VS Code's integrated terminal. It adds
@@ -385,7 +397,7 @@ to its token count; `HUKIX_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 813 tests, no network or API key —
+python3 -m unittest tests.selftest   # 820 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```
