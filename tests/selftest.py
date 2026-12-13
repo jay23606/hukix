@@ -15634,6 +15634,265 @@ class TestDetachedRuns(unittest.TestCase):
             self.assertEqual(la.main(["runs"]), 2)
 
 
+class TestDetachedRunWorktree(unittest.TestCase):
+    """Worktree isolation for detached runs (issue #391):
+    `hukix run --detach --worktree` runs each parallel run in its own
+    temporary git worktree on a `hukix/run-<id>` branch; its changes
+    come back as changes.patch in the run folder and the worktree is
+    removed. Sub-agent worktrees shipped in #62; this covers the
+    detached-run surface, which shared the main checkout before."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=lambda *a: None)
+        if not shutil.which("git"):
+            self.skipTest("git not available")
+        self.env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1",
+                        GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+                        GIT_COMMITTER_NAME="t",
+                        GIT_COMMITTER_EMAIL="t@t")
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True,
+                       timeout=60, env=self.env)
+        (self.root / "shared.txt").write_text("v1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.root), "add", "shared.txt"],
+                       check=True, timeout=60, env=self.env)
+        subprocess.run(["git", "-C", str(self.root), "commit", "-qm",
+                        "init"], check=True, timeout=60, env=self.env)
+        self._home_patch = patch.dict(os.environ, {"HOME": str(self.root)})
+        self._home_patch.start()
+        self._home = patch.object(la.Path, "home", return_value=self.root)
+        self._home.start()
+
+    def tearDown(self):
+        self._home.stop()
+        self._home_patch.stop()
+        self.tmp.cleanup()
+
+    def _worktrees(self):
+        out = subprocess.run(
+            ["git", "-C", str(self.root), "worktree", "list", "--porcelain"],
+            capture_output=True, text=True, timeout=60, env=self.env)
+        return [line.split(" ", 1)[1] for line in out.stdout.splitlines()
+                if line.startswith("worktree ")]
+
+    def _run_branches(self):
+        out = subprocess.run(
+            ["git", "-C", str(self.root), "branch", "--list", "hukix/run-*"],
+            capture_output=True, text=True, timeout=60, env=self.env)
+        return [line.strip() for line in out.stdout.splitlines()
+                if line.strip()]
+
+    def _edit_script(self, content, summary):
+        return [
+            {"text": "", "tool_calls": [call(
+                "c1", "read_file", {"path": "shared.txt"})]},
+            {"text": "", "tool_calls": [call(
+                "c2", "write_file", {"path": "shared.txt",
+                                     "content": content})]},
+            {"text": summary, "tool_calls": []},
+        ]
+
+    def _provider(self, script):
+        provider = ScriptedProvider(script)
+        provider.model = "mock-model"
+        return provider
+
+    def _worktree_record(self, task, provider):
+        run_id = la._new_run_id()
+        wt = la._create_worktree(
+            self.root, token=run_id, branch_prefix="hukix/run-",
+            path_prefix="hukix-worktree-", what="--worktree",
+            where="for detached run %s" % run_id)
+        record = la._create_run_record(self.ctx, task, provider,
+                                       run_id=run_id, worktree=wt)
+        return record, wt
+
+    def _patch_text(self, record):
+        path = self.root / ".hukix" / "runs" / record["id"] / "changes.patch"
+        return path.read_text(encoding="utf-8") if path.is_file() else None
+
+    def _run(self, record, provider):
+        out = io.StringIO()
+        ctx = la.Context(self.root, auto_yes=True,
+                         print_fn=lambda *a: None)
+        with contextlib.redirect_stdout(out):
+            rc = la.execute_detached_run(ctx, provider, record)
+        return rc, out.getvalue()
+
+    def test_worktree_run_isolates_edits_and_harvests_patch(self):
+        provider = self._provider(
+            self._edit_script("child-a\n", "edited shared.txt"))
+        record, wt = self._worktree_record("edit shared.txt", provider)
+        self.assertEqual(record["worktree"]["branch"],
+                         "hukix/run-" + record["id"])
+        self.assertEqual(record["worktree"]["root"], str(self.root))
+        rc, out = self._run(record, provider)
+        self.assertEqual(rc, la.EXIT_OK)
+        self.assertIn("Worktree:", out)
+        finished = la._read_run_record(self.ctx, record["id"])
+        self.assertEqual(finished["status"], "completed")
+        self.assertEqual(finished["patch"], "changes.patch")
+        self.assertIn("1 file changed", finished["worktree_stat"])
+        self.assertTrue(finished["worktree_removed"])
+        patch = self._patch_text(finished)
+        self.assertIsNotNone(patch)
+        self.assertIn("+child-a", patch)
+        self.assertIn("-v1", patch)
+        # the main checkout is untouched and nothing is left behind
+        self.assertEqual((self.root / "shared.txt").read_text(), "v1\n")
+        self.assertFalse(wt.path.exists())
+        self.assertEqual(self._worktrees(), [str(self.root)])
+        self.assertEqual(self._run_branches(), [])
+        # the session is saved against the original root, not the
+        # (now removed) worktree
+        data = la.load_session_data("run-" + record["id"])
+        self.assertIsNotNone(data)
+        self.assertEqual(data["root"], str(self.root))
+
+    def test_two_parallel_worktree_runs_same_file(self):
+        provider_a = self._provider(
+            self._edit_script("alpha\n", "alpha done."))
+        provider_b = self._provider(
+            self._edit_script("beta\n", "beta done."))
+        record_a, wt_a = self._worktree_record("alpha task", provider_a)
+        record_b, wt_b = self._worktree_record("beta task", provider_b)
+        results = {}
+
+        def run(key, record, provider):
+            results[key] = self._run(record, provider)
+
+        threads = [
+            threading.Thread(target=run, args=("a", record_a, provider_a)),
+            threading.Thread(target=run, args=("b", record_b, provider_b)),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        for thread in threads:
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(results["a"][0], la.EXIT_OK)
+        self.assertEqual(results["b"][0], la.EXIT_OK)
+        self.assertEqual((self.root / "shared.txt").read_text(), "v1\n")
+        finished_a = la._read_run_record(self.ctx, record_a["id"])
+        finished_b = la._read_run_record(self.ctx, record_b["id"])
+        patch_a, patch_b = self._patch_text(finished_a), self._patch_text(
+            finished_b)
+        self.assertIn("+alpha", patch_a)
+        self.assertNotIn("beta", patch_a)
+        self.assertIn("+beta", patch_b)
+        self.assertNotIn("alpha", patch_b)
+        self.assertTrue(finished_a["worktree_removed"])
+        self.assertTrue(finished_b["worktree_removed"])
+        self.assertFalse(wt_a.path.exists())
+        self.assertFalse(wt_b.path.exists())
+        self.assertEqual(self._worktrees(), [str(self.root)])
+        self.assertEqual(self._run_branches(), [])
+
+    def test_worktree_run_with_no_changes(self):
+        provider = self._provider([{"text": "looked only.",
+                                     "tool_calls": []}])
+        record, wt = self._worktree_record("look only", provider)
+        rc, _out = self._run(record, provider)
+        self.assertEqual(rc, la.EXIT_OK)
+        finished = la._read_run_record(self.ctx, record["id"])
+        self.assertIsNone(finished["patch"])
+        self.assertIsNone(finished["worktree_stat"])
+        self.assertTrue(finished["worktree_removed"])
+        self.assertIsNone(self._patch_text(finished))
+        self.assertFalse(wt.path.exists())
+        self.assertEqual(self._worktrees(), [str(self.root)])
+        self.assertEqual(self._run_branches(), [])
+
+    def test_record_without_worktree_has_null_fields(self):
+        record = la._create_run_record(self.ctx, "plain",
+                                       self._provider([]))
+        self.assertIsNone(record["worktree"])
+        self.assertIsNone(record["patch"])
+        self.assertIsNone(record["worktree_stat"])
+        self.assertIsNone(record["worktree_removed"])
+
+    def test_worktree_needs_a_git_repository(self):
+        plain = tempfile.TemporaryDirectory()
+        self.addCleanup(plain.cleanup)
+        ctx = la.Context(Path(plain.name).resolve(), auto_yes=True,
+                         print_fn=lambda s: None)
+        provider = self._provider([])
+        with patch.object(la, "make_provider", return_value=provider):
+            with self.assertRaises(la.ToolError) as raised:
+                la.start_detached_run(ctx, "do a thing", worktree=True)
+        self.assertIn("needs a git repository", str(raised.exception))
+        # no run record (or run folder) is left behind by the refusal
+        self.assertFalse((Path(plain.name) / ".hukix" / "runs").exists())
+
+    def test_worktree_flag_requires_detach(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = la.main(["run", "--worktree", "--cwd", str(self.root),
+                          "do a thing"])
+        self.assertEqual(rc, 2)
+        self.assertIn("--worktree", err.getvalue())
+        self.assertIn("--detach", err.getvalue())
+
+    def test_failed_provider_leaks_no_worktree(self):
+        with patch.object(la, "make_provider",
+                          side_effect=la.ToolError("no provider available")):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = la.main(["run", "--detach", "--worktree",
+                              "--cwd", str(self.root), "do a thing"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(self._worktrees(), [str(self.root)])
+        self.assertEqual(self._run_branches(), [])
+
+    def test_stop_harvests_worktree_of_killed_worker(self):
+        provider = self._provider([{"text": "done", "tool_calls": []}])
+        record, wt = self._worktree_record("slow task", provider)
+        # the run's work so far, made before it is stopped
+        (wt.path / "shared.txt").write_text("stopped-edit\n",
+                                            encoding="utf-8")
+        sleeper = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            start_new_session=True)
+        try:
+            record["pid"] = sleeper.pid
+            la._write_run_record(self.ctx, record)
+            message, stopped = la.stop_detached_run(self.ctx, record["id"])
+            self.assertTrue(stopped)
+            self.assertIn("stopped", message)
+            sleeper.wait(timeout=5)
+        finally:
+            if sleeper.poll() is None:
+                sleeper.kill()
+        finished = la._read_run_record(self.ctx, record["id"])
+        self.assertEqual(finished["status"], "stopped")
+        self.assertEqual(finished["patch"], "changes.patch")
+        self.assertIn("+stopped-edit", self._patch_text(finished))
+        self.assertTrue(finished["worktree_removed"])
+        self.assertFalse(wt.path.exists())
+        self.assertEqual(self._worktrees(), [str(self.root)])
+        self.assertEqual(self._run_branches(), [])
+
+    def test_dead_worker_worktree_harvested_when_record_reconciled(self):
+        provider = self._provider([{"text": "done", "tool_calls": []}])
+        record, wt = self._worktree_record("crashed task", provider)
+        (wt.path / "shared.txt").write_text("crash-edit\n",
+                                            encoding="utf-8")
+        proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        proc.wait()
+        record["pid"] = proc.pid  # dead before the list runs: stale
+        la._write_run_record(self.ctx, record)
+        records = la.list_detached_runs(self.ctx)
+        self.assertEqual(records[0]["status"], "error")
+        self.assertEqual(records[0]["patch"], "changes.patch")
+        self.assertIn("+crash-edit", self._patch_text(records[0]))
+        self.assertTrue(records[0]["worktree_removed"])
+        self.assertFalse(wt.path.exists())
+        self.assertEqual(self._run_branches(), [])
+
+
 class TestAskUser(unittest.TestCase):
     """ask_user (issue #21): structured clarifying questions mid-turn.
 
