@@ -204,7 +204,11 @@ conflicts; the loaded set and order show in the startup banner, in
 session. A memory file can split instructions across focused files with
 an `@path` line (e.g. `@testing.md`), resolved relative to the memory
 file; import cycles are reported and missing files warn instead of
-crashing.
+crashing. In a prompt, `@path` attaches a file's contents inline
+(e.g. `@src/auth.py explain this`), so the model sees exactly what
+you pinned without spending a tool step on `read_file`; mentions
+that do not resolve to a file inside the project are left alone,
+and outside-root, binary or oversized files are refused with a note.
 Put the project's hard intent in `INTENT.md` in the project root and
 Hukix loads it into every session like a memory file. Its
 machine-readable rules also power the intent drift alarm: bullets
