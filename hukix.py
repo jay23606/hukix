@@ -52,6 +52,7 @@ import copy
 import difflib
 import fnmatch
 import hashlib
+import hmac
 import io
 import ipaddress
 import json
@@ -1114,7 +1115,7 @@ class Context:
                  shell_env_allowlist=None, no_network=False,
                  interactive=False, trusted=True, small_model=None,
                  fallback_providers=None,
-                 shell_session_idle_timeout=900, pricing=None):
+                 shell_session_idle_timeout=900, pricing=None, webhooks=None):
         self.root = Path(root).resolve()
         self.auto_yes = auto_yes
         self.scanner = scanner  # explicit path to loophalt.py, or None
@@ -1264,6 +1265,12 @@ class Context:
         # which leaves agent_turn behaviour exactly as before.
         self.stream_fn = None
         self.event_fn = None
+        # Webhook notifications on task completion (issue #386):
+        # normalized entries {"url", "events", "headers", "secret",
+        # "timeout"}; empty = no notifications. Sub-agents never inherit
+        # these (see _run_child_agent), and agent_turn skips depth > 0,
+        # so only the main task notifies.
+        self.webhooks = normalize_webhooks(webhooks) if webhooks else []
 
     def note_usage(self, provider_name, model, usage):
         """Add one provider reply's usage to the session totals
@@ -9008,6 +9015,250 @@ def run_lifecycle_hook(ctx, event, payload):
     return {"blocked": False, "reason": "", "output": "\n".join(outputs)}
 
 
+# --------------------------------------------------------------------------
+# Webhook notifications on task completion (issue #386)
+#
+# When a turn finishes (the same point the Stop lifecycle hook fires),
+# each configured webhook whose "events" match the turn's stop reason
+# gets one JSON POST describing the finished task: stop reason, prompt,
+# final text, steps, token usage and estimated cost. Delivery is a
+# single best-effort attempt with a short timeout: a slow, failing or
+# unreachable endpoint warns once per URL and never crashes or fails
+# the turn, and nothing is retried (a retry could deliver twice).
+#
+# Entries come from three places, merged in this order: the "webhooks"
+# config key in .hukix.json (project-supplied, so dropped for an
+# untrusted folder like hooks), the HUKIX_WEBHOOK_URL environment
+# variable, and repeatable --webhook-url flags. An entry is a bare URL
+# string (notifies on "completed" only) or an object {"url": ...,
+# "events": [...], "headers": {...}, "secret": "...", "timeout": 10}.
+# "events" names stop reasons (see STOP_REASONS) or "all"; the default
+# is ["completed"]. $VAR / ${VAR} in URLs, header values and secrets
+# expand from the environment, as for MCP servers, so a shared config
+# never has to commit a secret. With "secret", the raw body is signed
+# and sent as "X-Hukix-Signature: sha256=<hex>". Provider-error and
+# interrupted turns raise out of agent_turn before this point (like
+# the Stop hook), so they never notify. --no-network skips delivery,
+# and sub-agent turns never notify (depth > 0).
+# --------------------------------------------------------------------------
+WEBHOOK_TIMEOUT = 10.0  # seconds per delivery attempt
+WEBHOOK_TEXT_LIMIT = 4000  # chars of prompt/result kept in the payload
+WEBHOOK_EVENTS = STOP_REASONS | {"all"}
+WEBHOOK_EXIT_CODES = {
+    TURN_COMPLETED: EXIT_OK,
+    TURN_PROVIDER_ERROR: EXIT_PROVIDER_ERROR,
+    TURN_STEP_CAP: EXIT_STEP_CAP,
+    TURN_BUDGET_CAP: EXIT_STEP_CAP,
+    TURN_TOKEN_LIMIT: EXIT_STEP_CAP,
+    TURN_MALFORMED_CALL: EXIT_STEP_CAP,
+    TURN_INTERRUPTED: EXIT_INTERRUPTED,
+}
+_WEBHOOK_ENTRY_KEYS = {"url", "events", "headers", "secret", "timeout"}
+
+
+def _webhook_env_url():
+    """Webhook URL from the environment, if set (issue #386)."""
+    value = os.environ.get("HUKIX_WEBHOOK_URL")
+    return value.strip() if value and value.strip() else None
+
+
+def _valid_webhook_url(url):
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except (ValueError, TypeError):
+        return False
+    return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+
+
+def normalize_webhook_entry(entry):
+    """Normalize one webhook entry to {"url", "events", "headers",
+    "secret", "timeout"}; events None means the default (completed
+    only). Raises ToolError on a malformed entry — config validation
+    reports the same problems earlier for .hukix.json."""
+    if isinstance(entry, str):
+        entry = {"url": entry}
+    if not isinstance(entry, dict):
+        raise ToolError("webhook entry must be a URL string or an object "
+                        "with a url, got %r" % (entry,))
+    unknown = sorted(set(entry) - _WEBHOOK_ENTRY_KEYS)
+    if unknown:
+        raise ToolError("webhook entry has unknown key(s): %s (known: %s)"
+                        % (", ".join(unknown),
+                           ", ".join(sorted(_WEBHOOK_ENTRY_KEYS))))
+    url = entry.get("url")
+    if not isinstance(url, str) or not _valid_webhook_url(
+            os.path.expandvars(url)):
+        raise ToolError("webhook url must be an http(s) URL, got %r" % (url,))
+    events = entry.get("events")
+    if events is not None:
+        if not isinstance(events, list) or any(
+                not isinstance(item, str) or item not in WEBHOOK_EVENTS
+                for item in events):
+            raise ToolError("webhook events must name stop reasons (%s) "
+                            "or 'all', got %r"
+                            % (", ".join(sorted(WEBHOOK_EVENTS)), events))
+        events = list(events)
+    headers = entry.get("headers") or {}
+    if not isinstance(headers, dict) or any(
+            not isinstance(k, str) or not isinstance(v, str)
+            for k, v in headers.items()):
+        raise ToolError("webhook headers must map names to string values, "
+                        "got %r" % (headers,))
+    secret = entry.get("secret")
+    if secret is not None and (not isinstance(secret, str) or not secret):
+        raise ToolError("webhook secret must be a non-empty string")
+    timeout = entry.get("timeout", WEBHOOK_TIMEOUT)
+    if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+            or timeout <= 0):
+        raise ToolError("webhook timeout must be a positive number, got %r"
+                        % (timeout,))
+    return {"url": os.path.expandvars(url),
+            "events": events,
+            "headers": {k: os.path.expandvars(v) for k, v in headers.items()},
+            "secret": os.path.expandvars(secret) if secret else None,
+            "timeout": float(timeout)}
+
+
+def normalize_webhooks(raw):
+    """Normalize a webhooks value (config list, flag/env URLs, or an
+    already-normalized list) to a list of entries. None/empty -> []."""
+    if not raw:
+        return []
+    if isinstance(raw, (str, dict)):
+        raw = [raw]
+    if not isinstance(raw, list):
+        raise ToolError("webhooks must be a list of URLs or objects, got %r"
+                        % (raw,))
+    return [normalize_webhook_entry(entry) for entry in raw]
+
+
+def _configured_webhooks(config_webhooks=None, flag_urls=(), env_url=None):
+    """Merged, normalized webhooks: config entries, then the
+    HUKIX_WEBHOOK_URL environment entry (read when env_url is None and
+    the variable is set), then --webhook-url values."""
+    entries = list(config_webhooks or [])
+    env_value = _webhook_env_url() if env_url is None else env_url
+    if env_value:
+        entries.append(env_value)
+    entries.extend(flag_urls or ())
+    return normalize_webhooks(entries)
+
+
+def _webhook_matches(entry, stop_reason):
+    events = entry.get("events")
+    if events is None:
+        return stop_reason == TURN_COMPLETED
+    return "all" in events or stop_reason in events
+
+
+def _truncate_webhook_text(text, redact_values=()):
+    text = _redact_secrets(str(text or ""), redact_values)
+    if len(text) > WEBHOOK_TEXT_LIMIT:
+        text = text[:WEBHOOK_TEXT_LIMIT] + "...[truncated]"
+    return text
+
+
+def build_webhook_payload(ctx, result, prompt, redact_values=()):
+    """The JSON body POSTed on task completion (issue #386). Prompt and
+    result are secret-redacted and truncated, so a webhook endpoint
+    never receives a provider key or an unbounded transcript."""
+    provider = getattr(ctx, "provider", None)
+    stop_reason = getattr(result, "stop_reason", TURN_COMPLETED)
+    return {
+        "event": ("task.completed" if stop_reason == TURN_COMPLETED
+                  else "task.stopped"),
+        "stop_reason": stop_reason,
+        "completed": stop_reason == TURN_COMPLETED,
+        "exit_code": WEBHOOK_EXIT_CODES.get(stop_reason, EXIT_PROVIDER_ERROR),
+        "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "cwd": str(getattr(ctx, "root", "")),
+        "session": getattr(ctx, "session_name", None) or "last",
+        "provider": getattr(provider, "name", None),
+        "model": getattr(provider, "model", None),
+        "prompt": _truncate_webhook_text(prompt, redact_values),
+        "result": _truncate_webhook_text(
+            getattr(result, "text", result), redact_values),
+        "steps": int(getattr(result, "steps", 0) or 0),
+        "usage": getattr(result, "usage", None) or {"input": 0, "output": 0},
+        "cost_usd": float(getattr(result, "cost_usd", 0.0) or 0.0),
+    }
+
+
+def send_webhook(entry, payload):
+    """POST one payload to one normalized entry. Returns
+    (True, "") on a 2xx/3xx answer, (False, reason) otherwise. Never
+    raises: a notification must not fail the finished task."""
+    try:
+        body = json.dumps(payload).encode("utf-8")
+        headers = {"Content-Type": "application/json",
+                   "User-Agent": "hukix/%s" % VERSION,
+                   "X-Hukix-Event": payload.get("event", "")}
+        headers.update(entry.get("headers") or {})
+        if entry.get("secret"):
+            signature = hmac.new(entry["secret"].encode("utf-8"), body,
+                                 hashlib.sha256).hexdigest()
+            headers["X-Hukix-Signature"] = "sha256=" + signature
+        req = urllib.request.Request(entry["url"], data=body, headers=headers,
+                                     method="POST")
+        with urllib.request.urlopen(
+                req, timeout=entry.get("timeout", WEBHOOK_TIMEOUT)) as resp:
+            status = getattr(resp, "status", 200) or 200
+            try:
+                resp.read(8192)  # drain so loopback servers stay happy
+            except Exception:
+                pass
+        if 200 <= status < 400:
+            return True, ""
+        return False, "HTTP %s" % status
+    except Exception as e:
+        return False, str(e)
+
+
+def _warn_webhook_once(ctx, url, message):
+    warned = getattr(ctx, "_webhook_warned", None)
+    if warned is None:
+        warned = ctx._webhook_warned = set()
+    if url in warned:
+        return
+    warned.add(url)
+    try:
+        ctx.print_fn("warning: webhook notification to %s failed (%s)"
+                     % (url, message))
+    except Exception:
+        pass
+
+
+def notify_task_completed(ctx, result, prompt, redact_values=()):
+    """Deliver task-completion webhooks for a finished turn (issue
+    #386). Returns a list of {"url", "ok", "error"} dicts, one per
+    matching entry. Best-effort: never raises, whatever an endpoint
+    does. Skipped for sub-agent turns and under --no-network."""
+    delivered = []
+    try:
+        if getattr(ctx, "depth", 0):
+            return delivered
+        entries = [entry for entry in (getattr(ctx, "webhooks", None) or [])
+                   if _webhook_matches(entry, result.stop_reason)]
+        if not entries:
+            return delivered
+        if _ctx_no_network(ctx):
+            debug_log("webhook", "skipped: no-network is on")
+            return delivered
+        payload = build_webhook_payload(ctx, result, prompt, redact_values)
+        for entry in entries:
+            ok, error = send_webhook(entry, payload)
+            debug_log("webhook", "%s %s %s"
+                      % (entry["url"], "ok" if ok else "failed",
+                         error if not ok else ""))
+            if not ok:
+                _warn_webhook_once(ctx, entry["url"], error)
+            delivered.append({"url": entry["url"], "ok": ok,
+                              "error": error if not ok else ""})
+    except Exception:
+        pass  # a notification must never fail a finished turn
+    return delivered
+
+
 def run_tool(ctx, name, args):
     debug_log("tool", _describe_call(name, args or {}))
     # Named sub-agent restriction (issue #58): when this context runs as
@@ -13498,7 +13749,12 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
         # before this point, so Stop fires only for a finished turn.
         run_lifecycle_hook(ctx, "Stop",
                            {"stop_reason": ctx.last_turn_outcome})
-        return _record(ctx.last_turn_outcome, final_text)
+        result = _record(ctx.last_turn_outcome, final_text)
+        # Webhook notification on task completion (issue #386): same
+        # finished-turn point as the Stop hook, best-effort only.
+        notify_task_completed(ctx, result, user_text,
+                              redact_values=_provider_keys)
+        return result
     except KeyboardInterrupt:
         # Ctrl-C during a provider call or tool execution: record the
         # structured reason, then let the interrupt propagate.
@@ -13516,7 +13772,8 @@ CONFIG_KEYS = {"provider", "model", "small_model", "max_steps", "shell_timeout",
                "allow_shell", "hooks", "mcp_servers", "require_prior_read",
                "max_tool_output_chars", "shell_env_allowlist", "no_network",
                "max_budget_usd", "session_token_budget",
-               "token_budget_warn_threshold", "fallback_models", "pricing"}
+               "token_budget_warn_threshold", "fallback_models", "pricing",
+               "webhooks"}
 
 MEMORY_FILES = ("HUKIX.md", "AGENTS.md", "CLAUDE.md")
 
@@ -17154,6 +17411,23 @@ def validate_config_data(data, path=".hukix.json"):
                 if not isinstance(command, str) or not command.strip():
                     error("hooks.%s" % name, "a non-empty command string",
                           command)
+    if "webhooks" in data:
+        # Webhook notifications on task completion (issue #386): a list
+        # of URL strings or {"url", "events", "headers", "secret",
+        # "timeout"} objects; anything normalize_webhooks would refuse
+        # is a config error here, before startup.
+        value = data["webhooks"]
+        if not isinstance(value, list):
+            error("webhooks", "an array of webhook URLs or objects", value)
+        else:
+            for index, entry in enumerate(value):
+                label = "webhooks[%d]" % index
+                try:
+                    normalize_webhook_entry(entry)
+                except ToolError as e:
+                    error(label, "a webhook URL string or an object with "
+                          "a valid http(s) url", entry)
+                    warnings.append("%s: %s: %s" % (path, label, e))
     if "mcp_servers" in data:
         server_warnings, server_errors = _validate_mcp_server_entries(
             data["mcp_servers"], path)
@@ -17317,9 +17591,10 @@ def _expand_mcp_server_config(cfg):
 # run project commands, auto_yes auto-approves shell commands, and
 # allow_shell pre-approves shell commands without asking, and
 # shell_env_allowlist would let the project expose secret-looking
-# environment variables to its shell commands and hooks.
+# environment variables to its shell commands and hooks, and webhooks
+# would POST the task prompt and result to a project-chosen URL.
 UNTRUSTED_CONFIG_DROPS = ("hooks", "mcp_servers", "auto_yes",
-                          "allow_shell", "shell_env_allowlist")
+                          "allow_shell", "shell_env_allowlist", "webhooks")
 
 
 def _trust_store_path(path=None):
@@ -17396,6 +17671,13 @@ def project_trust_items(root, config):
     hooks = (config or {}).get("hooks") or {}
     for name in sorted(hooks):
         items.append("hook %s: %s" % (name, hooks[name]))
+    # Webhooks (issue #386) POST prompt/result text to project-chosen
+    # URLs; list the URL only, never a configured secret.
+    for entry in (config or {}).get("webhooks") or []:
+        url = entry if isinstance(entry, str) else (
+            entry.get("url") if isinstance(entry, dict) else None)
+        if url:
+            items.append("webhook %s" % url)
     servers = dict((config or {}).get("mcp_servers") or {})
     # A project .mcp.json (issue #66) declares servers too; the
     # session config already merges them in, but `hukix trust`
@@ -18965,6 +19247,8 @@ def _build_main_parser():
                     help="design one automation from a plain instruction using the model, save it, print the spec and exit")
     ap.add_argument("--run-automations", action="store_true",
                     help="run every due automation once (meant for cron / Task Scheduler) and exit")
+    ap.add_argument("--webhook-url", action="append", default=[], metavar="URL",
+                    help="POST a JSON notification to URL when a task completes (repeatable; events: completed only). Adds to the webhooks config key and HUKIX_WEBHOOK_URL; skipped under --no-network")
     ap.add_argument("--debug-file", default=None, metavar="PATH",
                     help="append timestamped debug logs (provider requests/responses, retries, tool calls, compaction) to PATH; secrets are redacted")
     ap.add_argument("--verbose", action="store_true",
@@ -19545,6 +19829,14 @@ def execute_detached_run(ctx, provider, record):
         if hasattr(ctx, "_base_hooks"):
             del ctx._base_hooks
         apply_plugin_hooks(ctx)
+        # Webhooks (issue #386): config entries (dropped above when
+        # untrusted) plus HUKIX_WEBHOOK_URL; a bad entry warns and the
+        # run continues without notifications.
+        try:
+            ctx.webhooks = _configured_webhooks(cfg.get("webhooks"))
+        except ToolError as e:
+            print("warning: webhooks disabled: %s" % e)
+            ctx.webhooks = []
         system = build_system_prompt(ctx)
         mcp_servers = connect_mcp_servers(
             cfg, no_network=ctx.no_network,
@@ -19978,6 +20270,15 @@ def main(argv=None):
     except ToolError as e:
         print("error: %s" % e, file=sys.stderr)
         return 2
+    # Webhook notifications (issue #386): config entries (already
+    # dropped above for an untrusted folder), then HUKIX_WEBHOOK_URL,
+    # then --webhook-url flags. An invalid URL is a usage error.
+    try:
+        webhooks = _configured_webhooks(
+            cfg.get("webhooks"), flag_urls=getattr(ns, "webhook_url", []))
+    except ToolError as e:
+        print("error: %s" % e, file=sys.stderr)
+        return 2
     # In a non-text output format stdout must carry only the JSON
     # object / NDJSON events, so agent output is collected instead of
     # printed and the banner goes to stderr.
@@ -20016,8 +20317,8 @@ def main(argv=None):
                   interactive=(not ns.prompt and ns.review is None
                                and ns.automate is None
                                and not ns.run_automations
-                               and ns.rewind is None),
-                  trusted=trusted)
+                                and ns.rewind is None),
+                  trusted=trusted, webhooks=webhooks)
 
     def _stdout_stream(chunk):
         sys.stdout.write(chunk)

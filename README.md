@@ -411,6 +411,23 @@ models, 24k for the local presets (Ollama, LM Studio, llama.cpp, vLLM).
 If your local model is configured with a larger context, set `HUKIX_CONTEXT_BUDGET`
 to its token count; `HUKIX_DEBUG=1` prints the budget in force.
 
+## Webhook notifications
+
+Point Hukix at an endpoint and it POSTs one JSON notification when a
+task completes: `"webhooks": ["https://…"]` in `.hukix.json`,
+`HUKIX_WEBHOOK_URL`, or `--webhook-url` (repeatable) all work, and
+entries can also set `events` (which stop reasons notify; default
+`completed` only), extra `headers`, an HMAC `secret` (sent as
+`X-Hukix-Signature`), and a `timeout`. The payload carries the stop
+reason, prompt and result (secret-redacted, truncated), steps, token
+usage and estimated cost, so a chat bot, CI step or phone alert can
+react when a long unattended run finishes. Delivery is best-effort:
+an unreachable endpoint warns once and never fails the task, and
+`--no-network` skips it entirely. Project-supplied entries load only
+in a trusted folder (like hooks), since the payload carries prompt
+and result text. See [Webhook notifications](docs/cli-reference.md#webhook-notifications)
+in the CLI reference for the full payload and entry format.
+
 ## The family
 
 - **[loophalt/loophalt](https://github.com/loophalt/loophalt)** — the
