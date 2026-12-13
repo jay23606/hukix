@@ -5534,6 +5534,7 @@ def _search_code_fallback(ctx, rx, pattern_rx, base):
         for dp, dns, fns in os.walk(base)
         for dn in [dns.__setitem__(slice(None), [d for d in dns if d not in _SKIP_DIRS])]
         for fn in fns
+        if _within_root(ctx.root, (Path(dp) / fn).resolve())
     ]
     hits = []
     matches = 0
