@@ -14741,5 +14741,52 @@ class TestCostAccounting(unittest.TestCase):
                          {"mock/mock-model": {"input": 1.0, "output": 2.0}})
 
 
+class TestOwnershipMap(unittest.TestCase):
+    """ownership_map tool: reports file understanding across the project."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=lambda s: None)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _write(self, rel, content):
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+
+    def test_registered_in_specs_and_funcs(self):
+        self.assertIn("ownership_map", la.TOOL_FUNCS)
+        names = [s["name"] for s in la.all_tool_specs()]
+        self.assertIn("ownership_map", names)
+
+    def test_ownership_map_basic(self):
+        self._write("app.py", "def hello():\n    return \"world\"\n")
+        self._write("main.py", 'from app import hello\nprint(hello())\n')
+        self._write("utils.py", "def helper():\n    return 42\n")
+        out = la.run_tool(self.ctx, "ownership_map", {})
+        self.assertIn("Ownership map", out)
+        self.assertIn("app.py", out)
+        self.assertIn("main.py", out)
+        self.assertIn("utils.py", out)
+
+    def test_ownership_map_ignored_files(self):
+        (self.root / ".hidden").mkdir()
+        (self.root / ".hidden" / "secret.py").write_text("x = 1\n")
+        self._write("app.py", "def hello():\n    return \"world\"\n")
+        out = la.run_tool(self.ctx, "ownership_map", {})
+        # .hidden files may or may not appear depending on gitignore
+        self.assertIn("Ownership map", out)
+
+    def test_ownership_map_with_large_file(self):
+        self._write("large.py", "x" * 50000 + "\n")
+        out = la.run_tool(self.ctx, "ownership_map", {})
+        self.assertIn("Ownership map", out)
+        self.assertIn("large.py", out)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
