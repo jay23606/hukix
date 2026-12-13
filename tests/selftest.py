@@ -5683,11 +5683,12 @@ class TestSkills(unittest.TestCase):
         self.assertIn("test-writing", skills)
         self.assertIn("backend-patterns", skills)
         self.assertIn("accessibility", skills)
+        self.assertIn("agent-security-hardening", skills)
         self.assertIn("self-teacher", skills)
         self.assertIn("api-connector-builder", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
-                     "accessibility", "self-teacher",
-                     "api-connector-builder"):
+                     "accessibility", "agent-security-hardening",
+                     "self-teacher", "api-connector-builder"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -5716,6 +5717,14 @@ class TestSkills(unittest.TestCase):
         self.assertIn("prefers-reduced-motion", a11y_body)
         self.assertIn("loophalt_scan", a11y_body)
         self.assertLessEqual(len(a11y_body), 16000)
+        ash_body = skills["agent-security-hardening"]["body"]
+        self.assertIn("ECC", ash_body)
+        self.assertIn("prompt injection", ash_body)
+        self.assertIn("--allowed-tools", ash_body)
+        self.assertIn("least privilege", ash_body)
+        self.assertIn("ScriptedProvider", ash_body)
+        self.assertIn("loophalt_scan", ash_body)
+        self.assertLessEqual(len(ash_body), 16000)
         self.assertIn("log_error", skills["self-teacher"]["body"])
         api_body = skills["api-connector-builder"]["body"]
         self.assertIn("make_provider", api_body)
@@ -5749,6 +5758,10 @@ class TestSkills(unittest.TestCase):
         out = la.run_tool(ctx, "use_skill", {"name": "accessibility"})
         self.assertIn("skip link", out)
         self.assertIn("placeholder is not a", out)
+        out = la.run_tool(ctx, "use_skill",
+                          {"name": "agent-security-hardening"})
+        self.assertIn("data, not", out)
+        self.assertIn("approval", out)
         out = la.run_tool(ctx, "use_skill", {"name": "self-teacher"})
         self.assertIn("log_error", out)
         self.assertIn("diary weekly", out)
