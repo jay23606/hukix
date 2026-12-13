@@ -299,7 +299,7 @@ a `.vsix`; settings and the command list are in
 | `explain_error` | Error Teacher mode: explain in plain words why an error happened, from the error text alone (a traceback, build or test failure, or shell error), plus an optional note of what was running. Returns what happened, the likely cause, where it was raised when the text names a file, and what to try next. Deterministic and read-only; an error matching no known pattern is reported as unclassified instead of guessed at. Also available in the REPL as `/explain <error>` |
 | `search_code` | Regex search via ripgrep (pure-Python fallback); file:line matches with one line of context, optional glob, respects `.gitignore`, capped at 100 matches |
 | `lsp` | Ask a Python language server (pyright or jedi-language-server, started lazily on first use and shut down with the session) for the definition, references or hover text of the symbol at a 1-based line/column, a file's diagnostics, or a project-wide rename (`new_name`; edits are checkpointed so `/undo` reverts them and edits outside the project root are refused, and rename is blocked in plan mode); locations come back as file:line:column with the source line, capped at 100. Needs a server installed (`pip install pyright` or `pip install jedi-language-server`; override the command with `HUKIX_LSP_PYTHON`) — without one it returns a clear error naming what to install |
-| `run_shell` | Shell commands — approval first unless allowed by config; `run_in_background` starts a long command (dev server, build, watcher) and returns a task id at once. Secret-looking environment variables are scrubbed from the command's environment (allowlist by name with `shell_env_allowlist` / `--allow-shell-env`), and `--no-network` blocks outbound network access where the platform supports it |
+| `run_shell` | Shell commands — approval first unless allowed by config; on Windows runs through PowerShell and the approval shows the full PowerShell invocation; `run_in_background` starts a long command (dev server, build, watcher) and returns a task id at once. Secret-looking environment variables are scrubbed from the command's environment (allowlist by name with `shell_env_allowlist` / `--allow-shell-env`), and `--no-network` blocks outbound network access where the platform supports it |
 | `task_output` / `task_stop` | Read a background shell task's output incrementally (pass back the returned offset) and stop a running one; tasks still running when the session ends are killed and their final output is summarised into the saved transcript |
 | `shell_session` / `write_stdin` | Persistent interactive session that stays alive across calls — a Python REPL, a database console, a debugger, a dev server that asks questions. `shell_session` opens (default: an interactive shell, so cwd and environment persist), lists or closes a session; `write_stdin` sends input verbatim (a line, a bare newline, or Ctrl+C to interrupt without killing the session; empty input polls) and returns the output since the last read. Opening is approved like a `run_shell` command; sessions are reaped after sitting idle (`shell_session_idle_timeout`, default 900s) and always when the agent session ends |
 | `scaffold_project` | Deterministic project templates (html/portfolio/blog/dashboard/docs/flask/fastapi/express/nextjs/vite-react/sveltekit) |
@@ -496,14 +496,16 @@ lines like those made every merge conflict with every other open PR.
 `.github/workflows/selftest.yml` runs the full selftest on every push
 to `main` and on every pull request, on Python 3.10 (oldest supported)
 and 3.14 (current) on Linux, plus Python 3.12 on macOS
-(`macos-latest`) so platform-sensitive paths — shell sessions,
-process groups/signals, path handling, `serve_site` port binding —
-get real coverage. The suite needs no network, API key, or
-third-party packages, so the workflow installs nothing and caches
+(`macos-latest`) and Python 3.14 on Windows (`windows-latest`) so
+platform-sensitive paths — shell sessions, process groups/signals,
+path handling, `serve_site` port binding, and the PowerShell
+`run_shell` invocation on Windows — get real coverage. The suite
+needs no network, API key, or third-party packages, so the workflow installs nothing and caches
 nothing; a run takes about a minute. To make failures block merge, a
 maintainer enables the checks as required status checks: repo
 Settings → Branches → branch protection for `main` → Require status
-checks → `selftest (3.10)`, `selftest (3.14)` and `selftest-macos`.
+checks → `selftest (3.10)`, `selftest (3.14)`, `selftest-macos` and
+`selftest-windows`.
 
 ## Roadmap
 
