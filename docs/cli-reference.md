@@ -177,6 +177,7 @@ session itself.
 |---------|--------|
 | `/help` | List all REPL commands with one-line descriptions. |
 | `/doctor` | Run the setup checkup (same checks as `hukix doctor` below). |
+| `/explain <error>` | Error Teacher mode: explain why the given error text happened (what happened, why, where it was raised when named, what to try next). Deterministic pattern matching with no model call; unrecognised errors are reported as unclassified, never guessed at. The same explanation is available to the agent as the `explain_error` tool. |
 | `/mcp` | List MCP servers (from `.mcp.json` and `.hukix.json`, merged) with their connection status — connected servers show tool, resource and prompt counts. |
 | `/clear` | Forget the conversation (memory file and skills re-applied). |
 | `/model [name]` | Show the current model (with a local preset — `ollama`, `lmstudio`, `llamacpp`, `vllm` — also list the models the runtime reports from `GET /models`), or switch to a named model. |
@@ -252,6 +253,18 @@ or fonts with no Unicode mapping produce an error that names the
 limitation, never undecoded bytes presented as text. It is
 read-only, so it stays available in plan mode and to the read-only
 sub-agent roles.
+
+The `explain_error` tool is Error Teacher mode: pass an error text
+(traceback, build or test failure, shell error) plus optional
+`context` (what was running), and it returns a plain-words
+explanation in teaching order: what happened, why, where it was
+raised when the text names a file, and what to try next. It is
+deterministic pattern matching over the text only, read-only, and
+works in plan mode and for the read-only sub-agent roles; secrets
+are redacted before display. An error matching no known pattern is
+reported as unclassified with its strongest signal line, never
+given an invented cause. `/explain <error>` in the REPL runs the
+same explanation without a model call.
 
 ## Configuration file (`.hukix.json`)
 
