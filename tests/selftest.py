@@ -6326,10 +6326,11 @@ class TestSkills(unittest.TestCase):
         self.assertIn("self-teacher", skills)
         self.assertIn("api-connector-builder", skills)
         self.assertIn("agent-self-evaluation", skills)
+        self.assertIn("detail-team-process", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
                      "accessibility", "agent-security-hardening",
                      "self-teacher", "api-connector-builder",
-                     "agent-self-evaluation"):
+                     "agent-self-evaluation", "detail-team-process"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -6373,6 +6374,13 @@ class TestSkills(unittest.TestCase):
         ase_body = skills["agent-self-evaluation"]["body"]
         self.assertIn("Agent Self-Evaluation", ase_body)
         self.assertIn("references/evaluation-criteria.md", ase_body)
+        dtp_body = skills["detail-team-process"]["body"]
+        self.assertIn("### 1. Standup facilitation", dtp_body)
+        self.assertIn("### 25. Prioritisation", dtp_body)
+        self.assertIn("### 50. Team working agreements", dtp_body)
+        self.assertEqual(dtp_body.count("\n### "), 50)
+        self.assertIn("loophalt_scan", dtp_body)
+        self.assertLessEqual(len(dtp_body), 16000)
 
     def test_shipped_api_connector_builder_is_hukix_native(self):
         # Adapted from ECC (fixes #406): the shipped skill must name
@@ -6414,6 +6422,10 @@ class TestSkills(unittest.TestCase):
         self.assertIn("make_provider", out)
         out = la.run_tool(ctx, "use_skill", {"name": "agent-self-evaluation"})
         self.assertIn("references/evaluation-criteria.md", out)
+        out = la.run_tool(ctx, "use_skill",
+                          {"name": "detail-team-process"})
+        self.assertIn("### 1. Standup facilitation", out)
+        self.assertIn("### 50. Team working agreements", out)
 
     def test_agent_self_evaluation_skill_files(self):
         # The adapted ECC agent-self-evaluation skill ships with its
