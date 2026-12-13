@@ -223,7 +223,10 @@ session itself.
 
 ## Tools
 
-Most tools are described in the README's Tools table. The `lsp` tool
+Most tools are described in the README's Tools table. `transcribe_audio`
+turns an audio or video file into text with a local `whisper` engine
+(optional `out` writes the transcript; it needs no network and is refused
+in plan mode like `make_audio`). The `lsp` tool
 asks a Python language server about a Python file: `definition` and
 `references` take a `path` plus a 1-based `line`/`character` and
 return `file:line:column` locations with the source line (capped at
