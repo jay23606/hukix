@@ -5995,9 +5995,11 @@ class TestSkills(unittest.TestCase):
         self.assertIn("agent-security-hardening", skills)
         self.assertIn("self-teacher", skills)
         self.assertIn("api-connector-builder", skills)
+        self.assertIn("agent-self-evaluation", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
                      "accessibility", "agent-security-hardening",
-                     "self-teacher", "api-connector-builder"):
+                     "self-teacher", "api-connector-builder",
+                     "agent-self-evaluation"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -6038,6 +6040,9 @@ class TestSkills(unittest.TestCase):
         api_body = skills["api-connector-builder"]["body"]
         self.assertIn("make_provider", api_body)
         self.assertLessEqual(len(api_body), 16000)
+        ase_body = skills["agent-self-evaluation"]["body"]
+        self.assertIn("Agent Self-Evaluation", ase_body)
+        self.assertIn("references/evaluation-criteria.md", ase_body)
 
     def test_shipped_api_connector_builder_is_hukix_native(self):
         # Adapted from ECC (fixes #406): the shipped skill must name
@@ -6077,6 +6082,31 @@ class TestSkills(unittest.TestCase):
         out = la.run_tool(ctx, "use_skill",
                           {"name": "api-connector-builder"})
         self.assertIn("make_provider", out)
+        out = la.run_tool(ctx, "use_skill", {"name": "agent-self-evaluation"})
+        self.assertIn("references/evaluation-criteria.md", out)
+
+    def test_agent_self_evaluation_skill_files(self):
+        # The adapted ECC agent-self-evaluation skill ships with its
+        # supporting files; check they are present and the evaluator
+        # script runs.
+        root = REPO_ROOT / ".hukix" / "skills" / "agent-self-evaluation"
+        for rel in ("SKILL.md", "references/evaluation-criteria.md",
+                     "references/hook-integration.md",
+                     "templates/evaluation-report.md",
+                     "examples/high-score-example.md",
+                     "examples/low-score-example.md",
+                     "scripts/evaluate.py"):
+            self.assertTrue((root / rel).is_file(), rel)
+        hook_text = (root / "references" / "hook-integration.md").read_text(
+            encoding="utf-8")
+        self.assertIn(".hukix.json", hook_text)
+        self.assertIn('"hooks"', hook_text)
+        proc = subprocess.run(
+            [sys.executable, str(root / "scripts" / "evaluate.py"), "--help"],
+            capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("5-axis rubric", proc.stdout)
+
     def test_guide_exists_and_matches_examples(self):
         guide = REPO_ROOT / "docs" / "writing-skills.md"
         self.assertTrue(guide.is_file())
@@ -6084,6 +6114,7 @@ class TestSkills(unittest.TestCase):
         lowered = text.lower()
         for needle in ("release-notes", "test-writing", "backend-patterns",
                        "change-impact", "api-connector-builder",
+                       "agent-self-evaluation",
                        "frontmatter",
                        "slash command", "common mistakes", "16,000"):
             self.assertIn(needle, lowered, needle)
