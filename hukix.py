@@ -12722,7 +12722,7 @@ class OpenAIProvider:
         """A provider of the same kind talking to another model (issue #12).
 
         Keeps the endpoint, the preset name (moonshot, groq, openrouter,
-        mistral, deepseek, cerebras, iteracompute, or a local runtime) and the local context budget, so a
+        mistral, deepseek, cerebras, fireworks, iteracompute, or a local runtime) and the local context budget, so a
         cheap-model clone behaves exactly like the original except for
         the model id. The original provider is untouched.
         """
@@ -13500,6 +13500,23 @@ def _make_provider(provider_name=None, model=None):
         prov = OpenAIProvider(key, model or _model_env() or "gpt-oss-120b",
                               "https://api.cerebras.ai/v1")
         prov.name = "cerebras"
+        return prov
+    if provider_name == "fireworks":
+        # Fireworks AI — an OpenAI-compatible API on its own host
+        # (issue #468). Opt-in only: like the other hosted presets it
+        # is never auto-detected from FIREWORKS_API_KEY alone. Base
+        # URL per Fireworks' docs (docs.fireworks.ai, "APIs and
+        # SDKs": OpenAI Chat Completions base URL); default model is
+        # the serverless gpt-oss-120b, which advertises tool calling.
+        key = os.environ.get("FIREWORKS_API_KEY")
+        if not key:
+            key = _connector_key("custom.fireworks")
+        if not key:
+            raise ToolError("FIREWORKS_API_KEY is not set")
+        prov = OpenAIProvider(key, model or _model_env()
+                              or "accounts/fireworks/models/gpt-oss-120b",
+                              "https://api.fireworks.ai/inference/v1")
+        prov.name = "fireworks"
         return prov
     if provider_name == "iteracompute":
         # IteraCompute — a pay-as-you-go multi-model gateway with an
@@ -17977,7 +17994,7 @@ def run_review(provider, ctx, base="", post=False, pr_fetcher=None,
 CONFIG_PROVIDERS = {"anthropic", "openai", "openai-compatible", "compatible",
                     "ollama", "lmstudio", "llamacpp", "vllm", "gemini",
                     "moonshot", "groq", "openrouter", "mistral", "deepseek",
-                    "cerebras", "iteracompute"}
+                    "cerebras", "fireworks", "iteracompute"}
 
 
 def _usage_int(value):
@@ -19257,6 +19274,7 @@ PROVIDER_KEY_ENVS = {
     "mistral": ("MISTRAL_API_KEY",),
     "deepseek": ("DEEPSEEK_API_KEY",),
     "cerebras": ("CEREBRAS_API_KEY",),
+    "fireworks": ("FIREWORKS_API_KEY",),
     "iteracompute": ("ITERACOMPUTE_API_KEY",),
     "ollama": (),
     "lmstudio": (),

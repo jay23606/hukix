@@ -75,7 +75,7 @@ a session, bare `/model` lists the models the local runtime reports
 switches to one of them.
 
 Anthropic and OpenAI are only two of the providers — Gemini,
-Moonshot (Kimi), Groq, OpenRouter, Mistral, DeepSeek, Cerebras and IteraCompute are built in too, plus
+Moonshot (Kimi), Groq, OpenRouter, Mistral, DeepSeek, Cerebras, Fireworks and IteraCompute are built in too, plus
 the four local presets above and any OpenAI-compatible endpoint via
 `OPENAI_BASE_URL`. The full
 per-provider setup guides — where to get a key, which env vars each
