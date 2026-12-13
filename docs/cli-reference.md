@@ -274,6 +274,7 @@ rather than failing the session; `hukix config validate` reports
 its errors, and `hukix doctor` fails its Config check on them.
 | `require_prior_read` | boolean | `true` | Require a file to be read before it can be edited. |
 | `pricing` | object mapping `"provider/model"` or `"provider"` to `{input, output, cached_input}` USD rates per 1M tokens | built-in price table | Override the per-model prices used for cost estimates (see Cost estimates below). Rates are non-negative numbers; `cached_input` is optional and defaults to the `input` rate. |
+| `diff_summary` | boolean | `true` | Print a plain-language diff summary after each task that changed files (see Diff summary after each task below). `false` turns it off. |
 
 ## Environment variables
 
@@ -674,6 +675,44 @@ report the same way they are from saved sessions. In the machine-readable
 formats the report path is reported as the `run_report` field
 (`null` when no report was written).
 
+## Diff summary after each task
+
+When a task creates, edits, deletes or renames files, Hukix prints a
+short plain-language summary of what that task changed when the turn
+ends, in the REPL and in plain one-shot runs:
+
+```
+What changed in this task:
+  - created app.py (12 lines added)
+  - modified src/main.py (+3 lines, -1 line)
+  - deleted old.txt (4 lines removed)
+  - renamed a.py to b.py
+Summary: 4 files changed, +15 -5 lines.
+```
+
+The summary is scoped to the one task: each file is reported by its
+net change since the task started, so earlier tasks' changes and
+unrelated dirty files never appear in it. Binary files are reported
+by byte size instead of line counts. The file list caps at 20
+entries (with a pointer to `/diff` for the rest); the totals line
+always covers every changed file. A task that changes nothing
+prints nothing. Set `"diff_summary": false` in `.hukix.json` to turn
+the summary off entirely.
+
+In `--json` and `--output-format stream-json` runs the same text is
+carried in the result object's `diff_summary` field (empty when the
+task changed no files) instead of being printed. In-process it is
+`TurnResult.diff_summary`, mirrored on `ctx.last_turn_diff_summary`.
+
+The summary is built from the same file checkpoints as `/undo`,
+`/rewind` and `/diff`, so it covers changes made through the file
+tools. Edits a shell command made on its own leave no checkpoint and
+do not appear, exactly as with undo and rewind; the summary a
+sub-agent's turn prints is prefixed like its other output, and work
+a worktree-isolated sub-agent did appears in its returned patch
+rather than in the parent task's summary. Run `/diff` for the full
+unified diff of the whole session.
+
 ## Exit codes (one-shot mode)
 
 Exit status is part of the CLI contract: shell scripts and CI must be able
@@ -733,10 +772,13 @@ before producing one). `session_id` is the session name for the run
 (`last` unless `--resume NAME` was given). `usage` is the turn's token
 usage (`input` / `output`), `cost_usd` the estimated cost of the turn
 in USD (0.0 when nothing was spent), `steps` the number of provider
-calls made this turn, and `requeries` how many malformed-call
-requeries were spent. `run_report` is the path of the run report
+calls made this turn, `requeries` how many malformed-call
+requeries were spent, `run_report` the path of the run report
 written for an abnormal ending (see Run reports above), or `null`
-when the run completed normally. In plain (non-JSON) one-shot mode a
+when the run completed normally, and `diff_summary` the plain-language
+summary of the files the task changed (empty when it changed none;
+see Diff summary after each task above). In plain (non-JSON) one-shot
+mode a
 non-completed run's stderr message also names the reason verbatim,
 e.g. `(stop_reason: step_cap)`. Automation run history and log lines
 and detached run records carry the same verbatim `stop_reason`

@@ -145,12 +145,15 @@ class TurnResult(str):
     (one of STOP_REASONS), ``steps`` (provider calls made this turn),
     ``usage`` ({"input", "output", "total"} token totals, plus
     ``cached_input`` when the provider reported cached input tokens)
-    and ``cost_usd`` (estimated spend this turn). ``text`` is the final
-    text as a plain str.
+    and     ``cost_usd`` (estimated spend this turn). ``text`` is the final
+    text as a plain str. ``diff_summary`` (issue #381) is the
+    plain-language summary of the files this turn changed, or ""
+    when it changed none.
     """
 
     def __new__(cls, text="", stop_reason=TURN_COMPLETED, steps=0,
-                usage=None, cost_usd=0.0, proof_receipt=None):
+                usage=None, cost_usd=0.0, proof_receipt=None,
+                diff_summary=""):
         if stop_reason not in STOP_REASONS:
             raise ValueError("unknown stop reason %r (expected one of %s)"
                              % (stop_reason, ", ".join(sorted(STOP_REASONS))))
@@ -167,6 +170,7 @@ class TurnResult(str):
         if usage.get("cached_input"):
             obj.usage["cached_input"] = int(usage["cached_input"])
         obj.cost_usd = float(cost_usd)
+        obj.diff_summary = str(diff_summary or "")
         return obj
 
     @property
@@ -1095,7 +1099,8 @@ class Context:
                  shell_env_allowlist=None, no_network=False,
                  interactive=False, trusted=True, small_model=None,
                  fallback_providers=None,
-                 shell_session_idle_timeout=900, pricing=None):
+                 shell_session_idle_timeout=900, pricing=None,
+                 diff_summary=True):
         self.root = Path(root).resolve()
         self.auto_yes = auto_yes
         self.scanner = scanner  # explicit path to loophalt.py, or None
@@ -1238,6 +1243,14 @@ class Context:
         # a TurnResult, or None before the first turn. agent_turn sets
         # it on every exit path, raising ones included.
         self.last_turn_result = None
+        # Plain-language diff summary after each task (issue #381):
+        # True prints (and records) a short "what changed" summary at
+        # the end of every turn that changed files; False turns it
+        # off. Set from the diff_summary config key.
+        self.diff_summary = bool(diff_summary)
+        # The most recent turn's diff summary ("" when the turn
+        # changed no files, or summaries are off).
+        self.last_turn_diff_summary = ""
         # Headless output hooks (issue #40), wired by main() only:
         # stream_fn receives streamed assistant text chunks (text mode);
         # event_fn receives one dict per turn/tool event and is set
@@ -5308,6 +5321,10 @@ def tool_scaffold_project(ctx, template, name, directory=None):
     for rel, content in sorted(files.items()):
         dest = target / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
+        # Checkpointed like every other file write, so /undo, /diff
+        # and the per-task diff summary (issue #381) see the
+        # scaffolded files as this session's creations.
+        ctx.checkpoint(dest)
         dest.write_text(content.replace("{{NAME}}", name).replace("{{NAME_SLUG}}", _slugify(name)),
                         encoding="utf-8")
         written.append(str(dest.relative_to(ctx.root)))
@@ -7433,6 +7450,7 @@ def _run_child_agent(ctx, task, steps, index=None, agent=None,
                     allow_shell=list(ctx.allow_shell), hooks=dict(ctx.hooks),
                     depth=ctx.depth + 1, provider=child_provider,
                     require_prior_read=ctx.require_prior_read,
+                    diff_summary=getattr(ctx, "diff_summary", True),
                     shell_env_allowlist=list(ctx.shell_env_allowlist),
                     no_network=ctx.no_network,
                     # A worktree child is the same project as its parent,
@@ -12374,6 +12392,16 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
     ``token_budget_warn_threshold`` (a fraction of the budget,
     default 0.8). Both are stored on the context so sub-agents can
     share the remaining tokens.
+
+    Diff summary in plain language (issue #381): when the turn
+    changed files through the file tools, a short what-changed
+    summary (created / modified / deleted / renamed, with line
+    counts) is recorded on the result (``TurnResult.diff_summary``,
+    ``ctx.last_turn_diff_summary`` and ``stats["diff_summary"]``)
+    and printed through ``ctx.print_fn`` on every exit path,
+    provider errors included. A turn that changed nothing records
+    "" and prints nothing. ``ctx.diff_summary`` False (the
+    ``diff_summary`` config key) turns the summary off entirely.
     """
     ctx.provider = provider
     ctx.max_budget_usd = max_budget_usd
@@ -12400,6 +12428,11 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
                   getattr(ctx, "usage_unpriced", 0))
     steps_used = 0
     warned_token_budget = False
+    # File-checkpoint seq at turn start (issue #381): the diff
+    # summary covers only checkpoints recorded after it, the same
+    # boundary the conversation snapshot below records. Captured
+    # here so _record can summarise on the raising paths too.
+    turn_start_file_seq = getattr(ctx, "_file_checkpoint_seq", 0)
 
     def _cumulative_tokens():
         return (getattr(ctx, "usage_input", 0)
@@ -12433,18 +12466,36 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
     def _record(stop_reason, text=""):
         """Record the structured result (issue #57) on ctx and stats."""
         proof = f"proof: stop_reason={stop_reason}, steps={steps_used}"
+        # Issue #381: the plain-language diff summary for this turn.
+        # Computed here so every exit path (raise paths included)
+        # records and prints the same summary; a cosmetic summary
+        # must never fail a turn that otherwise finished, so a
+        # formatting failure degrades to no summary.
+        diff_summary = ""
+        if getattr(ctx, "diff_summary", True):
+            try:
+                diff_summary = format_task_diff_summary(
+                    ctx, since_seq=turn_start_file_seq)
+            except Exception as e:
+                debug_log("diff summary", "failed: %s" % e)
+                diff_summary = ""
         result = TurnResult(text, stop_reason=stop_reason,
                             steps=steps_used,
                             usage=_turn_usage(),
                             cost_usd=round(turn_cost_usd, 4),
-                            proof_receipt=proof)
+                            proof_receipt=proof,
+                            diff_summary=diff_summary)
         ctx.last_turn_outcome = stop_reason
         ctx.last_turn_result = result
+        ctx.last_turn_diff_summary = diff_summary
         if stats is not None:
             stats["stop_reason"] = stop_reason
             stats["steps"] = steps_used
             stats["usage"] = _turn_usage()
             stats["cost_usd"] = round(turn_cost_usd, 4)
+            stats["diff_summary"] = diff_summary
+        if diff_summary:
+            ctx.print_fn(diff_summary)
         return result
 
     try:
@@ -12787,7 +12838,8 @@ CONFIG_KEYS = {"provider", "model", "small_model", "max_steps", "shell_timeout",
                "allow_shell", "hooks", "mcp_servers", "require_prior_read",
                "max_tool_output_chars", "shell_env_allowlist", "no_network",
                "max_budget_usd", "session_token_budget",
-               "token_budget_warn_threshold", "fallback_models", "pricing"}
+               "token_budget_warn_threshold", "fallback_models", "pricing",
+               "diff_summary"}
 
 MEMORY_FILES = ("HUKIX.md", "AGENTS.md", "CLAUDE.md")
 
@@ -15426,7 +15478,7 @@ def _count_diff_lines(diff_lines):
     return added, removed
 
 
-def _session_changes(ctx):
+def _session_changes(ctx, since_seq=0):
     """Collapse the file-checkpoint stack to one entry per changed path.
 
     Returns [{"path": rel, "old": bytes-or-None, "src": move-src-or-None,
@@ -15437,12 +15489,36 @@ def _session_changes(ctx):
     whose current content matches the snapshot (e.g. restored by
     /undo, or created then deleted again) are dropped, so the report
     shows the net session effect.
+
+    With ``since_seq`` set, only checkpoints recorded after that
+    file-checkpoint sequence number count, and the earliest in-scope
+    snapshot per path is the before-state: the net effect of one task
+    rather than the whole session (issue #381). The default keeps the
+    whole-session behaviour /diff has always had.
     """
     root = Path(ctx.root)
+
+    def _rel_to_root(candidate, fallback):
+        # ctx.root is resolved, but a checkpoint may carry an
+        # unresolved spelling of the same path (e.g. macOS temp dirs
+        # under /var, a symlink to /private/var): retry resolved so
+        # the summary shows project-relative paths there too.
+        try:
+            return str(Path(candidate).relative_to(root))
+        except ValueError:
+            pass
+        try:
+            return str(Path(candidate).resolve().relative_to(
+                root.resolve()))
+        except (ValueError, OSError):
+            return fallback
+
     first = {}
     after_move = {}
     order = []
-    for _seq, path, old in ctx.checkpoints:
+    for seq, path, old in ctx.checkpoints:
+        if seq <= since_seq:
+            continue
         if path not in first:
             first[path] = old
             order.append(path)
@@ -15454,15 +15530,9 @@ def _session_changes(ctx):
     for path in order:
         old = first[path]
         p = Path(path)
-        try:
-            rel = str(p.relative_to(root))
-        except ValueError:
-            rel = path
+        rel = _rel_to_root(path, path)
         if isinstance(old, tuple) and len(old) == 2 and old[0] == "__moved_from__":
-            try:
-                src_rel = str(Path(old[1]).relative_to(root))
-            except ValueError:
-                src_rel = old[1]
+            src_rel = _rel_to_root(old[1], old[1])
             before = after_move.get(path)
             current = p.read_bytes() if p.is_file() else None
             if before is not None and current == before:
@@ -15597,6 +15667,139 @@ def format_session_diff(ctx, max_lines=MAX_SESSION_DIFF_LINES):
         out.append("... (output truncated after %d lines; run git diff "
                    "for the rest)" % max_lines if in_repo else
                    "... (output truncated after %d lines)" % max_lines)
+    return "\n".join(out)
+
+
+# --------------------------------------------------------------------------
+# Diff summary in plain language after each task (issue #381)
+#
+# /diff above shows the raw unified diff. After each task the user
+# usually wants the short version first: which files were created,
+# changed, deleted or renamed, and roughly how much changed, in plain
+# words. format_task_diff_summary renders exactly that from the same
+# checkpoint collapse, scoped to the checkpoints one turn recorded
+# (since_seq is the file-checkpoint seq at turn start, the same
+# boundary /rewind uses). Line counts are computed from the checkpoint
+# snapshots with difflib, never from `git diff HEAD`, so changes from
+# before the task or unrelated dirty files cannot leak into a task's
+# summary. Like /undo and /rewind, the summary covers changes made
+# through the file tools; edits a shell command made on its own leave
+# no checkpoint and do not appear.
+# --------------------------------------------------------------------------
+
+MAX_TASK_DIFF_SUMMARY_FILES = 20
+
+
+def _count_text_change(old_lines, new_lines):
+    diff_lines = [line.rstrip("\n") for line in difflib.unified_diff(
+        old_lines, new_lines)]
+    return _count_diff_lines(diff_lines)
+
+
+def format_task_diff_summary(ctx, since_seq=0):
+    """Plain-language summary of the changes since ``since_seq``.
+
+    One line per changed file (created, modified, deleted, renamed,
+    with added/removed line counts, or byte sizes for binary files),
+    a header, and a totals line. The file list is capped at
+    MAX_TASK_DIFF_SUMMARY_FILES entries with a pointer to /diff for
+    the rest; the totals always cover every changed file. Returns ""
+    when nothing changed net of the starting content, so callers can
+    print the result only when there is something to say.
+    """
+    entries = _session_changes(ctx, since_seq=since_seq)
+    if not entries:
+        return ""
+    root = Path(ctx.root)
+
+    def lines_word(n):
+        return "line" if n == 1 else "lines"
+
+    phrases = []
+    total_added = total_removed = 0
+    for entry in entries:
+        rel = entry["path"]
+        old = entry["old"]
+        current = entry["current"]
+        src = entry["src"]
+        old_lines = _decode_text_lines(old)
+        new_lines = _decode_text_lines(current)
+        binary = old_lines is None or new_lines is None
+        # A pure rename moved the content unchanged, and a rename
+        # followed by a delete is reported as just that: neither
+        # contributes line counts to the totals.
+        pure_rename = src is not None and old is None
+        added = removed = 0
+        if not binary and not pure_rename and not (
+                src is not None and current is None):
+            added, removed = _count_text_change(
+                old_lines, new_lines if current is not None else [])
+            total_added += added
+            total_removed += removed
+        count_parts = []
+        if added:
+            count_parts.append("+%d %s" % (added, lines_word(added)))
+        if removed:
+            count_parts.append("-%d %s" % (removed, lines_word(removed)))
+        counts = ("(" + ", ".join(count_parts) + ")") if count_parts else ""
+        if src is not None:
+            if current is None and (root / rel).is_dir():
+                phrases.append("renamed folder %s to %s" % (src, rel))
+            elif current is None:
+                phrases.append("renamed %s to %s, then deleted it"
+                               % (src, rel))
+            elif pure_rename:
+                if binary:
+                    phrases.append("renamed %s to %s (binary file, "
+                                   "%d bytes)" % (src, rel, len(current)))
+                else:
+                    phrases.append("renamed %s to %s" % (src, rel))
+            elif binary:
+                phrases.append("renamed %s to %s; binary file changed "
+                               "(%d bytes -> %d bytes)"
+                               % (src, rel, len(old), len(current)))
+            elif counts:
+                phrases.append("renamed %s to %s %s" % (src, rel, counts))
+            else:
+                phrases.append("renamed %s to %s" % (src, rel))
+        elif binary:
+            if old is None:
+                phrases.append("created %s (new binary file, %d bytes)"
+                               % (rel, len(current)))
+            elif current is None:
+                phrases.append("deleted %s (binary file, %d bytes)"
+                               % (rel, len(old)))
+            else:
+                phrases.append("modified %s (binary file, %d bytes -> "
+                               "%d bytes)" % (rel, len(old), len(current)))
+        elif old is None:
+            if added:
+                phrases.append("created %s (%d %s added)"
+                               % (rel, added, lines_word(added)))
+            else:
+                phrases.append("created %s (empty file)" % rel)
+        elif current is None:
+            if removed:
+                phrases.append("deleted %s (%d %s removed)"
+                               % (rel, removed, lines_word(removed)))
+            else:
+                phrases.append("deleted %s (was empty)" % rel)
+        elif counts:
+            phrases.append("modified %s %s" % (rel, counts))
+        else:
+            phrases.append("modified %s" % rel)
+    out = ["What changed in this task:"]
+    out += ["  - " + phrase
+            for phrase in phrases[:MAX_TASK_DIFF_SUMMARY_FILES]]
+    if len(phrases) > MAX_TASK_DIFF_SUMMARY_FILES:
+        hidden = len(phrases) - MAX_TASK_DIFF_SUMMARY_FILES
+        out.append("  - ... and %d more file%s (run /diff for the full "
+                   "diff)" % (hidden, "" if hidden == 1 else "s"))
+    footer = "Summary: %d file%s changed" % (
+        len(entries), "" if len(entries) == 1 else "s")
+    if total_added or total_removed:
+        footer += ", +%d -%d lines" % (total_added, total_removed)
+    out.append(footer + ".")
     return "\n".join(out)
 
 
@@ -16354,6 +16557,8 @@ def validate_config_data(data, path=".hukix.json"):
     if ("require_prior_read" in data
             and not isinstance(data["require_prior_read"], bool)):
         error("require_prior_read", "a boolean", data["require_prior_read"])
+    if "diff_summary" in data and not isinstance(data["diff_summary"], bool):
+        error("diff_summary", "a boolean", data["diff_summary"])
     if "allow_shell" in data:
         value = data["allow_shell"]
         if not isinstance(value, list) or any(
@@ -19266,6 +19471,7 @@ def main(argv=None):
                   system_prompt=system_prompt,
                   append_system_prompt=append_system_prompt,
                   require_prior_read=cfg.get("require_prior_read", True),
+                  diff_summary=cfg.get("diff_summary", True),
                   max_tool_output_chars=int(
                       cfg.get("max_tool_output_chars")
                       or DEFAULT_MAX_TOOL_OUTPUT_CHARS),
@@ -19602,7 +19808,10 @@ def main(argv=None):
                       else turn_stats.get("steps", 0),
                       "run_report": (str(report_path)
                                      if report_path else None),
-                      "requeries": getattr(ctx, "last_turn_requeries", 0)}
+                      "requeries": getattr(ctx, "last_turn_requeries", 0),
+                      "diff_summary": (
+                          getattr(turn_result, "diff_summary", "")
+                          or turn_stats.get("diff_summary", ""))}
             if output_format == "stream-json":
                 _emit_stream_event(dict({"type": "result"}, **result))
             else:
