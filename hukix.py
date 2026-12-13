@@ -130,6 +130,18 @@ STOP_REASONS = frozenset({
     TURN_TOKEN_LIMIT,
 })
 
+# Run-before-ship gate (issue #349): when enabled (require_run_before_ship
+# in .hukix.json, or --require-run-before-ship), a turn that wrote or
+# edited code may not finish until the generated code has been executed
+# successfully (run_before_ship PASS, or a foreground run_shell exiting
+# 0) after the last change. A would-be final answer is blocked and fed
+# back to the model this many times; after that the turn finishes with
+# a printed warning instead of looping forever.
+RUN_BEFORE_SHIP_MAX_BLOCKS = 2
+RUN_BEFORE_SHIP_PASS = "run-before-ship: PASS"
+# Tools whose successful call means generated code changed this turn.
+SHIP_WRITE_TOOLS = frozenset({"write_file", "edit_file", "scaffold_project"})
+
 
 class TurnResult(str):
     """Structured result of one agent turn (issue #57).
@@ -178,7 +190,7 @@ SYSTEM_PROMPT = """You are Hukix, a coding agent working in the user's project d
 How you work:
 - Use the tools to inspect the project before changing it. Read the relevant files first; never guess at code you have not seen.
 - Make the smallest change that fully solves the task. Match the project's existing style, naming and dependencies. Do not add new dependencies unless the task requires them.
-- After writing or editing code, verify your work: run the project's tests or the relevant command with run_shell when one exists.
+- After writing or editing code, verify your work by executing it before you declare the task done: run run_before_ship (it discovers the project's test/build command, or takes an explicit command) or the project's tests with run_shell. Never claim code works when nothing executed it; if no runnable command exists, say so plainly. When the run-before-ship gate is on, a turn that changed code without a successful run since the last change is blocked from finishing until it runs.
 - Security is part of the job, not an afterthought: after you create or significantly change code, run loophalt_scan on the changed files or the project. Fix every critical/high finding you introduced, then re-scan to prove it is gone. If loophalt_scan is unavailable, say so plainly instead of claiming the code was scanned.
 - SEO is also part of the job whenever you build or change a website: every page ships with a unique <title> and meta description written for the page's real search intent, Open Graph tags, a canonical URL, semantic HTML (one <h1>, ordered headings, alt text on images), and valid structured data (JSON-LD) where it fits. Keep sitemap.xml and robots.txt present and current. Build for speed: no blocking junk, sized images, minimal dependencies. After a web build, run site_check on the generated output the way you run loophalt_scan on code: fix every finding you introduced, then re-check to prove it is gone. When the user asks you to review or improve an existing site's SEO, start with site_info, then check: titles/descriptions, heading structure, internal linking, sitemap/robots, schema, mobile viewport, and page weight — and fix what you find in the code, not just report it.
 - Shell commands need the user's approval unless they started the session with auto-approve on. Prefer read-only commands for inspection.
@@ -719,6 +731,24 @@ TOOL_SPECS = [
         "required": [],
     },
     {
+        "name": "run_before_ship",
+        "description": ("Execute the generated code before declaring the work done (issue #349): "
+                        "run the project's test/build command in path (default the project root) "
+                        "and report PASS or FAIL with its output. With no command argument it uses "
+                        "the run_before_ship_command config key when set, else discovers one: a "
+                        "package.json test/build script, a Makefile test/check target, `go test ./...` "
+                        "for a go.mod, `cargo test` for a Cargo.toml, or Python unittest discovery "
+                        "(tests/ directory, test_*.py files, or main.py). Approved like a run_shell "
+                        "command and blocked in plan mode. Run this after writing code, fix any "
+                        "failure it reports, and re-run it; do not claim the code works until it passes "
+                        "or no runnable command exists."),
+        "properties": {
+            "path": {"type": "string", "description": "Project directory to run in, relative to the project root (default: the root)"},
+            "command": {"type": "string", "description": "Explicit shell command to run instead of discovering one, e.g. 'python3 -m unittest'"},
+        },
+        "required": [],
+    },
+    {
         "name": "git_info",
         "description": ("Read-only git state of the project, without shelling out. "
                         "action 'status' lists the branch (ahead/behind its upstream) and the staged, modified "
@@ -1066,7 +1096,8 @@ class Context:
                  shell_env_allowlist=None, no_network=False,
                  interactive=False, trusted=True, small_model=None,
                  fallback_providers=None,
-                 shell_session_idle_timeout=900):
+                 shell_session_idle_timeout=900,
+                 require_run_before_ship=False, run_before_ship_command=None):
         self.root = Path(root).resolve()
         self.auto_yes = auto_yes
         self.scanner = scanner  # explicit path to loophalt.py, or None
@@ -1195,6 +1226,20 @@ class Context:
         # which leaves agent_turn behaviour exactly as before.
         self.stream_fn = None
         self.event_fn = None
+        # Run-before-ship gate (issue #349): when True, agent_turn blocks
+        # a would-be final answer if code changed this turn and was not
+        # executed successfully since the last change. Off by default so
+        # existing runs are unchanged; opt in per project with the
+        # require_run_before_ship config key or --require-run-before-ship.
+        # run_before_ship_command is the project's explicit ship command
+        # (config key run_before_ship_command) used when the
+        # run_before_ship tool is called without a command.
+        self.require_run_before_ship = bool(require_run_before_ship)
+        self.run_before_ship_command = run_before_ship_command
+        # Set by agent_turn: the gate blocked a completion, or the turn
+        # finished with changed-but-never-executed code anyway.
+        self.last_ship_gate_blocked = False
+        self.last_ship_gate_unverified = False
 
     @staticmethod
     def _registry_key(path):
@@ -6605,6 +6650,122 @@ def tool_loophalt_scan(ctx, path="."):
     return "\n".join(lines)
 
 
+def _discover_ship_command(target):
+    """(command, why) for executing the code in target (issue #349).
+
+    Deterministic, evidence-only discovery, in order: a package.json
+    test/build script (never dev/start, which are long-running
+    servers), a Makefile test/check target, go.mod, Cargo.toml, then
+    Python (unittest discovery under tests/ or test_*.py files, else
+    the main.py entry point). Returns (None, reason) when nothing
+    runnable is found -- callers must say so honestly instead of
+    guessing a command.
+    """
+    target = Path(target)
+    pkg = target / "package.json"
+    if pkg.is_file():
+        try:
+            scripts = json.loads(pkg.read_text(encoding="utf-8")).get("scripts")
+        except (OSError, ValueError, AttributeError):
+            scripts = None
+        if isinstance(scripts, dict):
+            for name in ("test", "build"):
+                if isinstance(scripts.get(name), str) and scripts[name].strip():
+                    return "npm %s" % name, "package.json script %r" % name
+    for makefile in ("Makefile", "makefile"):
+        mk = target / makefile
+        if mk.is_file():
+            try:
+                text = mk.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                text = ""
+            for name in ("test", "check"):
+                if re.search(r"^%s\s*:" % name, text, re.MULTILINE):
+                    return "make %s" % name, "%s target %r" % (makefile, name)
+    if (target / "go.mod").is_file():
+        return "go test ./...", "go.mod"
+    if (target / "Cargo.toml").is_file():
+        return "cargo test", "Cargo.toml"
+    tests_dir = target / "tests"
+    if tests_dir.is_dir() and any(tests_dir.rglob("test_*.py")):
+        return ("%s -m unittest discover -s tests"
+                % shlex.quote(sys.executable)), "Python tests under tests/"
+    if any(target.glob("test_*.py")):
+        return ("%s -m unittest discover -s . -p 'test_*.py'"
+                % shlex.quote(sys.executable)), "test_*.py files"
+    if (target / "main.py").is_file():
+        return ("%s main.py" % shlex.quote(sys.executable)), "main.py entry point"
+    return None, ("no package.json test/build script, Makefile test/check "
+                  "target, go.mod, Cargo.toml, Python tests or main.py found")
+
+
+def tool_run_before_ship(ctx, path=".", command=None):
+    """Execute generated code before declaring done (issue #349).
+
+    Runs the explicit command, else the configured
+    run_before_ship_command, else a discovered one (see
+    _discover_ship_command), in path with the same approval,
+    environment scrubbing, network block and timeout as run_shell.
+    Returns a "run-before-ship: PASS/FAIL (exit N)" report with the
+    command's output; a decline, timeout or missing command is an
+    honest error, never a pass.
+    """
+    target = _resolve(ctx, path)
+    if not target.is_dir():
+        raise ToolError("run_before_ship needs a directory: %s" % path)
+    if command is not None and not isinstance(command, str):
+        raise ToolError("run_before_ship command must be a string")
+    cmd = (command or "").strip()
+    source = "command argument" if cmd else None
+    if not cmd:
+        cmd = str(getattr(ctx, "run_before_ship_command", "") or "").strip()
+        source = "run_before_ship_command config" if cmd else None
+    if not cmd:
+        cmd, why = _discover_ship_command(target)
+        if not cmd:
+            raise ToolError(
+                "run_before_ship: no runnable test/build/entry command "
+                "found in %s (%s). Nothing was executed, so the code is "
+                "NOT verified; pass an explicit command to run_before_ship "
+                "or set run_before_ship_command in .hukix.json" % (path, why))
+        source = why
+    cmd, _allowed, error = _approve_shell_command(ctx, cmd)
+    if cmd is None:
+        return error
+    argv, use_shell = _shell_invocation(ctx, cmd)
+    try:
+        proc = subprocess.run(argv, shell=use_shell, cwd=str(target),
+                              env=_child_env(ctx), capture_output=True,
+                              text=True, timeout=ctx.shell_timeout)
+    except subprocess.TimeoutExpired:
+        raise ToolError("run_before_ship timed out after %ds: %s"
+                        % (ctx.shell_timeout, cmd))
+    out = ((proc.stdout or "") + (proc.stderr or "")).strip() or "(no output)"
+    verdict = "PASS" if proc.returncode == 0 else "FAIL"
+    return _truncate("%s (exit %d)\ncommand: %s (in %s, from %s)\n%s"
+                     % ("run-before-ship: %s" % verdict,
+                        proc.returncode, cmd, path, source, out))
+
+
+def _ship_write_succeeded(name, result):
+    """True when a tool result means generated code changed (issue #349)."""
+    return name in SHIP_WRITE_TOOLS and not result.startswith("error")
+
+
+def _ship_run_succeeded(name, result):
+    """True when a tool result proves code executed cleanly (#349).
+
+    A run_before_ship PASS, or a foreground run_shell exit 0. A failed
+    run, a background task start, a declined command and every other
+    tool (scans and checks are not execution) do not count.
+    """
+    if name == "run_before_ship":
+        return result.startswith(RUN_BEFORE_SHIP_PASS)
+    if name == "run_shell":
+        return result.startswith("exit code 0")
+    return False
+
+
 GIT_INFO_LOG_DEFAULT = 10
 GIT_INFO_LOG_MAX = 50
 
@@ -6975,6 +7136,12 @@ def _run_child_agent(ctx, task, steps, index=None, agent=None,
                     require_prior_read=ctx.require_prior_read,
                     shell_env_allowlist=list(ctx.shell_env_allowlist),
                     no_network=ctx.no_network,
+                    # Issue #349: children share the parent's
+                    # run-before-ship gate and ship command.
+                    require_run_before_ship=getattr(
+                        ctx, "require_run_before_ship", False),
+                    run_before_ship_command=getattr(
+                        ctx, "run_before_ship_command", None),
                     # A worktree child is the same project as its parent,
                     # so it inherits the parent's trust decision (issue
                     # #86) instead of re-prompting for a new directory.
@@ -7618,6 +7785,7 @@ TOOL_FUNCS = {
     "todo_write": tool_todo_write,
     "ask_user": tool_ask_user,
     "loophalt_scan": tool_loophalt_scan,
+    "run_before_ship": tool_run_before_ship,
     "git_info": tool_git_info,
     "spawn_agent": tool_spawn_agent,
     "spawn_agents": tool_spawn_agents,
@@ -7630,7 +7798,7 @@ TOOL_FUNCS = {
 }
 
 WRITE_TOOLS = {"write_file", "edit_file", "delete_file", "move_file", "remember",
-               "run_shell", "shell_session", "write_stdin",
+               "run_shell", "shell_session", "write_stdin", "run_before_ship",
                "scaffold_project", "make_audio", "make_video", "make_automation",
                "remove_automation", "repo_wiki"}
 
@@ -11787,7 +11955,8 @@ def _emit_event(ctx, event):
 def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
                stats=None, max_budget_usd=None, session_token_budget=None,
                token_budget_warn_threshold=(
-                   DEFAULT_TOKEN_BUDGET_WARN_THRESHOLD)):
+                   DEFAULT_TOKEN_BUDGET_WARN_THRESHOLD),
+               require_run_before_ship=None):
     """Run one user turn (possibly many model/tool steps).
 
     Returns a TurnResult: the final text as a string, carrying the
@@ -11826,6 +11995,18 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
     ``token_budget_warn_threshold`` (a fraction of the budget,
     default 0.8). Both are stored on the context so sub-agents can
     share the remaining tokens.
+
+    ``require_run_before_ship`` (issue #349) is the run-before-ship
+    gate: when on (the argument, else ``ctx.require_run_before_ship``,
+    default off), a turn that wrote/edited/scaffolded code and has not
+    executed it successfully since the last change (a run_before_ship
+    PASS or a foreground run_shell exit 0) cannot finish — the would-be
+    final answer is held, a gate message telling the model to run the
+    code is appended, and the loop continues, up to
+    RUN_BEFORE_SHIP_MAX_BLOCKS blocks. After that the turn finishes
+    with a printed warning and ``ctx.last_ship_gate_unverified`` set,
+    instead of looping forever. ``ctx.last_ship_gate_blocked`` records
+    that the gate fired at least once this turn.
     """
     ctx.provider = provider
     ctx.max_budget_usd = max_budget_usd
@@ -11833,6 +12014,16 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
     ctx.token_budget_warn_threshold = token_budget_warn_threshold
     ctx.last_turn_outcome = TURN_COMPLETED
     ctx.last_turn_requeries = 0
+    # Issue #349: run-before-ship gate state for this turn (see the
+    # docstring). None inherits the context setting, as with the caps.
+    if require_run_before_ship is None:
+        require_run_before_ship = bool(
+            getattr(ctx, "require_run_before_ship", False))
+    ctx.require_run_before_ship = bool(require_run_before_ship)
+    ctx.last_ship_gate_blocked = False
+    ctx.last_ship_gate_unverified = False
+    ship_dirty = False  # code changed since the last successful run
+    ship_blocks = 0
     final_text = ""
     usage_in = usage_out = usage_cached = 0
     turn_cost_usd = 0.0
@@ -12062,6 +12253,45 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
                     ctx.print_fn(strip_untrusted_markers(resp["text"]))
                 final_text = resp["text"]
             if not resp["tool_calls"]:
+                # Issue #349: the run-before-ship gate. Hold the final
+                # answer while code changed this turn has not been
+                # executed successfully since the last change: tell the
+                # model through the conversation (not the user) and ask
+                # again. Bounded, so a model that never runs anything
+                # still finishes -- with a warning, not silently.
+                if require_run_before_ship and ship_dirty:
+                    if ship_blocks < RUN_BEFORE_SHIP_MAX_BLOCKS:
+                        ship_blocks += 1
+                        ctx.last_ship_gate_blocked = True
+                        ctx.print_fn(
+                            "(run-before-ship gate: code changed this turn "
+                            "but was not executed successfully since the "
+                            "last change — blocking completion (%d/%d); "
+                            "run run_before_ship or a test/build command, "
+                            "fix any failure, then finish)"
+                            % (ship_blocks, RUN_BEFORE_SHIP_MAX_BLOCKS))
+                        messages.append({
+                            "role": "user",
+                            "content": (
+                                "[run-before-ship gate] You changed code "
+                                "this turn but have not executed it "
+                                "successfully since the last change, so "
+                                "you cannot declare the work done yet. "
+                                "Call run_before_ship (pass a path or an "
+                                "explicit command when discovery does not "
+                                "fit) or run_shell with the project's "
+                                "test/build command. If the run fails, "
+                                "fix the code and run it again. Only "
+                                "finish once a run has passed, or say "
+                                "plainly in your summary that no runnable "
+                                "command exists and the code is unverified.")})
+                        continue
+                    ctx.last_ship_gate_unverified = True
+                    ctx.print_fn(
+                        "(run-before-ship gate: finishing without a "
+                        "successful run of the generated code (%d blocked "
+                        "attempt(s)) -- treat the result as unverified)"
+                        % ship_blocks)
                 break
             malformed = []
             for tc in resp["tool_calls"]:
@@ -12085,6 +12315,13 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
                     result = run_tool(ctx, tc["name"], tc["args"])
                     result = _redact_secrets(result, _provider_keys)
                     result = _bound_tool_output(ctx, tc["name"], result)
+                    # Issue #349: track the gate within this turn, in
+                    # call order -- a change marks the code dirty, a
+                    # successful execution since clears it.
+                    if _ship_write_succeeded(tc["name"], result):
+                        ship_dirty = True
+                    elif _ship_run_succeeded(tc["name"], result):
+                        ship_dirty = False
                 _emit_event(ctx, {"type": "tool_result", "name": tc["name"],
                                   "id": tc["id"], "content": result})
                 tool_msg = {"role": "tool", "tool_call_id": tc["id"],
@@ -12180,7 +12417,8 @@ CONFIG_KEYS = {"provider", "model", "small_model", "max_steps", "shell_timeout",
                "allow_shell", "hooks", "mcp_servers", "require_prior_read",
                "max_tool_output_chars", "shell_env_allowlist", "no_network",
                "max_budget_usd", "session_token_budget",
-               "token_budget_warn_threshold", "fallback_models"}
+               "token_budget_warn_threshold", "fallback_models",
+               "require_run_before_ship", "run_before_ship_command"}
 
 MEMORY_FILES = ("HUKIX.md", "AGENTS.md", "CLAUDE.md")
 
@@ -15152,6 +15390,14 @@ def validate_config_data(data, path=".hukix.json"):
                   "an array of environment variable names", value)
     if "no_network" in data and not isinstance(data["no_network"], bool):
         error("no_network", "a boolean", data["no_network"])
+    if ("require_run_before_ship" in data
+            and not isinstance(data["require_run_before_ship"], bool)):
+        error("require_run_before_ship", "a boolean",
+              data["require_run_before_ship"])
+    if "run_before_ship_command" in data:
+        value = data["run_before_ship_command"]
+        if not isinstance(value, str) or not value.strip():
+            error("run_before_ship_command", "a non-empty string", value)
     if "hooks" in data:
         value = data["hooks"]
         if not isinstance(value, dict):
@@ -16918,6 +17164,8 @@ def _build_main_parser():
                     help="hard cap on cumulative session input+output tokens: the run stops cleanly with outcome token_limit (exit 3) when usage reaches it, warning first at the warn threshold; same effect as session_token_budget in .hukix.json")
     ap.add_argument("--token-budget-warn-threshold", type=float, default=None, metavar="F",
                     help="fraction of the session token budget (greater than 0, less than 1; default 0.8) at which to warn; same effect as token_budget_warn_threshold in .hukix.json")
+    ap.add_argument("--require-run-before-ship", action="store_true", default=None,
+                    help="run-before-ship gate (issue #349): a turn that changed code may not finish until the generated code runs successfully (run_before_ship PASS or a test/build run_shell exit 0) after the last change; same effect as require_run_before_ship: true in .hukix.json. The ship command itself comes from run_before_ship_command, a --run_before_ship command argument, or discovery")
     ap.add_argument("--shell-timeout", type=int, default=None, help="shell command timeout in seconds (default 300)")
     ap.add_argument("--scanner", default=None, help="path to loophalt.py (or set LOOPHALT_SCANNER)")
     sp_group = ap.add_mutually_exclusive_group()
@@ -17507,6 +17755,11 @@ def execute_detached_run(ctx, provider, record):
         if not trusted:
             cfg = apply_untrusted_config(cfg)
         ctx.trusted = trusted
+        # Issue #349: a detached run honours the project's
+        # run-before-ship gate from its config (no flag reaches here).
+        ctx.require_run_before_ship = bool(
+            cfg.get("require_run_before_ship", False))
+        ctx.run_before_ship_command = cfg.get("run_before_ship_command")
         ctx.skills = load_skills(ctx.root, include_project=trusted)
         load_commands(ctx.root, include_project=trusted)
         ctx.agents = load_agents(ctx.root, include_project=trusted)
@@ -17971,6 +18224,14 @@ def main(argv=None):
                       cfg.get("shell_env_allowlist") or [])
                   + list(ns.allow_shell_env),
                   no_network=bool(ns.no_network or cfg.get("no_network")),
+                  # Issue #349: --require-run-before-ship beats the
+                  # require_run_before_ship config key; the ship
+                  # command comes from run_before_ship_command.
+                  require_run_before_ship=bool(
+                      ns.require_run_before_ship
+                      if ns.require_run_before_ship is not None
+                      else cfg.get("require_run_before_ship", False)),
+                  run_before_ship_command=cfg.get("run_before_ship_command"),
                   # Cheap model for compaction and sub-agents (issue #12):
                   # --small-model beats HUKIX_SMALL_MODEL, which beats
                   # the small_model config key; unset means the main
