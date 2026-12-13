@@ -5491,6 +5491,125 @@ class TestReview(unittest.TestCase):
         finally:
             shutil.rmtree(plain, ignore_errors=True)
 
+    def _chat_stub(self, seen, reply="VERDICT: looks good to me: tiny change."):
+        class Stub:
+            name = "stub"
+            model = "m"
+
+            def chat(self, system, messages):
+                seen["calls"] = seen.get("calls", 0) + 1
+                seen["system"] = system
+                seen["prompt"] = messages[-1]["content"]
+                return {"text": reply, "tool_calls": [],
+                        "usage": {"input": 0, "output": 0}}
+
+        return Stub()
+
+    def test_friendly_review_prompts_and_returns_text(self):
+        # Issue #418: /friendly-review reviews the local diff kindly,
+        # in one direct chat (no tools, no edits, no checkpoint).
+        seen = {}
+        ctx = la.Context(self.tmp, print_fn=lambda s: None)
+        out = la.run_friendly_review(self._chat_stub(seen), ctx)
+        self.assertEqual(out, "VERDICT: looks good to me: tiny change.")
+        self.assertEqual(seen["calls"], 1)
+        self.assertIs(seen["system"], la.FRIENDLY_REVIEW_SYSTEM)
+        self.assertIn("friendly review", seen["system"].lower())
+        self.assertIn("Give a friendly review of this local change.",
+                      seen["prompt"])
+        self.assertIn("Changed files: app.py", seen["prompt"])
+        self.assertIn("+x = 2", seen["prompt"])
+        self.assertIn("Untracked files (not in the diff): new.py",
+                      seen["prompt"])
+        self.assertFalse(ctx.plan_mode)          # untouched by the review
+        self.assertEqual(ctx.conversation_checkpoints, [])
+        # Nothing was edited.
+        self.assertEqual(Path(self.tmp, "app.py").read_text(),
+                         "x = 2\n")
+
+    def test_friendly_review_rejects_pr_targets_without_model_call(self):
+        # /friendly-review is local-only (and never shadows a user's own
+        # custom /review command): a PR number or URL is refused before
+        # any model call, pointing at the CLI --review PR path.
+        seen = {}
+        ctx = la.Context(self.tmp, print_fn=lambda s: None)
+        stub = self._chat_stub(seen)
+        for target in ("123",
+                       "https://github.com/loophalt/hukix/pull/123"):
+            with self.subTest(target=target):
+                with self.assertRaises(la.ToolError) as raised:
+                    la.run_friendly_review(stub, ctx, target)
+                self.assertIn("local changes only", str(raised.exception))
+                self.assertIn("hukix --review", str(raised.exception))
+        self.assertNotIn("calls", seen)
+
+    def test_friendly_review_nothing_to_review(self):
+        subprocess.run(["git", "-C", self.tmp, "add", "."], check=True,
+                       env=self.env)
+        subprocess.run(["git", "-C", self.tmp, "commit", "-qm", "wip"],
+                       check=True, env=self.env)
+        seen = {}
+        ctx = la.Context(self.tmp, print_fn=lambda s: None)
+        out = la.run_friendly_review(self._chat_stub(seen), ctx)
+        self.assertIn("Nothing to review yet", out)
+        self.assertIn("/friendly-review main", out)
+        self.assertNotIn("calls", seen)  # no model call on a clean tree
+
+    def test_friendly_review_base_ref_reviews_committed_range(self):
+        # /friendly-review <base> reviews base...HEAD, so a committed
+        # change on a clean tree is reviewed with nothing uncommitted.
+        subprocess.run(["git", "-C", self.tmp, "branch", "basepoint"],
+                       check=True, env=self.env)
+        subprocess.run(["git", "-C", self.tmp, "add", "."], check=True,
+                       env=self.env)
+        subprocess.run(["git", "-C", self.tmp, "commit", "-qm", "wip"],
+                       check=True, env=self.env)
+        seen = {}
+        ctx = la.Context(self.tmp, print_fn=lambda s: None)
+        out = la.run_friendly_review(self._chat_stub(seen), ctx, "basepoint")
+        self.assertEqual(out, "VERDICT: looks good to me: tiny change.")
+        self.assertIn("+x = 2", seen["prompt"])
+        self.assertIn("+y = 3", seen["prompt"])
+        self.assertIn("Changed files: app.py, new.py", seen["prompt"])
+        self.assertNotIn("Untracked files", seen["prompt"])
+
+    def test_repl_review_command_prints_review_and_errors_cleanly(self):
+        # The REPL form: prints the review, stays in the session, and
+        # reports bad arguments as errors instead of raising.
+        seen = {}
+        ctx = la.Context(self.tmp, print_fn=lambda s: None)
+        session = la.ReplSession(self._chat_stub(seen), ctx, [], {}, {},
+                                 max_steps=40)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertTrue(
+                la.handle_repl_command("/friendly-review", session))
+        self.assertIn("VERDICT: looks good to me: tiny change.",
+                      buf.getvalue())
+        self.assertEqual(seen["calls"], 1)
+        self.assertEqual(ctx.conversation_checkpoints, [])
+        # A PR target is a clean error, and the model is not called again.
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertTrue(
+                la.handle_repl_command("/friendly-review 123", session))
+        self.assertIn("error:", buf.getvalue())
+        self.assertIn("local changes only", buf.getvalue())
+        self.assertEqual(seen["calls"], 1)
+        # More than one argument is a usage error, also without a call.
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertTrue(la.handle_repl_command(
+                "/friendly-review main extra", session))
+        self.assertIn("error: /friendly-review takes at most one argument",
+                      buf.getvalue())
+        self.assertEqual(seen["calls"], 1)
+        # /help lists the command.
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertTrue(la.handle_repl_command("/help", session))
+        self.assertIn("/friendly-review [base]", buf.getvalue())
+
 
 class _FakeGithubResponse:
     """Minimal urlopen response: status + body, usable as a context manager."""
