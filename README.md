@@ -135,7 +135,8 @@ save the output as `_hukix` in a directory on `$fpath` and run
 
 Inside a session: `/help` lists every command with a one-line
 description — `/doctor` (setup checkup), `/plan`,
-`/scan`, `/health` (Living Code health report), `/undo` (checkpoint rollback),
+`/scan`, `/health` (Living Code health report), `/undo` / `/undo-task`
+(checkpoint rollback of the last file change, or of the whole last task),
 `/save` / `/resume`, `/sessions` (list saved sessions with message
 count and model) and `/sessions search <query>` (full-text search over
 saved sessions), `/compact`, `/skills`, `/agents`, `/exit`. `/model` shows
@@ -219,6 +220,13 @@ but ignored by the checker, and `hukix doctor` re-checks the
 prompt, and `--append-system-prompt` / `--append-system-prompt-file`
 append extra instructions; the effective prompt is always composed in
 the order base, project memory, skills catalogue, sub-agents catalogue, appended text.
+The agent also keeps an error diary (`.hukix/error-diary.md`): failed
+tool calls are recorded automatically, and the `log_error` tool adds
+the lesson learned from fixing a failure. `/diary` lists it,
+`hukix diary weekly` reviews the past seven days and promotes
+recurring lessons into auto-memory, and `/diary weekly` does the
+same inside a session — run it weekly (cron works) so the agent
+improves instead of repeating the same mistakes.
 Set `HUKIX_DEBUG=1` to print the effective system prompt to stderr
 at startup and after `/clear`, for reproducibility. For a full trace,
 `--debug-file <path>` appends timestamped logs (provider
@@ -259,6 +267,7 @@ a `.vsix`; settings and the command list are in
 | `read_file` / `read_many_files` / `view_image` / `write_file` / `edit_file` / `delete_file` / `move_file` | File work, confined to the project root; deletes and moves are undoable. `read_file` renders a Jupyter notebook (`.ipynb`) cell by cell, summarising cell outputs instead of dumping them. `read_many_files` reads several files (each optionally a line range) in one call, with a per-file error section for missing or unreadable files. `view_image` shows a local image (png/jpg/gif/webp) to the model for visual verification of a site it built |
 | `read_pdf` | Extract the text of a local PDF page by page with the standard library only (Flate, ASCII85 and ASCIIHex streams, object streams, `ToUnicode` CMaps), confined to the project root like `read_file`; at most 50 pages per call, with `start_page`/`end_page` for a range. Encrypted PDFs, scanned images and fonts without a Unicode mapping get an error that says so instead of garbled text |
 | `remember` | Save one distilled project fact to auto-memory (`.hukix/memory.md`, plain Markdown) so later sessions load it into context; secret-looking facts are refused, and `/memory` lists facts with their origin |
+| `log_error` | Record a failure and the lesson learned from fixing it in the error diary (`.hukix/error-diary.md`); failed tool calls are also recorded automatically, and `hukix diary weekly` promotes recurring lessons into auto-memory so later sessions start with them loaded |
 | `list_files` / `grep` | Project navigation and regex search; `list_files` takes an optional glob pattern (e.g. `src/**/*.py`) and respects `.gitignore` unless `include_ignored` is set |
 | `repo_digest` | Pack a directory into one prompt-ready text digest: summary (files, bytes, estimated tokens), directory tree, then delimited file contents. Respects `.gitignore`, skips binary and secret-looking files (`.env`, `*.pem`, `*.key`) by name, and stops at a `max_chars` budget naming the files left out. Optional glob `pattern` |
 | `repo_diagram` | Draw a Mermaid architecture diagram from the real import graph (Python `ast`, JS/TS import/require scan), grouped by top-level directory, capped at `max_components` components (default 34). Every node links to a real file/directory path, validated before rendering; paste the output into any Mermaid renderer unchanged |
@@ -267,7 +276,7 @@ a `.vsix`; settings and the command list are in
 | `setup_manual` | Derive a per-OS setup runbook from the repo's own evidence files only (README, CONTRIBUTING, manifests, Dockerfile, `.env.example`, lockfiles): licence, runtimes with versions, package manager, databases/services, required env var names (never values), ordered setup steps for the current OS, and the repo's documented commands quoted with secrets redacted. Unknowns are stated, never guessed; read-only, writes and runs nothing |
 | `code_health` | Living Code health report on demand: scan a directory and list its weak parts strongest first (oversized files, TODO/FIXME/HACK/XXX markers with line numbers, long lines; for Python, long functions, deep nesting, wide parameter lists, bare or pass-only except blocks, unparseable files) plus files of 50+ lines with no matching test file. Deterministic thresholds and points are printed with the report; respects `.gitignore`, scans source suffixes only, counts test files without listing them; read-only |
 | `search_code` | Regex search via ripgrep (pure-Python fallback); file:line matches with one line of context, optional glob, respects `.gitignore`, capped at 100 matches |
-| `lsp` | Ask a Python language server (pyright or jedi-language-server, started lazily on first use and shut down with the session) for the definition or references of the symbol at a 1-based line/column, or a file's diagnostics; locations come back as file:line:column with the source line, capped at 100. Needs a server installed (`pip install pyright` or `pip install jedi-language-server`; override the command with `HUKIX_LSP_PYTHON`) — without one it returns a clear error naming what to install |
+| `lsp` | Ask a Python language server (pyright or jedi-language-server, started lazily on first use and shut down with the session) for the definition, references or hover text of the symbol at a 1-based line/column, a file's diagnostics, or a project-wide rename (`new_name`; edits are checkpointed so `/undo` reverts them and edits outside the project root are refused, and rename is blocked in plan mode); locations come back as file:line:column with the source line, capped at 100. Needs a server installed (`pip install pyright` or `pip install jedi-language-server`; override the command with `HUKIX_LSP_PYTHON`) — without one it returns a clear error naming what to install |
 | `run_shell` | Shell commands — approval first unless allowed by config; `run_in_background` starts a long command (dev server, build, watcher) and returns a task id at once. Secret-looking environment variables are scrubbed from the command's environment (allowlist by name with `shell_env_allowlist` / `--allow-shell-env`), and `--no-network` blocks outbound network access where the platform supports it |
 | `task_output` / `task_stop` | Read a background shell task's output incrementally (pass back the returned offset) and stop a running one; tasks still running when the session ends are killed and their final output is summarised into the saved transcript |
 | `shell_session` / `write_stdin` | Persistent interactive session that stays alive across calls — a Python REPL, a database console, a debugger, a dev server that asks questions. `shell_session` opens (default: an interactive shell, so cwd and environment persist), lists or closes a session; `write_stdin` sends input verbatim (a line, a bare newline, or Ctrl+C to interrupt without killing the session; empty input polls) and returns the output since the last read. Opening is approved like a `run_shell` command; sessions are reaped after sitting idle (`shell_session_idle_timeout`, default 900s) and always when the agent session ends |
@@ -345,8 +354,10 @@ nothing — an automation is never fabricated.
 Sessions auto-save (`last`) and can be named; `hukix sessions search <query>` (or `/sessions search <query>` in
 the REPL) searches message text across saved sessions and prints
 matching names with context snippets and the `--resume` command that
-reopens each one; if a run ends abnormally — step/budget/token cap, loop
-detection, provider outage, crash, malformed-call stop, or Ctrl-C — Hukix also
+reopens each one; `hukix sessions export <name>` (or `/export` in the
+REPL) renders a session as a Markdown transcript with the todo plan
+and images replaced by placeholders; if a run ends abnormally — step/budget/token cap,
+loop detection, provider outage, crash, malformed-call stop, or Ctrl-C — Hukix also
 writes a run report (`~/.hukix/sessions/<name>.run-report.json`) with the
 task, the stop reason, the files changed in the session with a diff
 summary, and the last known todo state, and the next `--resume` /
@@ -358,8 +369,8 @@ one behind; normal completions write no failure report (and clear a
 stale one). Files changed outside the file tools (e.g. by a shell
 command) are not tracked, so they do not appear in the report.
 Writes/edits also snapshot to
-a checkpoint stack (`/undo`); `.hukix.json` configures provider,
-model, shell allowlist prefixes, the shell environment allowlist,
+a checkpoint stack (`/undo`, or `/undo-task` for a whole task);
+`.hukix.json` configures provider, model, shell allowlist prefixes, the shell environment allowlist,
 `no_network`, after-write hooks and lifecycle hooks
 (`PreToolUse` can block a call by exiting 2, `PostToolUse`,
 `UserPromptSubmit`, `Stop`, `SessionStart` — each receives a JSON event
@@ -412,6 +423,12 @@ transcript. The guard's budget follows the provider: 150k tokens for hosted
 models, 24k for the local presets (Ollama, LM Studio, llama.cpp, vLLM).
 If your local model is configured with a larger context, set `HUKIX_CONTEXT_BUDGET`
 to its token count; `HUKIX_DEBUG=1` prints the budget in force.
+Models without native function calling work too: `--text-tool-calls`
+(or `text_tool_calls: true` in `.hukix.json`, or
+`HUKIX_TEXT_TOOL_CALLS=1`) presents the tools in the system prompt
+as a documented text protocol — one fenced `tool_call` JSON block
+per call — and parses calls back from the model's replies, with the
+same capped re-ask when a block cannot be parsed.
 
 ## The family
 
@@ -426,9 +443,9 @@ to its token count; `HUKIX_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 899 tests, no network or API key —
-                                     # a scripted mock provider drives the
-                                     # real loop and tools end to end
+python3 -m unittest tests.selftest   # full selftest, no network or
+                                     # API key — a scripted mock provider
+                                     # drives the real loop end to end
 ```
 
 Task-success evals live in [`evals/`](evals/README.md): five small
@@ -437,6 +454,13 @@ write-a-test, follow-the-spec), each with an instruction, a fixture
 project and a checker that a no-op agent cannot pass.
 `python3 evals/run_evals.py` runs the agent against each task in a temp
 copy and reports pass/fail per task.
+
+### Contributing
+
+Add a changelog fragment `changes/<name>.md` with your PR (see
+`changes/README.md` and `CONTRIBUTING.md`). Do not edit
+`CHANGELOG.md` and do not pin test counts in the README — shared
+lines like those made every merge conflict with every other open PR.
 
 ### Continuous integration
 
