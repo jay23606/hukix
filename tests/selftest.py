@@ -3650,6 +3650,99 @@ class TestSystemPromptFlags(unittest.TestCase):
                         session.system.index("Keep me after clear."))
 
 
+class TestIntent(unittest.TestCase):
+    """INTENT.md support (issue #343, Memory Code v1)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.root = Path(self.tmp)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _ctx(self, **kw):
+        ctx = la.Context(self.tmp, auto_yes=True,
+                         print_fn=lambda *a: None, **kw)
+        ctx.skills = {}
+        return ctx
+
+    def test_missing_intent_is_silent_noop(self):
+        self.assertIsNone(la.find_intent_file(self.tmp))
+        self.assertEqual(la.load_project_intent(self.tmp), (None, ""))
+        self.assertIsNone(la.intent_notice(self.tmp))
+        self.assertEqual(la.build_system_prompt(self._ctx()),
+                         la.SYSTEM_PROMPT)
+
+    def test_root_intent_loads_into_system_context(self):
+        (self.root / "INTENT.md").write_text(
+            "# Intent\n\nNever break the plugin API.\n",
+            encoding="utf-8")
+        label, text = la.load_project_intent(self.tmp)
+        self.assertEqual(label, "INTENT.md")
+        self.assertIn("Never break the plugin API.", text)
+        system = la.build_system_prompt(self._ctx())
+        # Root INTENT.md loads once, with project memory (#346).
+        self.assertEqual(system.count("Never break the plugin API."), 1)
+        notice = la.intent_notice(self.tmp)
+        self.assertIn("INTENT.md loaded", notice)
+        self.assertNotIn("\n", notice)
+
+    def test_dot_hukix_intent_loads_and_root_wins(self):
+        dot = self.root / ".hukix"
+        dot.mkdir()
+        (dot / "INTENT.md").write_text("Nested intent.\n",
+                                       encoding="utf-8")
+        label, text = la.load_project_intent(self.tmp)
+        self.assertEqual(label, os.path.join(".hukix", "INTENT.md"))
+        self.assertIn("Nested intent.", text)
+        system = la.build_system_prompt(self._ctx())
+        self.assertIn("Project intent", system)
+        self.assertIn("Nested intent.", system)
+        (self.root / "INTENT.md").write_text("Root intent.\n",
+                                             encoding="utf-8")
+        label, text = la.load_project_intent(self.tmp)
+        self.assertEqual(label, "INTENT.md")
+        self.assertIn("Root intent.", text)
+        self.assertNotIn("Nested intent.", text)
+
+    def test_untrusted_project_intent_is_skipped(self):
+        (self.root / "INTENT.md").write_text("Untrusted intent.\n",
+                                             encoding="utf-8")
+        self.assertEqual(
+            la.load_project_intent(self.tmp, include_project=False), (None, ""))
+        ctx = self._ctx()
+        ctx.trusted = False
+        self.assertNotIn("Untrusted intent.",
+                         la.build_system_prompt(ctx))
+
+    def test_intent_command_views_and_edit_creates_template(self):
+        ctx = self._ctx()
+        provider = ScriptedProvider([])
+        provider.model = "mock-model"
+        session = la.ReplSession(provider, ctx, [],
+                                 la.build_system_prompt(ctx), {}, 40)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertTrue(la.handle_repl_command("/intent", session))
+        self.assertIn("No INTENT.md", out.getvalue())
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("VISUAL", None)
+            os.environ.pop("EDITOR", None)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertTrue(
+                    la.handle_repl_command("/intent edit", session))
+        self.assertTrue((self.root / "INTENT.md").is_file())
+        self.assertIn("Must not change",
+                      (self.root / "INTENT.md").read_text(
+                          encoding="utf-8"))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertTrue(la.handle_repl_command("/intent", session))
+        self.assertIn("Project intent (INTENT.md)", out.getvalue())
+        self.assertIn("Must not change", session.system)
+
+
 class TestInitCommand(unittest.TestCase):
     # Issue #46: /init scans the project and drafts a starter
     # memory file, proposing additions instead of overwriting when
