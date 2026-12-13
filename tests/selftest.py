@@ -12960,6 +12960,67 @@ class TestPriorReadEnforcement(unittest.TestCase):
                                     "require_prior_read: expected a boolean"):
             la.load_config(self.root)
 
+class TestBlastRadiusPreview(unittest.TestCase):
+    """Issue #344: preview importers before editing a shared file;
+    leaf files stay silent."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.printed = []
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=self.printed.append)
+        pkg = self.root / "pkg"
+        pkg.mkdir()
+        (pkg / "__init__.py").write_text("", encoding="utf-8")
+        (pkg / "shared.py").write_text("VALUE = 1\n", encoding="utf-8")
+        (self.root / "app.py").write_text(
+            "from pkg import shared\nprint(shared.VALUE)\n",
+            encoding="utf-8")
+        (self.root / "main.py").write_text(
+            "import pkg.shared\nfrom pkg.shared import VALUE\n",
+            encoding="utf-8")
+        (self.root / "leaf.py").write_text("x = 1\n", encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_edit_shared_file_shows_preview(self):
+        la.run_tool(self.ctx, "read_file", {"path": "pkg/shared.py"})
+        out = la.run_tool(self.ctx, "edit_file",
+                          {"path": "pkg/shared.py", "old_text": "VALUE = 1",
+                           "new_text": "VALUE = 2"})
+        self.assertIn("edited pkg/shared.py", out)
+        self.assertIn("blast radius: 2 importer file(s) reference "
+                      "pkg/shared.py", out)
+        self.assertIn("main.py (2)", out)
+        self.assertIn("app.py (1)", out)
+        # shown before the edit landed, not only in the result
+        self.assertTrue(any("blast radius" in line
+                            for line in self.printed), self.printed)
+        self.assertEqual((self.root / "pkg" / "shared.py").read_text(),
+                         "VALUE = 2\n")
+
+    def test_leaf_file_is_silent(self):
+        la.run_tool(self.ctx, "read_file", {"path": "leaf.py"})
+        out = la.run_tool(self.ctx, "edit_file",
+                          {"path": "leaf.py", "old_text": "x = 1",
+                           "new_text": "x = 2"})
+        self.assertEqual(out, "edited leaf.py")
+        self.assertEqual(self.printed, [])
+
+    def test_overwrite_shared_file_shows_preview_new_file_silent(self):
+        la.run_tool(self.ctx, "read_file", {"path": "pkg/shared.py"})
+        out = la.run_tool(self.ctx, "write_file",
+                          {"path": "pkg/shared.py",
+                           "content": "VALUE = 3\n"})
+        self.assertIn("wrote pkg/shared.py", out)
+        self.assertIn("blast radius: 2 importer file(s)", out)
+        created = la.run_tool(self.ctx, "write_file",
+                              {"path": "brand_new.py", "content": "y = 1\n"})
+        self.assertNotIn("blast radius", created)
+
+
 class TestToolPolicy(unittest.TestCase):
     """--allowed-tools / --disallowed-tools: the tool specs each provider
     would send, and refusal of a hidden tool if the model calls it anyway."""
