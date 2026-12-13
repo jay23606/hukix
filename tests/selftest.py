@@ -9840,6 +9840,278 @@ class TestReadPdf(unittest.TestCase):
                                              {"F1": self.HELVETICA}))
         out = la.run_tool(self.ctx, "read_file", {"path": "doc.pdf"})
         self.assertIn("Use read_pdf", out)
+class TestMultiRepoWorkspace(unittest.TestCase):
+    # Multi-repo workspace support (issue #387): extra declared roots
+    # (workspace_roots config key / --workspace-root) widen the file
+    # tools' confinement beyond the primary project root, and nothing
+    # else changes when none are declared.
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.ws = Path(self.tmp.name) / "ws"
+        self.api = self.ws / "api"
+        self.web = self.ws / "web"
+        self.other = self.ws / "other"
+        for d in (self.api, self.web, self.other):
+            d.mkdir(parents=True)
+        (self.api / "main.py").write_text('import shared\n', encoding="utf-8")
+        (self.web / "app.py").write_text("hello from web\n", encoding="utf-8")
+        (self.web / ".gitignore").write_text("ignored.txt\n", encoding="utf-8")
+        (self.web / "ignored.txt").write_text("ignored\n", encoding="utf-8")
+        (self.web / "sub").mkdir()
+        (self.web / "sub" / "deep.py").write_text("deep = True\n",
+                                                  encoding="utf-8")
+        (self.other / "secret.txt").write_text("not declared\n",
+                                               encoding="utf-8")
+        self.home = Path(self.tmp.name) / "home"
+        self.home.mkdir()
+        self._home_patch = patch.dict(os.environ, {"HOME": str(self.home)})
+        self._home_patch.start()
+        self._path_home_patch = patch.object(
+            la.Path, "home", return_value=self.home)
+        self._path_home_patch.start()
+        self.ctx = la.Context(self.api, auto_yes=True,
+                              print_fn=lambda s: None,
+                              extra_roots=["../web"])
+
+    def tearDown(self):
+        self._path_home_patch.stop()
+        self._home_patch.stop()
+        self.tmp.cleanup()
+
+    def _run_main(self, argv):
+        provider = ScriptedProvider([{"text": "done", "tool_calls": []}])
+        provider.model = "mock-1"
+        with patch.object(la, "make_provider", return_value=provider):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), \
+                    contextlib.redirect_stderr(err):
+                rc = la.main(argv)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_resolve_workspace_roots_normalizes_and_dedupes(self):
+        roots = la.resolve_workspace_roots(
+            self.api, ["../web", str(self.web), ".", "../web"])
+        self.assertEqual(roots, [self.web.resolve()])
+        self.assertEqual(la.resolve_workspace_roots(self.api, None), [])
+        self.assertEqual(la.resolve_workspace_roots(self.api, "../web"),
+                         [self.web.resolve()])
+
+    def test_resolve_workspace_roots_refuses_bad_entries(self):
+        for bad in (["/"], [""], ["   "], [123], [None]):
+            with self.subTest(bad=bad):
+                with self.assertRaises(la.ToolError):
+                    la.resolve_workspace_roots(self.api, bad)
+
+    def test_no_extra_roots_by_default_keeps_confinement(self):
+        ctx = la.Context(self.api, auto_yes=True, print_fn=lambda s: None)
+        self.assertEqual(ctx.extra_roots, [])
+        out = la.run_tool(ctx, "read_file", {"path": "../web/app.py"})
+        self.assertIn("escapes the project root", out)
+
+    def test_read_write_edit_delete_in_sibling(self):
+        out = la.run_tool(self.ctx, "read_file", {"path": "../web/app.py"})
+        self.assertIn("hello from web", out)
+        out = la.run_tool(self.ctx, "write_file",
+                          {"path": "../web/new.txt", "content": "fresh\n"})
+        self.assertIn("wrote ../web/new.txt", out)
+        self.assertEqual((self.web / "new.txt").read_text(), "fresh\n")
+        # edit honours the prior-read rule across roots too
+        out = la.run_tool(self.ctx, "edit_file",
+                          {"path": "../web/app.py",
+                           "old_text": "hello from web",
+                           "new_text": "edited sibling"})
+        self.assertIn("edited ../web/app.py", out)
+        out = la.run_tool(self.ctx, "delete_file",
+                          {"path": "../web/new.txt"})
+        self.assertIn("deleted ../web/new.txt", out)
+        self.assertFalse((self.web / "new.txt").exists())
+        self.ctx.undo_last()
+        self.assertEqual((self.web / "new.txt").read_text(), "fresh\n")
+
+    def test_absolute_paths_in_declared_root_work(self):
+        target = str((self.web / "app.py").resolve())
+        out = la.run_tool(self.ctx, "read_file", {"path": target})
+        self.assertIn("hello from web", out)
+
+    def test_undeclared_roots_still_refused(self):
+        for path in ("../other/secret.txt",
+                     str((self.other / "secret.txt").resolve())):
+            with self.subTest(path=path):
+                out = la.run_tool(self.ctx, "read_file", {"path": path})
+                self.assertIn("escapes the project root", out)
+        out = la.run_tool(self.ctx, "write_file",
+                          {"path": "../other/x.txt", "content": "x"})
+        self.assertIn("escapes the project root", out)
+        self.assertFalse((self.other / "x.txt").exists())
+
+    def test_move_across_workspace_roots(self):
+        out = la.run_tool(self.ctx, "move_file",
+                          {"src": "../web/sub/deep.py",
+                           "dst": "deep.py"})
+        self.assertIn("moved ../web/sub/deep.py to deep.py", out)
+        self.assertEqual((self.api / "deep.py").read_text(), "deep = True\n")
+
+    def test_list_grep_search_in_sibling_use_its_gitignore(self):
+        out = la.run_tool(self.ctx, "list_files", {"path": "../web"})
+        self.assertIn("../web/app.py", out)
+        self.assertNotIn("ignored.txt", out)
+        out = la.run_tool(self.ctx, "list_files",
+                          {"path": "../web", "pattern": "sub/**/*.py"})
+        self.assertIn("../web/sub/deep.py", out)
+        self.assertNotIn("app.py", out)
+        out = la.run_tool(self.ctx, "grep",
+                          {"pattern": "hello", "path": "../web"})
+        self.assertIn("../web/app.py:1: hello from web", out)
+        out = la.run_tool(self.ctx, "search_code",
+                          {"pattern": "hello", "path": "../web"})
+        self.assertIn("../web/app.py:1: hello from web", out)
+
+    def test_default_search_stays_in_primary_root(self):
+        out = la.run_tool(self.ctx, "grep",
+                          {"pattern": "hello from web"})
+        self.assertEqual(out, "(no matches)")
+        out = la.run_tool(self.ctx, "list_files", {"path": "."})
+        self.assertNotIn("app.py", out)
+
+    def test_symlink_into_declared_root_ok_outside_refused(self):
+        try:
+            (self.api / "link.txt").symlink_to(self.web / "app.py")
+            (self.api / "bad.txt").symlink_to(self.other / "secret.txt")
+        except OSError:
+            self.skipTest("symlinks not supported here")
+        out = la.run_tool(self.ctx, "read_file", {"path": "link.txt"})
+        self.assertIn("hello from web", out)
+        out = la.run_tool(self.ctx, "read_file", {"path": "bad.txt"})
+        self.assertIn("escapes the project root", out)
+
+    def test_config_validation(self):
+        warnings, errors = la.validate_config_data(
+            {"workspace_roots": ["../web", "/abs/path"]})
+        self.assertEqual((warnings, errors), ([], []))
+        for bad in ("../web", [123], [""], ["/"], {"a": 1}):
+            with self.subTest(bad=bad):
+                _w, errors = la.validate_config_data(
+                    {"workspace_roots": bad})
+                self.assertTrue(errors)
+
+    def test_untrusted_config_drops_workspace_roots(self):
+        kept = la.apply_untrusted_config(
+            {"workspace_roots": ["../web"], "provider": "ollama"})
+        self.assertNotIn("workspace_roots", kept)
+        self.assertEqual(kept.get("provider"), "ollama")
+        items = la.project_trust_items(
+            self.api, {"workspace_roots": ["../web"]})
+        self.assertIn("workspace_roots: ../web", items)
+
+    def test_system_prompt_lists_workspace_only_when_declared(self):
+        prompt = la.build_system_prompt(self.ctx)
+        self.assertIn("Workspace roots:", prompt)
+        self.assertIn("- primary: %s" % self.api.resolve(), prompt)
+        self.assertIn("- %s" % self.web.resolve(), prompt)
+        plain = la.Context(self.api, auto_yes=True,
+                           print_fn=lambda s: None)
+        self.assertNotIn("Workspace roots: this session",
+                         la.build_system_prompt(plain))
+
+    def test_sub_agent_inherits_workspace(self):
+        class CapturingProvider(ScriptedProvider):
+            def chat(self, system, messages):
+                self.systems = getattr(self, "systems", []) + [system]
+                return super().chat(system, messages)
+
+        provider = CapturingProvider([
+            {"text": "", "tool_calls": [call("c1", "spawn_agent",
+                                             {"task": "peek at web"})]},
+            {"text": "web says hello.", "tool_calls": []},
+            {"text": "Done.", "tool_calls": []},
+        ])
+        la.agent_turn(provider, self.ctx, [], "delegate it")
+        child_system = provider.systems[1]
+        self.assertIn("Workspace roots:", child_system)
+        self.assertIn(str(self.web.resolve()), child_system)
+
+    def test_git_info_other_workspace_repo(self):
+        if not shutil.which("git"):
+            self.skipTest("git not on PATH")
+        env = dict(os.environ, GIT_AUTHOR_NAME="t",
+                   GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
+                   GIT_COMMITTER_EMAIL="t@t")
+        for args in (["init", "-q"], ["config", "user.email", "t@t"],
+                     ["config", "user.name", "T"]):
+            subprocess.run(["git", "-C", str(self.web), *args], check=True,
+                           env=env, capture_output=True)
+        subprocess.run(["git", "-C", str(self.web), "add", "-A"],
+                       check=True, env=env, capture_output=True)
+        subprocess.run(["git", "-C", str(self.web), "commit", "-qm", "web init"],
+                       check=True, env=env, capture_output=True)
+        (self.web / "later.py").write_text("later = 1\n", encoding="utf-8")
+        out = la.run_tool(self.ctx, "git_info",
+                          {"action": "status", "path": "../web"})
+        self.assertIn("Repository: ../web", out)
+        self.assertIn("Untracked (1):\n  later.py", out)
+        out = la.run_tool(self.ctx, "git_info",
+                          {"action": "log", "count": 1, "path": "../web"})
+        self.assertIn("git log for ../web", out)
+        self.assertIn("web init", out)
+        # An undeclared directory is refused like any other escape.
+        out = la.run_tool(self.ctx, "git_info",
+                          {"action": "status", "path": "../other"})
+        self.assertIn("escapes the project root", out)
+        # Default behaviour is unchanged: the primary root answers.
+        out = la.run_tool(self.ctx, "git_info", {"action": "status"})
+        self.assertNotIn("Repository:", out)
+
+    def test_main_workspace_root_flag_banner_and_missing_warning(self):
+        rc, out, err = self._run_main(
+            ["--cwd", str(self.api), "--workspace-root", "../web",
+             "--yes", "do it"])
+        self.assertEqual(rc, 0)
+        self.assertIn("Workspace roots: %s" % self.web.resolve(), out)
+        rc, out, err = self._run_main(
+            ["--cwd", str(self.api), "--workspace-root", "../nope",
+             "--yes", "do it"])
+        self.assertEqual(rc, 0)
+        self.assertIn("does not exist (yet)", err)
+
+    def test_main_config_workspace_roots_when_trusted(self):
+        (self.api / ".hukix.json").write_text(
+            json.dumps({"workspace_roots": ["../web"]}), encoding="utf-8")
+        rc, out, err = self._run_main(
+            ["--cwd", str(self.api), "--yes", "do it"])
+        self.assertEqual(rc, 0)
+        self.assertIn("Workspace roots: %s" % self.web.resolve(), out)
+
+    def test_main_filesystem_root_flag_is_usage_error(self):
+        rc, out, err = self._run_main(
+            ["--cwd", str(self.api), "--workspace-root", "/", "do it"])
+        self.assertEqual(rc, 2)
+        self.assertIn("filesystem root", err)
+
+    def test_detached_run_record_carries_and_applies_roots(self):
+        class CapturingProvider(ScriptedProvider):
+            def chat(self, system, messages):
+                self.systems = getattr(self, "systems", []) + [system]
+                return super().chat(system, messages)
+
+        provider = CapturingProvider([
+            {"text": "", "tool_calls": [call("c1", "read_file",
+                                             {"path": "../web/app.py"})]},
+            {"text": "read it", "tool_calls": []},
+        ])
+        provider.model = "mock-1"
+        ctx = la.Context(self.api, auto_yes=True, print_fn=lambda s: None)
+        record = la._create_run_record(
+            ctx, "read the sibling", provider,
+            workspace_roots=["../web"])
+        self.assertEqual(record["workspace_roots"],
+                         [str(self.web.resolve())])
+        la._write_run_record(ctx, record)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = la.execute_detached_run(ctx, provider, record)
+        self.assertEqual(rc, la.EXIT_OK)
+        self.assertEqual(ctx.extra_roots, [self.web.resolve()])
+        self.assertIn("Workspace roots:", provider.systems[0])
 
 
 class TestReadmeToolsTable(unittest.TestCase):

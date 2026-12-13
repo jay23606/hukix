@@ -8,6 +8,7 @@ hukix "build a landing page for a bakery"   # one-shot: plan → scaffold → bu
 hukix --plan "redesign the checkout flow"   # plan mode: read-only, no writes
 hukix --no-network "fix the failing tests"  # shell/web tools cannot reach the network
 hukix --resume my-session                   # pick a saved session back up
+hukix --workspace-root ../api "fix the shared client in both repos"  # multi-repo workspace (repeatable; see below)
 hukix --rewind [id]                         # list conversation checkpoints, or rewind messages + files to one and fork
 hukix --json "add a login form"             # one-shot with JSON output (below)
 hukix --output-format json "add a login form"        # same as --json
@@ -57,6 +58,7 @@ interactive session.
 | `--model` | model name | provider default (see docs/providers.md) | Select the model. Overrides the `model` config key and `HUKIX_MODEL`. |
 | `--small-model` | model name | the main model | Cheap model for compaction summaries and sub-agent turns (see docs/providers.md). Overrides the `small_model` config key and `HUKIX_SMALL_MODEL`. |
 | `--cwd` | path | `.` (current directory) | Project root the agent works in. Also accepted by `hukix config validate`. |
+| `--workspace-root` | path | — | Add another workspace root: a sibling (or nested) repository the file tools may read and edit in this session, alongside the `--cwd` project root. Repeatable; adds to the `workspace_roots` config key. Relative paths are taken relative to `--cwd`; `~` expands. The filesystem root itself is refused (usage error, exit 2), and a declared root that does not exist yet only warns. See Multi-repo workspace below. |
 | `--yes` | — | off | Auto-approve shell commands instead of asking. Same effect as `auto_yes: true` in `.hukix.json`. |
 | `--no-network` | — | off | Block outbound network access for shell commands, hooks and the web tools (`read_url`, `web_search`, `site_info`, `make_audio` are refused; remote MCP servers are skipped). Shell commands run in a fresh network namespace (`unshare -n`, falling back to `unshare -rn`) on Linux or under a `sandbox-exec` profile denying network operations on macOS; where neither works (e.g. Windows, or Linux without usable unshare) shell commands are **refused** rather than run online. The model provider call itself is not blocked — pair with a local preset (Ollama, LM Studio, llama.cpp, vLLM) for a fully offline run. Same effect as `no_network: true` in `.hukix.json`. |
 | `--allow-shell-env` | environment variable `NAME` | — | Let child processes (shell commands, hooks, …) see the named environment variable even though its name looks secret. Repeatable; adds to `shell_env_allowlist` in `.hukix.json`. By default, secret-looking variables (names containing a `KEY` / `TOKEN` / `SECRET` / `PASSWORD` / … word, plus known names like `DATABASE_URL`) are scrubbed from every child process environment. |
@@ -92,7 +94,7 @@ interactive session.
 | `hukix config validate` | `--cwd PATH` (default `.`) | Validate `<cwd>/.hukix.json` and a project `<cwd>/.mcp.json` (when present) without starting a session. Exit 0 when the config is valid (or no config file exists — defaults are valid); exit 2 when validation errors are found. Unknown keys warn but do not fail. |
 | `hukix doctor` | `--cwd PATH` (default `.`) | Run the setup checkup without starting a session (see Doctor below). Exit 0 when every check passes (warnings allowed); exit 1 when any check fails, so it can gate scripts. |
 | `hukix wiki [build\|ask\|status]` | `--cwd PATH` (default `.`) | Generate the repo wiki (issue #299): index the tree, manifests, entry points and per-directory summaries, cached under `.hukix/wiki/` keyed by git HEAD, and write `.hukix/wiki/overview.md` plus `.hukix/wiki/modules/<module>.md` (one page per top-level module, with a mermaid architecture diagram from the import graph). Steering in `.hukix/wiki.json` excludes paths (`exclude` globs) and forces top-level pages (`top_level` paths). `ask <question>` answers from the index, citing real file paths (and lines for symbols); an answer with no matching source is labelled inference. `status` reports whether the cached index matches the current HEAD. Exit 0 on success, 2 for a usage error. |
-| `hukix run <task...>` | `--detach`, `--cwd PATH` (default `.`) | Run one task: in the foreground exactly like a bare one-shot prompt, or detached in the background with `--detach` (see Detached background runs below). Exit 2 when no provider can be built. |
+| `hukix run <task...>` | `--detach`, `--cwd PATH` (default `.`), `--workspace-root PATH` (repeatable) | Run one task: in the foreground exactly like a bare one-shot prompt, or detached in the background with `--detach` (see Detached background runs below). `--workspace-root` adds workspace roots (see Multi-repo workspace); with `--detach` the resolved roots are stored in the run record. Exit 2 when no provider can be built. |
 | `hukix runs list` | `--cwd PATH` (default `.`) | List detached background runs, newest first, with status, start time and task. |
 | `hukix runs logs <id>` | `--cwd PATH` (default `.`), `--tail` `N` | Print a run's log — the same events the REPL shows. `--tail` `N` prints only the last `N` lines. Exit 2 for an unknown run id. |
 | `hukix runs attach <id>` | `--cwd PATH` (default `.`) | Print a run's log and follow it until the run finishes, then print the stop reason and the session name. Ctrl-C stops following; the run keeps going. Exit 2 for an unknown run id. |
@@ -233,7 +235,10 @@ project root with the scrubbed environment, with optional index locks
 and `core.fsmonitor` turned off, so a call never writes to the
 repository. Outside a git repository it returns a clear error. It is
 read-only, so it stays available in plan mode and to the read-only
-sub-agent roles.
+sub-agent roles. An optional `path` (confined to the workspace like
+every file-tool path) inspects another workspace repo instead, e.g.
+`git_info` with `path: "../api"` for a sibling declared with
+`--workspace-root`.
 
 The `read_pdf` tool extracts the text of a local PDF (a spec, an
 invoice, a paper) without adding a dependency. It reads the objects
@@ -300,6 +305,7 @@ rather than failing the session; `hukix config validate` reports
 its errors, and `hukix doctor` fails its Config check on them.
 | `require_prior_read` | boolean | `true` | Require a file to be read before it can be edited. |
 | `pricing` | object mapping `"provider/model"` or `"provider"` to `{input, output, cached_input}` USD rates per 1M tokens | built-in price table | Override the per-model prices used for cost estimates (see Cost estimates below). Rates are non-negative numbers; `cached_input` is optional and defaults to the `input` rate. |
+| `workspace_roots` | array of non-empty path strings | `[]` | Additional multi-repo workspace roots the file tools may address alongside the project root (see Multi-repo workspace below). Relative paths are taken relative to the project root. Config-declared roots only take effect in a trusted folder (see Folder trust below); the `--workspace-root` flag adds roots regardless. |
 
 ## Environment variables
 
@@ -601,10 +607,11 @@ commands (including plugin hooks), MCP servers with their commands or
 URLs (including any declared in a project `.mcp.json`), project memory
 files, project slash commands, skills, sub-agents and plugin bundles,
 and any auto-approval the project asks for (`auto_yes`, `allow_shell`,
-`permissions.json` "allow" rules, `shell_env_allowlist`) — and asks
+`permissions.json` "allow" rules, `shell_env_allowlist`) plus any
+extra workspace roots it declares (`workspace_roots`) — and asks
 `Trust <folder>? [y/N]`. Answering yes remembers the folder; anything
 else runs the session untrusted: hooks, MCP servers, `auto_yes`,
-`allow_shell` and `shell_env_allowlist` are dropped from the project
+`allow_shell`, `shell_env_allowlist` and `workspace_roots` are dropped from the project
 config, project memory, commands, skills, agents and plugins are not
 loaded, and `permissions.json` "allow" rules do not auto-approve
 anything (deny rules still apply). User-level commands, skills,
@@ -628,6 +635,50 @@ ask either, so they load project-supplied config only in an already
 trusted folder. `hukix doctor`, `hukix mcp login` and `hukix
 config validate` are explicit diagnostics you run on purpose, so they
 are not gated.
+
+## Multi-repo workspace
+
+By default the file tools are confined to the `--cwd` project root:
+a prompt like "fix the shared client in both repos" fails on the
+second repo, because its paths escape the project root. Declare
+extra roots and the same session can work across repositories:
+
+- `--workspace-root PATH` on the command line (repeatable), or
+- `"workspace_roots": ["../api", "../web"]` in `.hukix.json`.
+
+Relative entries are taken relative to the project root (`~`
+expands); absolute entries are used as given. Entries are resolved,
+deduplicated, and the project root itself is dropped. The
+filesystem root itself is refused (a usage error, exit 2) — use
+`--cwd` for that. A declared root that does not exist yet warns at
+startup and matches nothing until it is created, so a new sibling
+repo can be scaffolded into it. The startup banner lists the extra
+roots, and the system prompt gains a workspace section naming the
+primary root and each extra root.
+
+Addressing: a file in another root is addressed by its absolute
+path or relative to the primary root, e.g. `../api/src/client.py`.
+`list_files`, `grep`, `search_code`, `repo_digest`, `repo_diagram`
+and the other path-taking tools accept that root (or a path inside
+it) as their `path`; each repo's own `.gitignore` applies when a
+tool is rooted there, and results display relative to the primary
+root. Default calls (no `path`) still work in the primary root
+only — extra roots widen confinement, they do not widen default
+searches. `git_info` takes an optional `path` to report another
+repo's status or log. Sub-agents inherit the session's workspace.
+`hukix run --workspace-root` carries roots into one-shot and
+detached runs (detached records store the resolved roots).
+
+Confinement otherwise works exactly as before: symlinks are
+resolved first and must land inside the workspace (primary root or
+a declared extra root), so a symlink into an undeclared directory
+is still refused, and plan mode still blocks writes in every root.
+
+Trust: `workspace_roots` is project-supplied configuration, so it
+is listed in the folder-trust prompt and dropped when the folder
+is untrusted — a cloned repo cannot widen its own confinement.
+Roots passed with `--workspace-root` are the user's own flags and
+always apply. With no roots declared, behaviour is unchanged.
 
 ## Detached background runs
 

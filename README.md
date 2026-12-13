@@ -96,6 +96,7 @@ hukix --plan "redesign the checkout flow"   # plan mode: read-only, no writes
 hukix --allowed-tools read_file,grep,list_files "explain the auth flow"   # exploration run, no writes or shell
 hukix --disallowed-tools web_search,read_url "update the API docs"        # drop web tools (MCP: full name, e.g. mcp__docs__search)
 hukix --resume my-session                   # pick a saved session back up
+hukix --workspace-root ../api "fix the shared client in both repos"  # multi-repo workspace (repeatable; see below)
 hukix --automate "check PRs every 15m"      # design + save an automation (see below)
 hukix --run-automations                     # run every due automation once (for cron)
 hukix --system-prompt "You are terse." "..."       # replace the built-in system prompt
@@ -218,7 +219,7 @@ but ignored by the checker, and `hukix doctor` re-checks the
 `--system-prompt` / `--system-prompt-file` replace the built-in base
 prompt, and `--append-system-prompt` / `--append-system-prompt-file`
 append extra instructions; the effective prompt is always composed in
-the order base, project memory, skills catalogue, sub-agents catalogue, appended text.
+the order base, project memory, skills catalogue, sub-agents catalogue, workspace roots (when declared), appended text.
 The agent also keeps an error diary (`.hukix/error-diary.md`): failed
 tool calls are recorded automatically, and the `log_error` tool adds
 the lesson learned from fixing a failure. `/diary` lists it,
@@ -227,7 +228,17 @@ recurring lessons into auto-memory, and `/diary weekly` does the
 same inside a session — run it weekly (cron works) so the agent
 improves instead of repeating the same mistakes.
 Set `HUKIX_DEBUG=1` to print the effective system prompt to stderr
-at startup and after `/clear`, for reproducibility. For a full trace,
+at startup and after `/clear`, for reproducibility. A multi-repo
+workspace widens the file tools beyond the project root: declare
+sibling repositories with `--workspace-root PATH` (repeatable) or
+`"workspace_roots": ["../api", "../web"]` in `.hukix.json` (relative
+paths are taken relative to the project root), and the agent can
+read, edit, list, search and check git state
+(`git_info` with a `path`) in those roots too; the startup banner
+and the system prompt list them. Config-declared roots only take
+effect in a trusted folder; `--workspace-root` flags always apply.
+See "Multi-repo workspace" in
+[docs/cli-reference.md](docs/cli-reference.md). For a full trace,
 `--debug-file <path>` appends timestamped logs (provider
 requests/responses, retries, tool dispatch, compaction) to a plain-text
 file, and `--verbose` writes the same events to stderr; API keys and
@@ -263,7 +274,7 @@ a `.vsix`; settings and the command list are in
 
 | Tool | What it does |
 |---|---|
-| `read_file` / `read_many_files` / `view_image` / `write_file` / `edit_file` / `delete_file` / `move_file` | File work, confined to the project root; deletes and moves are undoable. `read_file` renders a Jupyter notebook (`.ipynb`) cell by cell, summarising cell outputs instead of dumping them. `read_many_files` reads several files (each optionally a line range) in one call, with a per-file error section for missing or unreadable files. `view_image` shows a local image (png/jpg/gif/webp) to the model for visual verification of a site it built |
+| `read_file` / `read_many_files` / `view_image` / `write_file` / `edit_file` / `delete_file` / `move_file` | File work, confined to the project root and any declared workspace roots (`--workspace-root` / `workspace_roots`); deletes and moves are undoable. `read_file` renders a Jupyter notebook (`.ipynb`) cell by cell, summarising cell outputs instead of dumping them. `read_many_files` reads several files (each optionally a line range) in one call, with a per-file error section for missing or unreadable files. `view_image` shows a local image (png/jpg/gif/webp) to the model for visual verification of a site it built |
 | `read_pdf` | Extract the text of a local PDF page by page with the standard library only (Flate, ASCII85 and ASCIIHex streams, object streams, `ToUnicode` CMaps), confined to the project root like `read_file`; at most 50 pages per call, with `start_page`/`end_page` for a range. Encrypted PDFs, scanned images and fonts without a Unicode mapping get an error that says so instead of garbled text |
 | `remember` | Save one distilled project fact to auto-memory (`.hukix/memory.md`, plain Markdown) so later sessions load it into context; secret-looking facts are refused, and `/memory` lists facts with their origin |
 | `log_error` | Record a failure and the lesson learned from fixing it in the error diary (`.hukix/error-diary.md`); failed tool calls are also recorded automatically, and `hukix diary weekly` promotes recurring lessons into auto-memory so later sessions start with them loaded |
@@ -289,7 +300,7 @@ a `.vsix`; settings and the command list are in
 | `spawn_agent` | Delegate one self-contained sub-task to a fresh sub-agent with its own clean context (same project, same tools); returns only its final summary. Pass `agent` to run it as a named sub-agent definition (see below). Pass `isolation: worktree` to run the child in a temporary git worktree on a scratch branch, so parallel children editing the same file cannot corrupt each other; its changes come back as a patch (or are discarded with `on_complete: discard`) and the worktree is removed afterwards. For several at once, use `spawn_agents` |
 | `spawn_agents` | Run several independent sub-tasks concurrently, one sub-agent per task (configurable concurrency cap), and get one aggregated result back labelled per task; a failing child reports its error in its own slot without failing the others. Pass `isolation: worktree` to give each child its own temporary git worktree, as for `spawn_agent` |
 | `loophalt_scan` | Security-scan code with Loophalt and return findings |
-| `git_info` | Read-only git state without shelling out: `status` (branch with ahead/behind its upstream, staged, modified and untracked files) or `log` (recent commits, `count` capped at 50). Runs fixed git commands only, so it stays available in plan mode and to the read-only sub-agent roles |
+| `git_info` | Read-only git state without shelling out: `status` (branch with ahead/behind its upstream, staged, modified and untracked files) or `log` (recent commits, `count` capped at 50); pass `path` to inspect another workspace repo. Runs fixed git commands only, so it stays available in plan mode and to the read-only sub-agent roles |
 | `make_automation` | Create a scheduled automation (spec in `.hukix/automations/`) |
 | `list_automations` | List automations and their latest outcomes, or view a job's run history |
 | `remove_automation` | Delete an automation by name |
