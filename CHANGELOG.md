@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Scanner integration selftest coverage (fixes #409): a new
+  `TestScannerIntegration` class drives `_find_scanner` precedence
+  (explicit path, `LOOPHALT_SCANNER`, PATH fallback, missing env
+  path) and `tool_loophalt_scan` report handling (clean report,
+  finding formatting, bare-list reports, 100-finding truncation,
+  no-report and bad-shape `ToolError`s, and the honest NOT-scanned
+  message when no scanner exists) with stub scanners.
+  10 new selftests (842 total).
+
 - New `repo_style` tool (fixes #345): samples the repo and returns a
   short style summary inferring naming conventions, formatting, and
   test placement from the existing code — layout and root files,

@@ -404,7 +404,7 @@ to its token count; `HUKIX_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 832 tests, no network or API key —
+python3 -m unittest tests.selftest   # 842 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```
