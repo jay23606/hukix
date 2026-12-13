@@ -14198,6 +14198,103 @@ class TestCodeWeather(unittest.TestCase):
                       self._run("/weather ../elsewhere"))
 
 
+@unittest.skipUnless(shutil.which("git"), "git not available")
+class TestBisectHelper(unittest.TestCase):
+    """Issue #358: /bisect — time travel to the change that broke it."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.env = dict(os.environ, HOME=str(self.root),
+                        GIT_CONFIG_NOSYSTEM="1",
+                        GIT_AUTHOR_NAME="Test", GIT_COMMITTER_NAME="Test",
+                        GIT_AUTHOR_EMAIL="test@example.com",
+                        GIT_COMMITTER_EMAIL="test@example.com")
+        self._git("init", "-q")
+        self._git("config", "commit.gpgsign", "false")
+        self.good = self._commit("app.py", "v0\n", "base")
+        self._commit("app.py", "v1\n", "change 1")
+        self._commit("other.txt", "o1\n", "other 1")
+        self._commit("app.py", "v2\n", "change 2")
+        self.mid = self._commit("app.py", "v3\n", "change 3")
+        self._commit("other.txt", "o2\n", "other 2")
+        self._commit("app.py", "v4\n", "change 4")
+        self.bad = self._commit("app.py", "v5\n", "change 5")
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=lambda s: None)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _git(self, *args):
+        proc = subprocess.run(["git", "-C", str(self.root)] + list(args),
+                              capture_output=True, text=True,
+                              env=self.env, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return proc.stdout.strip()
+
+    def _commit(self, name, text, subject):
+        (self.root / name).write_text(text, encoding="utf-8")
+        self._git("add", name)
+        self._git("commit", "-q", "-m", subject)
+        return self._git("rev-parse", "HEAD")
+
+    def _run(self, line):
+        provider = ScriptedProvider([])
+        provider.model = "mock-model"
+        session = la.ReplSession(provider, self.ctx, [], {}, {},
+                                 max_steps=40)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertTrue(la.handle_repl_command(line, session))
+        return buf.getvalue()
+
+    def test_bisect_plan_counts_steps_and_midpoint(self):
+        out = la.format_bisect_plan(self.root, self.good, "HEAD")
+        self.assertIn("7 candidate commit(s)", out)
+        self.assertIn("about 3 bisect step(s)", out)
+        self.assertIn("Test next (the midpoint): %s change 3"
+                      % self.mid[:7], out)
+        self.assertIn("git bisect start", out)
+        self.assertIn("git bisect bad HEAD", out)
+        self.assertIn("git bisect good %s" % self.good, out)
+        self.assertIn("git bisect run", out)
+        # Candidates oldest first, midpoint marked.
+        self.assertLess(out.index("change 1"), out.index("change 5"))
+        self.assertIn("change 3", out.split("<- test next")[0][-80:])
+
+    def test_bisect_scopes_to_path(self):
+        out = la.format_bisect_plan(self.root, self.good, self.bad,
+                                    "app.py")
+        self.assertIn("5 candidate commit(s)", out)
+        self.assertIn("touching app.py", out)
+        self.assertIn("git bisect start -- app.py", out)
+        self.assertNotIn("other 1", out)
+        out = self._run("/bisect %s HEAD app.py" % self.good)
+        self.assertIn("5 candidate commit(s)", out)
+
+    def test_bisect_clean_errors(self):
+        self.assertIn("usage: /bisect", self._run("/bisect"))
+        self.assertIn("usage: /bisect", self._run("/bisect only-one"))
+        self.assertIn("unknown good ref: nope",
+                      la.format_bisect_plan(self.root, "nope", "HEAD"))
+        self.assertIn("unknown bad ref: nope",
+                      la.format_bisect_plan(self.root, self.good, "nope"))
+        self.assertIn("empty range",
+                      la.format_bisect_plan(self.root, "HEAD", "HEAD"))
+        self.assertIn("not an ancestor",
+                      la.format_bisect_plan(self.root, "HEAD", self.good))
+        self.assertIn("outside the project",
+                      la.format_bisect_plan(self.root, self.good, "HEAD",
+                                            "../elsewhere"))
+        self.assertIn("no commits touching missing.py",
+                      la.format_bisect_plan(self.root, self.good, "HEAD",
+                                            "missing.py"))
+        with tempfile.TemporaryDirectory() as other:
+            self.assertIn("not a git repository",
+                          la.format_bisect_plan(other, "a", "b"))
+
+
 class TestPriorReadEnforcement(unittest.TestCase):
     """Issue #23: refuse to edit files the agent has not read."""
 
