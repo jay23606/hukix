@@ -10551,9 +10551,10 @@ class TestReadmeSelftestCount(unittest.TestCase):
 
 class TestCiWorkflow(unittest.TestCase):
     # The CI workflow and the README CI section describe the same
-    # coverage (issue #320): Linux version matrix plus a macOS job,
-    # no blanket continue-on-error hiding platform failures.
-    def test_workflow_covers_linux_and_macos(self):
+    # coverage (issues #320, #98): Linux version matrix plus macOS
+    # and Windows jobs, no blanket continue-on-error hiding
+    # platform failures.
+    def test_workflow_covers_linux_macos_and_windows(self):
         workflow = (REPO_ROOT / ".github" / "workflows"
                     / "selftest.yml").read_text(encoding="utf-8")
         self.assertIn("runs-on: ubuntu-latest", workflow)
@@ -10561,16 +10562,19 @@ class TestCiWorkflow(unittest.TestCase):
         self.assertIn('"3.14"', workflow)
         self.assertIn("selftest-macos:", workflow)
         self.assertIn("runs-on: macos-latest", workflow)
+        self.assertIn("selftest-windows:", workflow)
+        self.assertIn("runs-on: windows-latest", workflow)
         self.assertNotIn("continue-on-error", workflow)
-        # Both selftest jobs run the same suite; superseded runs are
-        # still cancelled.
+        # All three selftest jobs run the same suite; superseded runs
+        # are still cancelled.
         self.assertEqual(
-            workflow.count("python3 -m unittest tests.selftest"), 2)
+            workflow.count("python3 -m unittest tests.selftest"), 3)
         self.assertIn("cancel-in-progress: true", workflow)
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         ci = readme[readme.index("### Continuous integration"):]
-        for needle in ("macOS", "`selftest (3.10)`",
-                       "`selftest (3.14)`", "`selftest-macos`"):
+        for needle in ("macOS", "Windows", "`selftest (3.10)`",
+                       "`selftest (3.14)`", "`selftest-macos`",
+                       "`selftest-windows`"):
             self.assertIn(needle, ci, needle)
 
 
@@ -13901,6 +13905,138 @@ class TestStaleWriteProtection(unittest.TestCase):
         self.write("x", path="pkg/a.txt")
         la.run_tool(self.ctx, "move_file", {"src": "pkg", "dst": "pkg2"})
         self.assertTrue(self.write("y", path="pkg/a.txt").startswith("wrote "))
+
+
+class TestWindowsSupport(unittest.TestCase):
+    """Windows support: PowerShell shell tool and path handling (#98).
+
+    The PowerShell/Windows helpers are parameterised by `is_windows`
+    so they are covered on every platform; the Windows CI job runs the
+    whole suite on windows-latest too.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=lambda s: None)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_shell_argv_powershell_on_windows(self):
+        argv, display = la._shell_argv("npm run dev", is_windows=True)
+        self.assertEqual(argv, ["powershell", "-NoProfile", "-NonInteractive",
+                                "-Command", "npm run dev"])
+        self.assertEqual(display,
+                         "powershell -NoProfile -NonInteractive -Command npm run dev")
+
+    def test_shell_argv_posix_unchanged(self):
+        self.assertEqual(la._shell_argv("npm run dev", is_windows=False),
+                         (None, "npm run dev"))
+
+    def test_shell_invocation_powershell_on_windows(self):
+        # Foreground/background run_shell and hooks all funnel through
+        # _shell_invocation; shell_session opts out (windows_shell=False)
+        # because it runs an interactive program directly.
+        with patch.object(la, "_is_windows", return_value=True):
+            argv, use_shell = la._shell_invocation(self.ctx, "npm test")
+            self.assertEqual(argv, ["powershell", "-NoProfile",
+                                    "-NonInteractive", "-Command",
+                                    "npm test"])
+            self.assertFalse(use_shell)
+            self.assertEqual(
+                la._shell_invocation(self.ctx, "python3 -i",
+                                     windows_shell=False),
+                ("python3 -i", True))
+        with patch.object(la, "_is_windows", return_value=False):
+            self.assertEqual(la._shell_invocation(self.ctx, "npm test"),
+                             ("npm test", True))
+
+    def test_shell_session_default_is_powershell_on_windows(self):
+        self.assertEqual(
+            la._default_shell_session_command(is_windows=True),
+            "powershell -NoProfile")
+        self.assertTrue(
+            la._default_shell_session_command(is_windows=False)
+            .endswith(" -i"))
+
+    def test_windows_first_word(self):
+        self.assertEqual(la._shell_first_word("npm install", is_windows=True),
+                         "npm")
+        self.assertEqual(la._shell_first_word('& "C:\\Tools\\run.ps1" -x',
+                                              is_windows=True),
+                         "C:\\Tools\\run.ps1")
+        self.assertEqual(la._shell_first_word(
+            '"C:\\Program Files\\x\\y.exe" --version', is_windows=True),
+            "C:\\Program Files\\x\\y.exe")
+        self.assertIsNone(la._shell_first_word("   ", is_windows=True))
+
+    def test_windows_chaining(self):
+        for cmd in ("npm install; npm test", "npm install && npm test",
+                    "npm install | Out-File x.txt", "echo $(Get-Date)",
+                    "npm install || npm test"):
+            self.assertTrue(la._shell_has_chaining(cmd, is_windows=True), cmd)
+        for cmd in ("npm install", "echo `n hi", "echo 'a;b'",
+                    "& npm --version"):
+            self.assertFalse(la._shell_has_chaining(cmd, is_windows=True), cmd)
+
+    def test_posix_chaining_unchanged(self):
+        self.assertTrue(la._shell_has_chaining("echo `id`"))
+        self.assertTrue(la._shell_has_chaining("echo hi & echo bye"))
+        self.assertFalse(la._shell_has_chaining('echo "a;b"'))
+        self.assertFalse(la._shell_has_chaining("pytest --version"))
+
+    def test_windows_allowlist(self):
+        self.assertTrue(la._shell_allowlisted("npm --version", ["npm"],
+                                              is_windows=True))
+        self.assertTrue(la._shell_allowlisted("& npm --version", ["npm"],
+                                              is_windows=True))
+        self.assertFalse(la._shell_allowlisted("npm; npm test", ["npm"],
+                                               is_windows=True))
+        self.assertFalse(la._shell_allowlisted("npmx --version", ["npm"],
+                                               is_windows=True))
+
+    def test_shell_approval_shows_powershell_command(self):
+        shown = []
+        ctx = la.Context(self.root, auto_yes=False,
+                         input_fn=lambda prompt: "n",
+                         print_fn=shown.append)
+        with patch.object(la, "_is_windows", return_value=True):
+            out = la.run_tool(ctx, "run_shell", {"command": "echo hi"})
+        self.assertEqual(out, "user declined to run this command")
+        self.assertTrue(
+            any("powershell -NoProfile -NonInteractive -Command echo hi" in s
+                for s in shown), shown)
+
+    def test_glob_backslash_pattern(self):
+        rx = re.compile("^" + la._glob_to_regex("src\\**\\*.py") + "$")
+        self.assertTrue(rx.match("src/a/b.py"))
+        self.assertTrue(rx.match("src/a.py"))
+        self.assertFalse(rx.match("src/a/b.js"))
+
+    def test_normalize_path_arg(self):
+        self.assertEqual(la._normalize_path_arg("src\\main.py",
+                                                is_windows=True),
+                         "src/main.py")
+        self.assertEqual(la._normalize_path_arg("src\\main.py",
+                                                is_windows=False),
+                         "src\\main.py")
+
+    def test_scaffold_readme_powershell_fence_on_windows(self):
+        with patch.object(la, "_is_windows", return_value=True):
+            la.run_tool(self.ctx, "scaffold_project",
+                        {"template": "flask", "name": "App One"})
+        readme = (self.root / "app-one" / "README.md").read_text()
+        self.assertIn("```powershell", readme)
+        self.assertNotIn("```bash", readme)
+
+    def test_scaffold_readme_bash_fence_on_posix(self):
+        with patch.object(la, "_is_windows", return_value=False):
+            la.run_tool(self.ctx, "scaffold_project",
+                        {"template": "flask", "name": "App One"})
+        readme = (self.root / "app-one" / "README.md").read_text()
+        self.assertIn("```bash", readme)
 
 
 class TestShellHardening(unittest.TestCase):
