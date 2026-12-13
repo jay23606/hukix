@@ -121,13 +121,17 @@ TURN_BUDGET_CAP = "budget_cap"
 # Issue #56: the run stopped because cumulative session tokens reached
 # the --session-token-budget cap. Reported like budget_cap (exit 3).
 TURN_TOKEN_LIMIT = "token_limit"
+# Issue #7: the run stopped because the model repeated the identical
+# (tool, arguments) call LOOP_STOP_AT times in one run. Reported like
+# step_cap (exit code 3).
+TURN_LOOP_DETECTED = "loop_detected"
 # Default fraction of the session token budget at which the user is
 # warned (issue #56); override with token_budget_warn_threshold.
 DEFAULT_TOKEN_BUDGET_WARN_THRESHOLD = 0.8
 STOP_REASONS = frozenset({
     TURN_COMPLETED, TURN_STEP_CAP, TURN_PROVIDER_ERROR,
     TURN_INTERRUPTED, TURN_MALFORMED_CALL, TURN_BUDGET_CAP,
-    TURN_TOKEN_LIMIT,
+    TURN_TOKEN_LIMIT, TURN_LOOP_DETECTED,
 })
 
 # Run-before-ship gate (issue #349): when enabled (require_run_before_ship
@@ -158,7 +162,7 @@ class TurnResult(str):
     """
 
     def __new__(cls, text="", stop_reason=TURN_COMPLETED, steps=0,
-                usage=None, cost_usd=0.0):
+                usage=None, cost_usd=0.0, proof_receipt=None):
         if stop_reason not in STOP_REASONS:
             raise ValueError("unknown stop reason %r (expected one of %s)"
                              % (stop_reason, ", ".join(sorted(STOP_REASONS))))
@@ -166,6 +170,8 @@ class TurnResult(str):
         obj.text = str(text or "")
         obj.stop_reason = stop_reason
         obj.steps = int(steps)
+        obj.proof_receipt = proof_receipt or (
+            f"proof: stop_reason={stop_reason}, steps={steps}")
         usage = usage or {}
         obj.usage = {"input": int(usage.get("input", 0) or 0),
                      "output": int(usage.get("output", 0) or 0)}
@@ -185,9 +191,21 @@ class TurnResult(str):
 # each time; once the cap is spent the turn fails with TURN_MALFORMED_CALL.
 MAX_REQUERIES = 2
 
+# Loop detection (fixes #7): identical (tool, arguments) calls are counted
+# per run — one agent_turn invocation, so a sub-agent's counters are its
+# own and never shared with the parent run. The 3rd identical call still
+# runs but its result carries a corrective observation telling the model
+# it is looping; the 5th is not executed and stops the run instead
+# (TURN_LOOP_DETECTED). Counts accumulate for the whole run: interleaving
+# different calls does not reset a signature's count, so an A/B/A/B/A
+# cycle is caught just like A/A/A.
+LOOP_WARN_AT = 3
+LOOP_STOP_AT = 5
+
 SYSTEM_PROMPT = """You are Hukix, a coding agent working in the user's project directory from their terminal. Your headline job: take one prompt and deliver a complete, working website or app — plan it, write all the files, run the build, fix what breaks, and prove the result works.
 
 How you work:
+- Questions First: before starting large or complex tasks, ask the user clarifying questions to ensure you understand the task correctly. Use the `ask_user` tool (2-4 options) when a decision is genuinely yours to make; in headless/one-shot mode you may proceed with your best judgement and state your assumption.
 - Use the tools to inspect the project before changing it. Read the relevant files first; never guess at code you have not seen.
 - Make the smallest change that fully solves the task. Match the project's existing style, naming and dependencies. Do not add new dependencies unless the task requires them.
 - After writing or editing code, verify your work by executing it before you declare the task done: run run_before_ship (it discovers the project's test/build command, or takes an explicit command) or the project's tests with run_shell. Never claim code works when nothing executed it; if no runnable command exists, say so plainly. When the run-before-ship gate is on, a turn that changed code without a successful run since the last change is blocked from finishing until it runs.
@@ -439,6 +457,17 @@ TOOL_SPECS = [
         "properties": {
             "path": {"type": "string", "description": "Directory relative to the project root"},
             "max_components": {"type": "integer", "description": "Maximum components in the diagram (default 34)"},
+        },
+        "required": [],
+    },
+    {
+        "name": "repo_style",
+        "description": ("Sample the repo and return a short style summary "
+                       "inferring naming conventions, formatting, and test "
+                       "placement from the existing code. No summary when "
+                       "the repo is empty."),
+        "properties": {
+            "path": {"type": "string", "description": "Directory relative to the project root (default: .)"},
         },
         "required": [],
     }, {
@@ -2273,6 +2302,293 @@ def tool_remember(ctx, fact, source=None):
     return "remembered in %s: %s" % (AUTO_MEMORY_REL, fact)
 
 
+# --------------------------------------------------------------------------
+# Intent drift alarm (issue #346): warn when a change conflicts with
+# INTENT.md
+#
+# INTENT.md sits in the project root next to the memory files, and
+# load_memory_files loads it into every session like one of them, so
+# the model reads the intent before it acts. On top of that, a
+# successful write/edit/delete/move is checked against the file's
+# machine-readable rules and any conflict is reported as an alarm on
+# the tool result (so the model can react) and printed to the user.
+# The change itself is not blocked or reverted: the issue asks for a
+# warning, and blocking would make INTENT.md a second permission
+# system. Editing INTENT.md itself never alarms: it is the remedy.
+#
+# The rule grammar is deliberately tiny and deterministic, so a
+# check never depends on a model call. Bullets under a "Do not touch"
+# heading are path globs (fnmatch, matched against the
+# project-relative path); bullets under "Must keep" are one of:
+#
+#   src/auth.py contains "require_login"
+#   src/auth.py must not contain "debug_bypass"
+#   LICENSE exists
+#
+# (a bare path under "Must keep" means exists). The same rules can be
+# written anywhere in the file with an explicit prefix:
+#
+#   - forbid: secrets/**
+#   - require: src/auth.py contains require_login
+#
+# Everything else in INTENT.md is prose for the model: headings and
+# bullets that do not parse as a rule are ignored by the checker.
+# --------------------------------------------------------------------------
+
+INTENT_FILENAME = "INTENT.md"
+_INTENT_HEADING_RE = re.compile(r"^#{1,6}\s+(.+?)\s*$")
+_INTENT_BULLET_RE = re.compile(r"^\s*-\s+(.+?)\s*$")
+_INTENT_PREFIX_RE = re.compile(r"^(forbid|require)\s*:\s*(.+)$", re.IGNORECASE)
+_INTENT_READ_CAP = 1024 * 1024
+
+
+def _intent_clean_token(token):
+    token = (token or "").strip().strip("`").strip()
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in "\"'":
+        token = token[1:-1].strip()
+    token = token.strip("`").strip()
+    while token.startswith("./"):
+        token = token[2:]
+    return token
+
+
+def _intent_rule_path_ok(path):
+    """Refuse rules pointing outside the project root."""
+    if not path or path.startswith("/") or path.startswith("~"):
+        return False
+    parts = [part for part in path.replace("\\", "/").split("/") if part]
+    return bool(parts) and ".." not in parts
+
+
+def _parse_intent_required(bullet):
+    """One 'Must keep' bullet as {path, kind, text}, or None."""
+    bullet = bullet.strip()
+    match = re.match(r"^(\S+)\s+must not contain\s+(.+)$", bullet)
+    kind = "absent" if match else None
+    if not match:
+        match = re.match(r"^(\S+)\s+contains\s+(.+)$", bullet)
+        kind = "contains" if match else None
+    if match:
+        path = _intent_clean_token(match.group(1))
+        if _intent_rule_path_ok(path):
+            return {"path": path, "kind": kind,
+                    "text": _intent_clean_token(match.group(2))}
+        return None
+    match = re.match(r"^(\S+)\s+exists$", bullet)
+    if match:
+        path = _intent_clean_token(match.group(1))
+        if _intent_rule_path_ok(path):
+            return {"path": path, "kind": "exists", "text": ""}
+        return None
+    if re.match(r"^\S+$", bullet):
+        path = _intent_clean_token(bullet)
+        if _intent_rule_path_ok(path):
+            return {"path": path, "kind": "exists", "text": ""}
+    return None
+
+
+def parse_intent(text):
+    """Machine-readable rules from INTENT.md text.
+
+    Returns {"forbidden": [glob, ...],
+             "required": [{path, kind, text}, ...]} where kind is
+    "exists", "contains" or "absent". Prose and unparseable bullets
+    are ignored, so hand-written intent notes never break the check.
+    """
+    rules = {"forbidden": [], "required": []}
+    section = None
+    for line in (text or "").splitlines():
+        heading = _INTENT_HEADING_RE.match(line.strip())
+        if heading:
+            title = heading.group(1).lower()
+            if ("do not touch" in title or "forbidden" in title
+                    or "never" in title):
+                section = "forbidden"
+            elif ("must keep" in title or "required" in title
+                    or "must have" in title):
+                section = "required"
+            else:
+                section = None
+            continue
+        bullet_match = _INTENT_BULLET_RE.match(line)
+        if not bullet_match:
+            continue
+        bullet = bullet_match.group(1).strip()
+        prefix = _INTENT_PREFIX_RE.match(bullet)
+        if prefix:
+            rest = prefix.group(2).strip()
+            if prefix.group(1).lower() == "forbid":
+                glob = _intent_clean_token(rest.split()[0]) \
+                    if rest.split() else ""
+                # A glob may contain spaces only in quotes; the first
+                # token is the pattern, matching the required grammar.
+                if glob:
+                    rules["forbidden"].append(glob)
+            else:
+                rule = _parse_intent_required(rest)
+                if rule:
+                    rules["required"].append(rule)
+            continue
+        if section == "forbidden":
+            glob = _intent_clean_token(bullet)
+            if glob:
+                rules["forbidden"].append(glob)
+        elif section == "required":
+            rule = _parse_intent_required(bullet)
+            if rule:
+                rules["required"].append(rule)
+    return rules
+
+
+def load_intent(root):
+    """Parsed INTENT.md rules for a project, or None when there is none."""
+    try:
+        text = (Path(root) / INTENT_FILENAME).read_text(
+            encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    return parse_intent(text)
+
+
+def _intent_path_matches(pattern, rel_path):
+    """True when a forbidden glob matches a project-relative path.
+
+    fnmatch with a directory-prefix fallback: "secrets/", "secrets"
+    and "secrets/**" all cover files under secrets/.
+    """
+    rel = rel_path.replace("\\", "/").strip("/")
+    pat = pattern.replace("\\", "/").strip()
+    while pat.endswith("/"):
+        pat = pat[:-1]
+    if fnmatch.fnmatchcase(rel, pat):
+        return True
+    if not any(char in pat for char in "*?["):
+        return rel == pat or rel.startswith(pat + "/")
+    return False
+
+
+def _intent_touches(target, changed_paths):
+    """True when a changed path is, contains, or is inside the target."""
+    target = target.replace("\\", "/").strip("/")
+    for changed in changed_paths:
+        changed = changed.replace("\\", "/").strip("/")
+        if (changed == target or target.startswith(changed + "/")
+                or changed.startswith(target + "/")):
+            return True
+    return False
+
+
+def intent_warnings(root, changed_paths=None):
+    """INTENT.md conflicts as warning strings ([] when INTENT.md is
+    absent, has no matching rules, or nothing drifts).
+
+    changed_paths is the project-relative paths a tool call just
+    touched: forbidden globs only count against an actual change, so
+    with changed_paths=None (the whole-project check /doctor runs)
+    only the "must keep" rules are evaluated against the files on
+    disk. A required rule is only re-checked when its own path was
+    touched, so pre-existing drift does not re-alarm on every
+    unrelated edit.
+    """
+    root_path = Path(root)
+    rules = load_intent(root_path)
+    if rules is None:
+        return []
+    warnings = []
+    if changed_paths is not None:
+        for pattern in rules["forbidden"]:
+            for changed in changed_paths:
+                if changed == INTENT_FILENAME:
+                    continue
+                if _intent_path_matches(pattern, changed):
+                    warnings.append(
+                        "change to %s matches a 'do not touch' rule in "
+                        "%s: %s" % (changed, INTENT_FILENAME, pattern))
+    for rule in rules["required"]:
+        if (changed_paths is not None
+                and not _intent_touches(rule["path"], changed_paths)):
+            continue
+        target = root_path / rule["path"]
+        try:
+            resolved = target.resolve()
+            resolved.relative_to(root_path.resolve())
+        except (OSError, ValueError):
+            continue
+        if not target.is_file():
+            if rule["kind"] in ("exists", "contains"):
+                warnings.append(
+                    "%s requires %s to %s, but it is missing"
+                    % (INTENT_FILENAME, rule["path"],
+                       "exist" if rule["kind"] == "exists"
+                       else 'contain "%s"' % rule["text"]))
+            continue
+        if rule["kind"] == "exists":
+            continue
+        try:
+            content = target.read_bytes()[:_INTENT_READ_CAP].decode(
+                "utf-8", errors="replace")
+        except OSError:
+            continue
+        if rule["kind"] == "contains" and rule["text"] not in content:
+            warnings.append(
+                '%s requires %s to contain "%s", but it does not'
+                % (INTENT_FILENAME, rule["path"], rule["text"]))
+        elif rule["kind"] == "absent" and rule["text"] in content:
+            warnings.append(
+                '%s requires %s to not contain "%s", but it does'
+                % (INTENT_FILENAME, rule["path"], rule["text"]))
+    seen = set()
+    unique = []
+    for warning in warnings:
+        if warning not in seen:
+            seen.add(warning)
+            unique.append(warning)
+    return unique
+
+
+def _intent_changed_paths(ctx, name, args):
+    """Project-relative paths a file tool call touched, for the alarm."""
+    keys = ("src", "dst") if name == "move_file" else ("path",)
+    root_path = Path(ctx.root)
+    rels = []
+    for key in keys:
+        raw = (args or {}).get(key)
+        if not isinstance(raw, str) or not raw:
+            continue
+        candidate = Path(raw)
+        if not candidate.is_absolute():
+            candidate = root_path / candidate
+        try:
+            rel = str(candidate.resolve().relative_to(
+                root_path.resolve())).replace(os.sep, "/")
+        except (OSError, ValueError):
+            rel = raw.replace("\\", "/").strip("/")
+            while rel.startswith("./"):
+                rel = rel[2:]
+        rels.append(rel)
+    return rels
+
+
+def _intent_alarm(ctx, name, args):
+    """The alarm block for a finished file change, or "" when clean.
+
+    Any failure here must never break the tool call that already
+    succeeded: the caller treats exceptions as no alarm.
+    """
+    warnings = intent_warnings(
+        ctx.root, _intent_changed_paths(ctx, name, args))
+    if not warnings:
+        return ""
+    joined = "; ".join(warnings)
+    try:
+        ctx.print_fn("warning: intent drift: %s" % joined)
+    except Exception:
+        pass
+    return ("\n[intent drift alarm] %s. The change was kept (this is a "
+            "warning, not a block): fix it, or update %s if the intent "
+            "has changed." % (joined, INTENT_FILENAME))
+
+
 _SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".next", ".idea"}
 
 _LIST_FILES_CAP = 500
@@ -3038,6 +3354,18 @@ def tool_repo_diagram(ctx, path=".", max_components=34):
                  "is compiled deterministically from the import graph — "
                  "paste it into any Mermaid renderer unchanged.")
     return "\n".join(lines)
+
+
+def tool_repo_style(ctx, path="."):
+    """Sample the repo and return a short style summary inferring naming
+    conventions, formatting, and test placement from the existing code.
+
+    Returns a concise summary string, or "" when the repo is empty (no
+    files to analyze). Every fact is verified on disk — never an inference
+    about what the project probably does.
+    """
+    summary = scan_repo_style(ctx.root)
+    return summary
 
 
 # repo_wiki (issue #299): generated module docs with source-cited Q&A.
@@ -7767,6 +8095,7 @@ TOOL_FUNCS = {
     "repo_digest": tool_repo_digest,
     "repo_diagram": tool_repo_diagram,
     "repo_wiki": tool_repo_wiki,
+    "repo_style": tool_repo_style,
     "setup_manual": tool_setup_manual,
     "grep": tool_grep,
     "search_code": tool_search_code,
@@ -8082,6 +8411,15 @@ def run_tool(ctx, name, args):
             ctx.auto_yes = saved_auto_yes
         if name in ("write_file", "edit_file") and not result.startswith("error"):
             result += _run_hook(ctx, "after_write")
+        if name in ("write_file", "edit_file", "delete_file",
+                    "move_file") and not result.startswith("error"):
+            # Intent drift alarm (issue #346): a warning appended to
+            # the result and printed to the user, never a block. A
+            # checker failure must not break a call that succeeded.
+            try:
+                result += _intent_alarm(ctx, name, args or {})
+            except Exception:
+                pass
         if name in UNTRUSTED_TOOLS and not result.startswith("error"):
             result = wrap_untrusted_content(name, result)
     post = run_lifecycle_hook(ctx, "PostToolUse",
@@ -11938,6 +12276,68 @@ def _malformed_call_message(tc):
             % (tc["name"], tc["args_error"], expected, raw))
 
 
+def _canonical_value(value, depth=0):
+    """Hashable canonical form of a tool-call argument value.
+
+    Dict key order must not matter ({"a": 1, "b": 2} is the same call as
+    {"b": 2, "a": 1}), and values that are not JSON — tuples, sets, bytes,
+    arbitrary objects a provider or test hands over — must canonicalise
+    safely instead of raising. Types are tagged so 1, "1", True and 1.0
+    stay distinct calls. Nesting is depth-capped so a self-referential
+    structure terminates (as a truncated marker) instead of recursing
+    forever.
+    """
+    if depth > 50:
+        return ("truncated", type(value).__name__)
+    if value is None or isinstance(value, (bool, int, str)):
+        return (type(value).__name__, value)
+    if isinstance(value, float):
+        # repr keeps nan/inf/-0.0 distinct and hashable-stable
+        return ("float", repr(value))
+    if isinstance(value, dict):
+        items = [(_canonical_value(k, depth + 1),
+                  _canonical_value(v, depth + 1))
+                 for k, v in value.items()]
+        return ("dict", tuple(sorted(items, key=repr)))
+    if isinstance(value, (list, tuple)):
+        return ("seq", tuple(_canonical_value(v, depth + 1) for v in value))
+    if isinstance(value, (set, frozenset)):
+        return ("set", tuple(sorted(
+            (_canonical_value(v, depth + 1) for v in value), key=repr)))
+    if isinstance(value, (bytes, bytearray)):
+        return ("bytes", bytes(value))
+    try:
+        rendered = repr(value)
+    except Exception:
+        rendered = "<unrepresentable>"
+    return ("object", type(value).__name__, rendered)
+
+
+def _tool_call_signature(name, args):
+    """Identity of a tool call for loop detection: (tool, canonical args)."""
+    return (name, _canonical_value({} if args is None else args))
+
+
+def _loop_warning_message(name, count):
+    """Corrective observation injected on the LOOP_WARN_AT-th repeat."""
+    return ("[system observation: loop detected — you have now called %s "
+            "with exactly the same arguments %d times in this run. "
+            "Repeating the identical call will not change the result. "
+            "Stop and change approach: use different arguments, a "
+            "different tool, or finish with what you already have. If "
+            "the identical call reaches %d times, this run will be "
+            "stopped.]" % (name, count, LOOP_STOP_AT))
+
+
+def _loop_stop_message(name, count):
+    """Clear stop message when a signature reaches LOOP_STOP_AT."""
+    return ("stopped: loop detected — %s was called with exactly the "
+            "same arguments %d times in this run, so the run was "
+            "stopped instead of repeating the identical call again. "
+            "Change approach or split the task and retry."
+            % (name, count))
+
+
 def _emit_event(ctx, event):
     """Deliver one headless-output event dict (issue #40), if wired.
 
@@ -11969,8 +12369,9 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
     mapped: "completed", "step_cap" (stopped after ``max_steps``),
     "malformed_call" (tool calls still unparseable after
     MAX_REQUERIES requeries; ``ctx.last_turn_requeries`` counts them),
-    "budget_cap", "token_limit", "provider_error" and
-    "interrupted". Provider
+    "budget_cap", "token_limit", "loop_detected" (the same
+    (tool, arguments) call reached LOOP_STOP_AT repeats in this run),
+    "provider_error" and "interrupted". Provider
     failures and KeyboardInterrupt still raise, but only after the
     result (empty text, steps/usage so far) is recorded — except a
     context-overflow (ProviderError kind "context-overflow"), which
@@ -12025,6 +12426,11 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
     ship_dirty = False  # code changed since the last successful run
     ship_blocks = 0
     final_text = ""
+    # Loop detection counters for THIS run only (fixes #7). They live in
+    # a local, not on ctx, so a sub-agent — which re-enters agent_turn
+    # through _run_child_agent — gets fresh counters and can neither
+    # inherit the parent's counts nor pollute them.
+    call_counts = {}
     usage_in = usage_out = usage_cached = 0
     turn_cost_usd = 0.0
     steps_used = 0
@@ -12061,10 +12467,12 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
 
     def _record(stop_reason, text=""):
         """Record the structured result (issue #57) on ctx and stats."""
+        proof = f"proof: stop_reason={stop_reason}, steps={steps_used}"
         result = TurnResult(text, stop_reason=stop_reason,
                             steps=steps_used,
                             usage=_turn_usage(),
-                            cost_usd=round(turn_cost_usd, 4))
+                            cost_usd=round(turn_cost_usd, 4),
+                            proof_receipt=proof)
         ctx.last_turn_outcome = stop_reason
         ctx.last_turn_result = result
         if stats is not None:
@@ -12294,6 +12702,7 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
                         % ship_blocks)
                 break
             malformed = []
+            loop_stop = None
             for tc in resp["tool_calls"]:
                 # Issue #40: stream-json tool_call / tool_result pair for
                 # every call, malformed ones included (their result is
@@ -12303,25 +12712,60 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
                 if tc.get("args_error"):
                     call_event["args_error"] = tc["args_error"]
                 _emit_event(ctx, call_event)
-                if tc.get("args_error"):
+                if loop_stop is not None:
+                    # The run is stopping (loop detected below): this
+                    # call does not execute either, but it still gets a
+                    # paired tool result (and tool_result event) so the
+                    # transcript never carries an orphan tool call into
+                    # the next turn or a resumed session.
+                    result = "error: not executed — %s" % loop_stop
+                elif tc.get("args_error"):
                     # Unparseable call: not a tool execution error. Do not run
                     # it; tell the model exactly what was wrong and requery.
+                    # Malformed calls are not loop-counted: their args are
+                    # a placeholder, and the requery cap bounds them.
                     malformed.append(tc)
                     result = _redact_secrets(
                         _malformed_call_message(tc), _provider_keys)
                     debug_log("malformed call", "%s: %s" % (tc["name"], tc["args_error"]))
                 else:
-                    ctx.print_fn("  → %s" % _describe_call(tc["name"], tc["args"]))
-                    result = run_tool(ctx, tc["name"], tc["args"])
-                    result = _redact_secrets(result, _provider_keys)
-                    result = _bound_tool_output(ctx, tc["name"], result)
-                    # Issue #349: track the gate within this turn, in
-                    # call order -- a change marks the code dirty, a
-                    # successful execution since clears it.
-                    if _ship_write_succeeded(tc["name"], result):
-                        ship_dirty = True
-                    elif _ship_run_succeeded(tc["name"], result):
-                        ship_dirty = False
+                    signature = _tool_call_signature(tc["name"], tc["args"])
+                    count = call_counts.get(signature, 0) + 1
+                    call_counts[signature] = count
+                    if count >= LOOP_STOP_AT:
+                        loop_stop = _loop_stop_message(tc["name"], count)
+                        debug_log("loop detected",
+                                  "%s x%d" % (tc["name"], count))
+                        result = "error: not executed — %s" % loop_stop
+                    else:
+                        ctx.print_fn("  → %s" % _describe_call(tc["name"], tc["args"]))
+                        result = run_tool(ctx, tc["name"], tc["args"])
+                        result = _redact_secrets(result, _provider_keys)
+                        result = _bound_tool_output(ctx, tc["name"], result)
+                        # Issue #349: track the gate within this turn, in
+                        # call order -- a change marks the code dirty, a
+                        # successful execution since clears it.
+                        if _ship_write_succeeded(tc["name"], result):
+                            ship_dirty = True
+                        elif _ship_run_succeeded(tc["name"], result):
+                            ship_dirty = False
+                        if count >= LOOP_WARN_AT:
+                            # Corrective observation, delivered inside
+                            # the tool result (appended after redaction
+                            # and output bounding so it always reaches
+                            # the model intact): the neutral transcript
+                            # has no system role (providers convert
+                            # user/assistant/tool only), so this is the
+                            # channel that reaches every provider.
+                            result = "%s\n\n%s" % (
+                                result,
+                                _loop_warning_message(tc["name"], count))
+                            debug_log("loop warning",
+                                      "%s x%d" % (tc["name"], count))
+                            ctx.print_fn(
+                                "  (loop warning: %s called %d times "
+                                "with identical arguments)"
+                                % (tc["name"], count))
                 _emit_event(ctx, {"type": "tool_result", "name": tc["name"],
                                   "id": tc["id"], "content": result})
                 tool_msg = {"role": "tool", "tool_call_id": tc["id"],
@@ -12335,6 +12779,11 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
                 if image is not None and tc["name"] == "view_image":
                     tool_msg["image"] = image
                 messages.append(tool_msg)
+            if loop_stop is not None:
+                ctx.last_turn_outcome = TURN_LOOP_DETECTED
+                final_text = loop_stop
+                ctx.print_fn("(%s)" % loop_stop)
+                break
             if malformed:
                 if ctx.last_turn_requeries >= MAX_REQUERIES:
                     ctx.last_turn_outcome = TURN_MALFORMED_CALL
@@ -12450,6 +12899,9 @@ def load_memory_files(root, include_project=True):
     once. Each file's @imports are expanded and its text capped at
     12000 chars, as load_memory always did. The loaded set is
     debug-logged so the order is visible with --verbose / --debug-file.
+    The project-root INTENT.md loads after the hierarchical files as
+    well (issue #346), so the intent drift alarm and the model read
+    the same text.
 
     With include_project=False (issue #86, untrusted folder) only the
     user-level file loads — project memory is project-supplied text,
@@ -12492,6 +12944,13 @@ def load_memory_files(root, include_project=True):
         # as ../AGENTS.md and the project file as HUKIX.md.
         label = os.path.relpath(candidate, root_path)
         _add(candidate, label)
+    # INTENT.md (issue #346) loads with the project memory, after the
+    # hierarchical files and before auto-memory: the model reads the
+    # intent every session, and the drift alarm checks each change
+    # against it. Only the root file counts, and (like all project
+    # memory) it is skipped for an untrusted folder, because the
+    # include_project=False return above already happened.
+    _add(root_path / INTENT_FILENAME, INTENT_FILENAME)
     # Auto-memory (issue #50) loads last: facts distilled from earlier
     # sessions, after the user-authored memory files they supplement.
     _add(_auto_memory_file(root_path), ".hukix/memory.md")
@@ -12663,6 +13122,119 @@ def scan_project(root):
                     fact("Commands", "CI runs: `%s` (from `%s`)"
                          % (cmd, wf.name), cmd)
     return facts
+
+
+def scan_repo_style(root):
+    """Scan a project for style conventions: naming, formatting, test placement.
+
+    Returns a (maybe-empty) short summary string describing the repo's
+    conventions, or "" when the repo is empty (no files to analyze).
+    Every fact is verified on disk — never an inference about what the
+    project probably does.
+    """
+    root = Path(root)
+    lines = []
+
+    def has(name):
+        return (root / name).is_file()
+
+    # ---- Layout: what top-level dirs and files exist ----
+    try:
+        entries = sorted(root.iterdir(), key=lambda p: p.name.lower())
+    except OSError:
+        entries = []
+    dirs = [p.name for p in entries
+            if p.is_dir() and p.name not in {".git", ".hukix",
+                                             "__pycache__", "node_modules",
+                                             ".venv", "venv", "dist",
+                                             "build", ".next", ".idea"}
+            and not p.name.startswith(".")]
+    if dirs:
+        lines.append("Top-level dirs: %s" % ", ".join(dirs[:12]))
+    for name in ("README.md", "CHANGELOG.md", "LICENSE",
+                 "CONTRIBUTING.md", "Makefile", "Dockerfile",
+                 "docker-compose.yml", ".gitignore", ".editorconfig"):
+        if has(name):
+            lines.append("Root file: `%s`" % name)
+
+    # ---- Python naming conventions ----
+    py_files = list(root.rglob("*.py"))
+    if py_files:
+        func_names = []
+        const_names = []
+        for f in py_files[:20]:
+            try:
+                text = f.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for m in re.finditer(r"^def\s+([A-Za-z_][A-Za-z0-9_]*)", text, re.M):
+                func_names.append(m.group(1))
+            for m in re.finditer(r"^class\s+([A-Za-z_][A-Za-z0-9_]*)", text, re.M):
+                func_names.append(m.group(1))  # reuse list for class too
+            # Spot UPPER_SNAKE_CASE constants at module level
+            for m in re.finditer(r"^([A-Z][A-Z0-9_]+)\s*=",
+                                 text, re.M):
+                const_names.append(m.group(1))
+        # Deduce dominant naming style
+        style_hints = []
+        if func_names:
+            # Check if functions use snake_case
+            snake_funcs = [n for n in func_names if re.search(r"[a-z]+_[a-z]+", n)]
+            if snake_funcs:
+                style_hints.append("functions use snake_case")
+            # Check if functions use mixedCase
+            mixed_funcs = [n for n in func_names if re.search(r"[A-Z][a-z]+", n)
+                          and not re.search(r"[a-z]+_[a-z]+", n)]
+            if mixed_funcs:
+                style_hints.append("functions use mixedCase")
+        if const_names:
+            # Check if constants are UPPER_SNAKE_CASE
+            upper_constants = [n for n in const_names
+                               if re.search(r"[A-Z]+_[A-Z0-9_]+", n) is not None
+                               or len(n) > 3 and n.isupper()]
+            if upper_constants:
+                style_hints.append("constants are UPPER_SNAKE_CASE")
+        if style_hints:
+            lines.append("Naming: " + "; ".join(style_hints))
+
+    # ---- Formatting conventions ----
+    if has(".editorconfig"):
+        lines.append("Formatting: editorconfig present (.editorconfig)")
+    pyproject = _init_read_text(root / "pyproject.toml")
+    if pyproject:
+        if "[tool.black" in pyproject:
+            lines.append("Formatting: Black configured in `pyproject.toml`")
+        if "[tool.ruff" in pyproject or has("ruff.toml"):
+            lines.append("Lint/format: Ruff configured")
+        if "[tool.mypy" in pyproject or has("mypy.ini"):
+            lines.append("Type checking: mypy configured")
+    if has("setup.cfg"):
+        lines.append("Config: setup.cfg present")
+    if has("tox.ini"):
+        lines.append("Test runner: tox.ini present")
+
+    # ---- Test placement conventions ----
+    tests_dir = root / "tests"
+    if tests_dir.is_dir():
+        test_files = list(tests_dir.rglob("test_*.py"))
+        lines.append("Tests: dedicated %s/ with %d test file(s)"
+                     % (tests_dir.name, len(test_files)))
+    # Check for test_ prefixed files anywhere
+    test_anywhere = list(root.rglob("test_*.py")) + list(root.rglob("*_test.py"))
+    if test_anywhere:
+        lines.append("Test files: `test_*` and `*_test.py` patterns found")
+
+    # ---- CI/workflow conventions ----
+    workflows = root / ".github" / "workflows"
+    if workflows.is_dir():
+        wf_count = len([f for f in workflows.iterdir()
+                        if f.suffix in (".yml", ".yaml")])
+        if wf_count:
+            lines.append("CI: %d workflow file(s) in .github/workflows/" % wf_count)
+
+    if not lines:
+        return ""
+    return "Repo style conventions:\n" + "\n".join(lines)
 
 
 def _init_project_name(root):
@@ -14965,8 +15537,11 @@ def _github_slug(root):
         url = _git(root, ["config", "--get", "remote.origin.url"]).strip()
     except ToolError:
         return None
-    m = re.match(r"(?:https?://github\.com/|git@github\.com:)"
-                 r"([^/\s]+)/([^/\s]+?)(?:\.git)?$", url)
+    # https remotes may carry credentials (https://token@github.com/...),
+    # and git also writes ssh remotes as ssh://git@github.com/owner/repo.
+    m = re.match(r"(?:https?://(?:[^@/\s]+@)?github\.com/"
+                 r"|ssh://git@github\.com(?::\d+)?/|git@github\.com:)"
+                 r"([^/\s]+)/([^/\s]+?)(?:\.git)?/?$", url)
     if not m:
         return None
     return (m.group(1), m.group(2))
@@ -16066,6 +16641,29 @@ def run_doctor_checks(ctx, provider=None, check_endpoint=True,
                        "fix": "pip install loophalt, or set "
                               "LOOPHALT_SCANNER to the path of loophalt.py"})
 
+    # Intent drift (issue #346): only reported when INTENT.md exists,
+    # so a project without one keeps its previous checkup. This is
+    # the whole-project half of the alarm: each change is checked as
+    # it lands, and here the "must keep" rules are re-checked against
+    # the files on disk (a "do not touch" glob needs a change to
+    # conflict with, so it only counts rules).
+    intent = load_intent(ctx.root)
+    if intent is not None:
+        violations = intent_warnings(ctx.root)
+        rule_count = len(intent["forbidden"]) + len(intent["required"])
+        if violations:
+            checks.append({"name": "Intent (INTENT.md)",
+                           "status": "warn",
+                           "detail": "; ".join(violations),
+                           "fix": "fix the drift, or update "
+                                  "INTENT.md if the intent has changed"})
+        else:
+            checks.append({"name": "Intent (INTENT.md)",
+                           "status": "pass",
+                           "detail": "%d rule(s) in INTENT.md, no "
+                                     "drift" % rule_count,
+                           "fix": None})
+
     return checks
 
 
@@ -16237,6 +16835,9 @@ def build_system_prompt(ctx):
         ctx.root, include_project=getattr(ctx, "trusted", True))
     if mem_text:
         system += "\n\nProject memory (%s):\n%s" % (mem_name, mem_text)
+    sys_style = tool_repo_style(ctx)
+    if sys_style:
+        system += "\n\nRepo style conventions:\n%s" % sys_style
     system += skills_catalogue(getattr(ctx, "skills", {}) or {})
     system += agents_catalogue(getattr(ctx, "agents", {}) or {})
     append = getattr(ctx, "append_system_prompt", None)
@@ -17115,7 +17716,7 @@ def _build_main_parser():
         prog="hukix",
         description="Hukix — terminal coding agent with the Loophalt security scanner built in.",
         epilog=("Exit codes (one-shot mode): 0 completed, 1 provider error, "
-                "2 usage or config error, 3 step/budget/token cap reached, "
+                "2 usage or config error, 3 step/budget/token/loop cap reached, "
                 "130 interrupted (Ctrl-C). "
                 "With --output-format json (or its --json alias) the same "
                 "outcome is printed as a JSON object; stream-json emits "
@@ -17791,6 +18392,10 @@ def execute_detached_run(ctx, provider, record):
             status, exit_code = "completed", EXIT_OK
         elif outcome == TURN_STEP_CAP:
             status, exit_code = "step_cap", EXIT_STEP_CAP
+        elif outcome == TURN_LOOP_DETECTED:
+            # Issue #7: like step_cap, a budget-style stop (exit 3)
+            # with its own status; stop_reason carries it verbatim.
+            status, exit_code = "loop_detected", EXIT_STEP_CAP
         else:
             # Malformed-call / budget-cap stop: ended without finishing.
             status, exit_code = "error", EXIT_PROVIDER_ERROR
@@ -18424,7 +19029,7 @@ def main(argv=None):
                   file=sys.stderr if machine_mode else sys.stdout)
     if ns.prompt:
         # One-shot mode: the exit code is part of the CLI contract.
-        # 0 = completed, 1 = provider error, 3 = step/budget cap,
+        # 0 = completed, 1 = provider error, 3 = step/budget/token/loop cap,
         # 130 = interrupted. The json / stream-json formats report
         # the same outcome verbatim as both "outcome" and
         # "stop_reason" (issues #40/#57), with steps and usage from
@@ -18457,6 +19062,10 @@ def main(argv=None):
             elif outcome == TURN_TOKEN_LIMIT:
                 # Issue #56: the token limit likewise shares exit 3
                 # with its own distinct outcome.
+                exit_code = EXIT_STEP_CAP
+            elif outcome == TURN_LOOP_DETECTED:
+                # Issue #7: loop detection is likewise a budget-style
+                # stop sharing exit 3, with its own distinct outcome.
                 exit_code = EXIT_STEP_CAP
             elif outcome == TURN_MALFORMED_CALL:
                 exit_code = EXIT_PROVIDER_ERROR
@@ -18527,6 +19136,10 @@ def main(argv=None):
                      getattr(ctx, "usage_input", 0)
                      + getattr(ctx, "usage_output", 0), outcome),
                   file=sys.stderr)
+        elif outcome == TURN_LOOP_DETECTED:
+            print("error: stopped — loop detected (identical tool call "
+                  "repeated %d times) (stop_reason: %s)"
+                  % (LOOP_STOP_AT, outcome), file=sys.stderr)
         elif exit_code == EXIT_STEP_CAP:
             print("error: stopped after %d steps without finishing "
                   "(stop_reason: %s)" % (max_steps, outcome),
