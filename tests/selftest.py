@@ -1982,6 +1982,90 @@ class TestSetupManual(unittest.TestCase):
         self.assertIn("escapes the project root", out)
 
 
+class TestExplainError(unittest.TestCase):
+    """explain_error (Error Teacher mode, #350): explain why an error happened."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=lambda s: None)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_registered_read_only(self):
+        self.assertIn("explain_error", la.TOOL_FUNCS)
+        names = [s["name"] for s in la.all_tool_specs()]
+        self.assertIn("explain_error", names)
+        self.assertIn("explain_error", la.READ_ONLY_TOOLS)
+        self.assertNotIn("explain_error", la.WRITE_TOOLS)
+
+    def test_python_traceback_names_module_and_where(self):
+        out = la.run_tool(self.ctx, "explain_error", {
+            "error": ("Traceback (most recent call last):\n"
+                      "  File \"app.py\", line 12, in <module>\n"
+                      "    import requests\n"
+                      "ModuleNotFoundError: No module named 'requests'"),
+            "context": "python3 app.py"})
+        self.assertIn("Error Teacher: Missing module: requests", out)
+        self.assertIn("Where: app.py:12", out)
+        self.assertIn("Context: python3 app.py", out)
+        self.assertIn("pip install requests", out)
+        self.assertIn("virtualenv", out)
+
+    def test_shell_network_and_http_errors(self):
+        out = la.tool_explain_error(
+            self.ctx, "bash: frobnicate: command not found")
+        self.assertIn("Command not found: frobnicate", out)
+        self.assertIn("PATH", out)
+        out = la.tool_explain_error(
+            self.ctx, "Error: listen EADDRINUSE: address already in use :::3000")
+        self.assertIn("Address already in use", out)
+        out = la.tool_explain_error(
+            self.ctx, "ReferenceError: foo is not defined\n    at app.js:10:5")
+        self.assertIn("Name is not defined: foo", out)
+        self.assertIn("Where: app.js:10:5", out)
+        out = la.tool_explain_error(self.ctx, "GET /x HTTP 404 Not Found")
+        self.assertIn("Not found (HTTP 404)", out)
+
+    def test_unknown_error_invents_no_cause(self):
+        out = la.tool_explain_error(self.ctx, "Something weird happened entirely")
+        self.assertIn("unclassified error", out)
+        self.assertIn("cannot say why it happened", out)
+        self.assertIn("Guessing a cause here would be inventing one", out)
+        for invented in ("pip install", "PATH", "restart"):
+            self.assertNotIn(invented, out)
+
+    def test_empty_refused_and_secrets_redacted(self):
+        out = la.run_tool(self.ctx, "explain_error", {"error": "  "})
+        self.assertTrue(out.startswith("error:"))
+        self.assertIn("needs the error text", out)
+        out = la.run_tool(self.ctx, "explain_error", {
+            "error": ("API_KEY=sk-live-do-not-echo-123456 "
+                      "FileNotFoundError: [Errno 2] No such file or "
+                      "directory: data.csv")})
+        self.assertIn("File not found", out)
+        self.assertIn("[redacted]", out)
+        self.assertNotIn("sk-live-do-not-echo-123456", out)
+
+    def test_agent_can_teach_from_a_failure(self):
+        script = [
+            {"text": "That failed; let me check why.", "tool_calls": [
+                call("c1", "explain_error",
+                     {"error": "KeyError: 'user_id'"})]},
+            {"text": "The data has no user_id key.", "tool_calls": []},
+        ]
+        provider = ScriptedProvider(script)
+        messages = []
+        final = la.agent_turn(provider, self.ctx, messages,
+                              "run the app and summarise any failure")
+        self.assertEqual(final, "The data has no user_id key.")
+        tool_results = [m["content"] for m in messages if m["role"] == "tool"]
+        self.assertTrue(any("Missing dictionary key" in r
+                            for r in tool_results), tool_results)
+
+
 class TestReadManyFiles(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -2331,6 +2415,18 @@ class TestReplCommands(unittest.TestCase):
                 if result == "exit":
                     # /exit must save the session before ending it
                     self.assertIn("last", saved)
+
+    def test_explain_teaches_from_the_error_text(self):
+        result, out = self._run(
+            "/explain ModuleNotFoundError: No module named 'requests'")
+        self.assertTrue(result)
+        self.assertIn("Error Teacher: Missing module: requests", out)
+        self.assertIn("Try next:", out)
+
+    def test_explain_without_error_text_says_so(self):
+        result, out = self._run("/explain")
+        self.assertTrue(result)
+        self.assertIn("error: /explain needs the error text", out)
 
     def test_copy_emits_exact_osc52_of_last_response(self):
         self.messages.append({"role": "user", "content": "more"})
