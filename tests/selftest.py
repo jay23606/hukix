@@ -1523,6 +1523,13 @@ class TestBackgroundShell(unittest.TestCase):
         out = la.run_tool(self.ctx, "task_output", {"task_id": "bg-99"})
         self.assertIn("no background task", out)
 
+    def test_shell_timeout_raises_tool_error(self):
+        ctx = la.Context(self.root, auto_yes=True,
+                         shell_timeout=1, print_fn=lambda s: None)
+        result = la.run_tool(ctx, "run_shell",
+                             {"command": "python3 -c \"import time; time.sleep(2)\""})
+        self.assertIn("timed out after 1s", result)
+
 
 class TestShellSessions(unittest.TestCase):
     """shell_session + write_stdin persistent sessions (#18)."""
