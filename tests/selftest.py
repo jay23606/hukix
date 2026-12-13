@@ -12498,6 +12498,239 @@ class TestPlugins(unittest.TestCase):
         self.assertIn("plugin.json", reference)
 
 
+class TestImportSettings(unittest.TestCase):
+    """Import settings from other coding agents (issue #388):
+    `hukix import` maps Claude Code, Codex, Cursor, Copilot, Gemini
+    CLI, OpenCode and Aider settings onto Hukix's config, MCP,
+    permissions, skills, commands, agents and memory locations."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="hukix-import-")
+        self.root = Path(self.tmp) / "project"
+        self.home = Path(self.tmp) / "home"
+        self.root.mkdir(parents=True)
+        self.home.mkdir(parents=True)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _write(self, rel, content, home=False):
+        path = (self.home if home else self.root) / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        return path
+
+    def _import(self, source="auto", **kwargs):
+        out = []
+        rc = la.run_import(source, cwd=str(self.root), home=self.home,
+                           print_fn=out.append, **kwargs)
+        return rc, "\n".join(out)
+
+    def _json(self, rel, home=False):
+        return json.loads(
+            ((self.home if home else self.root) / rel).read_text(
+                encoding="utf-8"))
+
+    def _write_claude_fixture(self):
+        self._write(".claude/settings.json", json.dumps({
+            "model": "claude-sonnet-4-5",
+            "mcpServers": {
+                "docs": {"command": "npx", "args": ["-y", "srv"],
+                         "env": {"X": "1"}},
+                "remote": {"type": "http",
+                           "url": "https://example.com/mcp"}},
+            "permissions": {"allow": ["Bash(git status:*)"],
+                            "deny": ["Bash(rm -rf:*)"]},
+            "hooks": {"PreToolUse": [{
+                "matcher": "Bash",
+                "hooks": [{"type": "command",
+                           "command": "python3 guard.py"}]}]}}))
+        self._write("CLAUDE.md", "# Team rules\n")
+        self._write(".claude/skills/reviewer/SKILL.md",
+                    "---\nname: reviewer\ndescription: Reviews code\n"
+                    "---\nReview it.\n")
+        self._write(".claude/commands/review.md",
+                    "---\ndescription: Review\nargument-hint: [path]\n"
+                    "---\nReview $ARGUMENTS\n")
+        self._write(".claude/agents/reviewer.md",
+                    "---\nname: reviewer\ndescription: Reviews\n"
+                    "tools: Read, Grep\nmodel: sonnet\n---\nReview body.\n")
+
+    def test_claude_project_import(self):
+        self._write_claude_fixture()
+        rc, out = self._import("claude")
+        self.assertEqual(rc, 0, out)
+        config = self._json(".hukix.json")
+        self.assertEqual(config["provider"], "anthropic")
+        self.assertEqual(config["model"], "claude-sonnet-4-5")
+        self.assertEqual(config["hooks"], {"PreToolUse": "python3 guard.py"})
+        servers = self._json(".mcp.json")["mcpServers"]
+        self.assertEqual(servers["docs"]["command"], ["npx", "-y", "srv"])
+        self.assertEqual(servers["docs"]["env"], {"X": "1"})
+        self.assertEqual(servers["remote"]["url"],
+                         "https://example.com/mcp")
+        rules = self._json(".hukix/permissions.json")["rules"]
+        self.assertIn({"tool": "run_shell", "action": "allow",
+                       "args": "git status *"}, rules)
+        self.assertIn({"tool": "run_shell", "action": "deny",
+                       "args": "rm -rf *"}, rules)
+        # CLAUDE.md is already loaded by Hukix, so it is not copied.
+        self.assertFalse((self.root / "HUKIX.md").exists())
+        self.assertIn("CLAUDE.md already exists", out)
+        self.assertIn("reviewer", la.load_skills(self.root))
+        commands = la.load_commands(self.root)
+        self.assertIn("Review $ARGUMENTS", commands["review"])
+        self.assertNotIn("argument-hint", commands["review"])
+        agent = la.load_agents(self.root)["reviewer"]
+        self.assertEqual(agent["allowed_tools"],
+                         frozenset({"read_file", "grep"}))
+        self.assertIsNone(agent["model"])  # "sonnet" alias dropped
+
+    def test_dry_run_writes_nothing_and_force_replaces(self):
+        self._write_claude_fixture()
+        self._write(".hukix.json", json.dumps(
+            {"provider": "ollama", "model": "local-model"}))
+        rc, out = self._import("claude", dry_run=True)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("would import", out)
+        self.assertFalse((self.root / ".mcp.json").exists())
+        self.assertFalse((self.root / ".hukix" / "skills").exists())
+        self.assertEqual(self._json(".hukix.json")["model"], "local-model")
+        rc, out = self._import("claude")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("skipped model", out)
+        self.assertEqual(self._json(".hukix.json")["model"], "local-model")
+        rc, out = self._import("claude", force=True)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self._json(".hukix.json")["model"],
+                         "claude-sonnet-4-5")
+        self.assertEqual(self._json(".hukix.json")["provider"], "anthropic")
+
+    def test_codex_toml_import(self):
+        self._write(".codex/config.toml",
+                    'model = "gpt-5-codex"\nmodel_provider = "openai"\n\n'
+                    '[mcp_servers.docs]\ncommand = "npx"\n'
+                    'args = ["-y", "srv"]\nenv = { TOKEN = "x" }\n')
+        self._write(".codex/prompts/ship.md", "Ship $ARGUMENTS\n")
+        self._write(".codex/agents/rev.toml",
+                    'name = "rev"\ndescription = "Reviewer"\n'
+                    'sandbox_mode = "read-only"\n'
+                    'developer_instructions = """\nCheck carefully.\n"""\n')
+        rc, out = self._import("codex")
+        self.assertEqual(rc, 0, out)
+        config = self._json(".hukix.json")
+        self.assertEqual(config["provider"], "openai")
+        self.assertEqual(config["model"], "gpt-5-codex")
+        servers = self._json(".mcp.json")["mcpServers"]
+        self.assertEqual(servers["docs"]["command"], ["npx", "-y", "srv"])
+        self.assertEqual(servers["docs"]["env"], {"TOKEN": "x"})
+        self.assertEqual((self.root / ".hukix" / "commands" / "ship.md")
+                         .read_text(encoding="utf-8"), "Ship $ARGUMENTS\n")
+        agent = la.load_agents(self.root)["rev"]
+        self.assertEqual(agent["allowed_tools"], la.READ_ONLY_TOOLS)
+        self.assertIn("Check carefully.", agent["body"])
+
+    def test_opencode_jsonc_import(self):
+        self._write("opencode.jsonc",
+                    '{\n  // a comment\n'
+                    '  "model": "anthropic/claude-sonnet-4-5",\n'
+                    '  "mcp": {\n'
+                    '    "local1": {"type": "local", '
+                    '"command": ["npx", "srv"], '
+                    '"environment": {"A": "1"}},\n'
+                    '    "off": {"type": "remote", '
+                    '"url": "https://example.com", "enabled": false},\n'
+                    '  }\n}\n')
+        self._write(".opencode/command/go.md", "Go $ARGUMENTS\n")
+        self._write(".opencode/agent/dev.md",
+                    "---\ndescription: Dev agent\ntools:\n"
+                    "  write: false\n  bash: true\n---\nBody.\n")
+        rc, out = self._import("opencode")
+        self.assertEqual(rc, 0, out)
+        config = self._json(".hukix.json")
+        self.assertEqual((config["provider"], config["model"]),
+                         ("anthropic", "claude-sonnet-4-5"))
+        servers = self._json(".mcp.json")["mcpServers"]
+        self.assertEqual(servers["local1"]["command"], ["npx", "srv"])
+        self.assertEqual(servers["local1"]["env"], {"A": "1"})
+        self.assertNotIn("off", servers)  # disabled there, skipped here
+        agent = la.load_agents(self.root)["dev"]
+        self.assertEqual(agent["allowed_tools"], frozenset({"run_shell"}))
+        self.assertEqual(agent["disallowed_tools"],
+                         frozenset({"write_file"}))
+
+    def test_auto_cursor_copilot_vscode_and_gemini_memory(self):
+        self._write(".cursor/rules/one.mdc",
+                    "---\ndescription: One\nalwaysApply: true\n---\n"
+                    "Rule body one.\n")
+        self._write(".github/copilot-instructions.md", "Copilot rules\n")
+        self._write(".vscode/mcp.json", json.dumps({"servers": {
+            "vs": {"type": "stdio", "command": "npx", "args": ["s"]},
+            "web": {"type": "http", "url": "https://example.com"}}}))
+        self._write(".gemini/commands/check.toml",
+                    'description = "Check"\n'
+                    'prompt = """Check {{args}} now"""\n')
+        rc, out = self._import("auto")
+        self.assertEqual(rc, 0, out)
+        servers = self._json(".mcp.json")["mcpServers"]
+        self.assertEqual(servers["vs"]["command"], ["npx", "s"])
+        self.assertEqual(servers["web"]["url"], "https://example.com")
+        # The first memory source wins; the rest are reported skipped.
+        self.assertEqual((self.root / "HUKIX.md").read_text(
+            encoding="utf-8"), "Rule body one.\n")
+        self.assertEqual((self.root / ".hukix" / "commands" / "check.md")
+                         .read_text(encoding="utf-8"),
+                         "Check $ARGUMENTS now\n")
+
+    def test_user_scope_imports_extensions_and_memory_only(self):
+        self._write(".claude/CLAUDE.md", "User Claude memory\n", home=True)
+        self._write(".claude/settings.json",
+                    json.dumps({"model": "claude-sonnet-4-5"}), home=True)
+        self._write(".claude/skills/s1/SKILL.md",
+                    "---\nname: s1\ndescription: S\n---\nBody\n", home=True)
+        rc, out = self._import("claude", user=True)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("--user does not import", out)
+        self.assertEqual((self.home / ".hukix" / "HUKIX.md").read_text(
+            encoding="utf-8"), "User Claude memory\n")
+        self.assertTrue((self.home / ".hukix" / "skills" / "s1"
+                         / "SKILL.md").is_file())
+        self.assertFalse((self.root / ".hukix.json").exists())
+
+    def test_no_source_and_malformed_destination(self):
+        rc, out = self._import("auto")
+        self.assertEqual(rc, 2)
+        self.assertIn("no any supported agent settings found", out)
+        self._write_claude_fixture()
+        self._write(".hukix.json", "{not json")
+        rc, out = self._import("claude")
+        self.assertEqual(rc, 2, out)
+        self.assertFalse((self.root / ".mcp.json").exists())
+        self.assertFalse((self.root / ".hukix" / "skills").exists())
+
+    def test_through_main_and_docs(self):
+        self._write_claude_fixture()
+        with patch.object(la.Path, "home", return_value=self.home):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = la.main(["import", "--from", "claude",
+                              "--cwd", str(self.root)])
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertTrue((self.root / ".mcp.json").is_file())
+        err = io.StringIO()
+        with contextlib.redirect_stdout(err):
+            with self.assertRaises(SystemExit) as caught:
+                la.main(["import", "--help"])
+        self.assertEqual(caught.exception.code, 0)
+        self.assertIn("hukix import", err.getvalue())
+        self.assertIn("import", la._bash_completions_script())
+        readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("hukix import", readme)
+        reference = (REPO_ROOT / "docs" / "cli-reference.md").read_text(
+            encoding="utf-8")
+        self.assertIn("`hukix import", reference)
+
+
 class TestShellCompletions(unittest.TestCase):
     """Shell completions (issue #45): `hukix completions bash|zsh`
     prints an installable script covering subcommands, flags, provider
@@ -12601,7 +12834,7 @@ class TestShellCompletions(unittest.TestCase):
     def test_bash_completes_subcommands_providers_and_sessions(self):
         self.assertEqual(
             self._bash_complete(["hukix", ""], 1),
-            ["completions", "config", "doctor", "mcp", "plugins",
+            ["completions", "config", "doctor", "import", "mcp", "plugins",
              "run", "runs", "sessions", "skills", "trust"])
         self.assertEqual(
             self._bash_complete(["hukix", "plugins", ""], 2),
