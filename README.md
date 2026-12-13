@@ -224,6 +224,14 @@ requests/responses, retries, tool dispatch, compaction) to a plain-text
 file, and `--verbose` writes the same events to stderr; API keys and
 Authorization headers are redacted from the log.
 
+The user's language is followed: when the prompt is written in a
+language other than English, Hukix detects the language (German,
+French, Spanish, Italian, Dutch and Portuguese via everyday
+signature words; Cyrillic, Chinese, Japanese and Korean by script)
+and adds a system-prompt instruction for that turn so the model
+answers in the language the user asked in. English and unmatched
+prompts are unchanged.
+
 ## VS Code extension
 
 `vscode-extension/` runs the agent in VS Code's integrated terminal. It adds
@@ -417,9 +425,7 @@ to its token count; `HUKIX_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 853 tests, no network or API key —
-                                     # a scripted mock provider drives the
-                                     # real loop and tools end to end
+python3 -m unittest tests.selftest   # 869 tests, no network or API key — a scripted mock provider drives the real loop and tools end to end
 ```
 
 ### Continuous integration

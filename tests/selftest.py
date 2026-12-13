@@ -14396,6 +14396,119 @@ class TestRepoStyle(unittest.TestCase):
         self.assertIn("Naming", prompt)
 
 
+class UserLanguageTest(unittest.TestCase):
+    # Issue #365: answer in the language the user asked in.
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.root = Path(self.tmp)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _ctx(self):
+        ctx = la.Context(self.tmp, auto_yes=True,
+                         print_fn=lambda *a: None)
+        ctx.skills = {}
+        return ctx
+
+    def _recording_provider(self, responses):
+        class RecordingProvider(ScriptedProvider):
+            def chat(self, system, messages):
+                self.system = system
+                return super().chat(system, messages)
+
+        provider = RecordingProvider(responses)
+        provider.model = "mock-model"
+        return provider
+
+    def test_detect_english_returns_none(self):
+        self.assertIsNone(la.detect_user_language(
+            "build a landing page"))
+
+    def test_detect_german(self):
+        self.assertEqual(la.detect_user_language(
+            "Bitte baue eine Webseite"), "German")
+
+    def test_detect_french(self):
+        self.assertEqual(la.detect_user_language(
+            "Construis une page web"), "French")
+
+    def test_detect_spanish(self):
+        self.assertEqual(la.detect_user_language(
+            "Crea una página web"), "Spanish")
+
+    def test_detect_italian(self):
+        self.assertEqual(la.detect_user_language(
+            "il sito è pronto"), "Italian")
+
+    def test_detect_dutch(self):
+        self.assertEqual(la.detect_user_language(
+            "de app läuft"), "Dutch")
+
+    def test_detect_portuguese(self):
+        self.assertEqual(la.detect_user_language(
+            "não posso rodar isso"), "Portuguese")
+
+    def test_detect_russian_script(self):
+        self.assertEqual(la.detect_user_language("построй сайт"),
+                         "Russian")
+
+    def test_detect_chinese_script(self):
+        self.assertEqual(la.detect_user_language("请构建一个网站"),
+                         "Chinese")
+
+    def test_detect_japanese_script(self):
+        self.assertEqual(la.detect_user_language("ウェブサイトをビルド"),
+                         "Japanese")
+
+    def test_detect_korean_script(self):
+        self.assertEqual(la.detect_user_language("웹사이트를 빌드"),
+                         "Korean")
+
+    def test_detect_empty_returns_none(self):
+        self.assertIsNone(la.detect_user_language(""))
+        self.assertIsNone(la.detect_user_language("   "))
+
+    def test_user_language_system_note_text(self):
+        self.assertEqual(
+            la._user_language_system_note("German"),
+            "\n\nUser language: the user's message is in German."
+            " Answer the user's questions in German.")
+
+    def test_agent_turn_adds_language_note_to_system_prompt(self):
+        provider = self._recording_provider(
+            [{"text": "ok", "tool_calls": []}])
+        messages = []
+        la.agent_turn(provider, self._ctx(), messages,
+                      "Bitte baue eine Webseite")
+        self.assertIsNotNone(getattr(provider, "system", None))
+        self.assertTrue(provider.system.startswith(la.SYSTEM_PROMPT))
+        self.assertIn("User language: the user's message is in German",
+                      provider.system)
+        self.assertIn("Answer the user's questions in German",
+                      provider.system)
+
+    def test_agent_turn_english_keeps_system_unchanged(self):
+        provider = self._recording_provider(
+            [{"text": "ok", "tool_calls": []}])
+        system = la.SYSTEM_PROMPT
+        la.agent_turn(provider, self._ctx(), [], "build a landing page",
+                      system=system)
+        self.assertEqual(provider.system, system)
+
+    def test_agent_turn_appends_note_to_custom_system(self):
+        provider = self._recording_provider(
+            [{"text": "ok", "tool_calls": []}])
+        la.agent_turn(provider, self._ctx(), [], "Bitte baue eine Webseite",
+                      system="Custom base prompt.")
+        self.assertEqual(
+            provider.system,
+            "Custom base prompt."
+            "\n\nUser language: the user's message is in German."
+            " Answer the user's questions in German.")
+
+
 def _default_root():
     return Path(__file__).resolve().parent.parent
 
