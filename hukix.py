@@ -19683,6 +19683,115 @@ def format_code_weather(root, target=""):
 
 
 # --------------------------------------------------------------------------
+# /bisect — time travel: find which change introduced a bug (issue #358)
+# --------------------------------------------------------------------------
+
+def format_bisect_plan(root, good, bad, path=""):
+    """The /bisect report (issue #358): a bisect plan for good..bad.
+
+    Lists the candidate commits between a known-good ref and a
+    known-bad ref (oldest first, optionally scoped to ``path``), says
+    how many bisect steps to expect, names the exact midpoint commit
+    to test next, and prints the ``git bisect`` commands to run.
+    Read-only: nothing is checked out and no bisect is started.
+    Every failure is a clean ``error: ...`` string, never a traceback.
+    """
+    root = Path(root).resolve()
+    good = (good or "").strip()
+    bad = (bad or "").strip()
+    path = (path or "").strip()
+    for label, ref in (("good", good), ("bad", bad)):
+        if not ref or ref.startswith("-") or any(c.isspace() for c in ref):
+            return "error: invalid %s ref: %r" % (label, ref)
+    if path:
+        try:
+            (root / path).resolve().relative_to(root)
+        except ValueError:
+            return "error: %s is outside the project root" % path
+    try:
+        _git(root, ["rev-parse", "--git-dir"])
+    except ToolError:
+        return "error: not a git repository: %s" % root
+    except OSError:
+        return "error: git is not available on PATH"
+    shas = {}
+    for label, ref in (("good", good), ("bad", bad)):
+        try:
+            shas[label] = _git(
+                root, ["rev-parse", "--verify", "--quiet",
+                       ref + "^{commit}"]).strip()
+        except (ToolError, OSError):
+            return "error: unknown %s ref: %s" % (label, ref)
+    if shas["good"] == shas["bad"]:
+        return ("error: empty range: %s and %s are the same commit, "
+                "so there is nothing to bisect" % (good, bad))
+    try:
+        _git(root, ["merge-base", "--is-ancestor",
+                    shas["good"], shas["bad"]])
+    except (ToolError, OSError):
+        return ("error: %s is not an ancestor of %s, so %s..%s is not "
+                "a bisectable range (is the good ref really older?)"
+                % (good, bad, good, bad))
+    log_args = ["log", "--reverse",
+                "--format=%h%x1f%ad%x1f%an%x1f%s", "--date=short",
+                "%s..%s" % (shas["good"], shas["bad"])]
+    if path:
+        log_args += ["--", path]
+    try:
+        raw = _git(root, log_args)
+    except (ToolError, OSError) as e:
+        return "error: %s" % e
+    commits = []
+    for line in raw.splitlines():
+        parts = line.split("\x1f", 3)
+        if len(parts) == 4:
+            commits.append({"sha": parts[0], "date": parts[1],
+                            "author": parts[2], "subject": parts[3]})
+    if not commits:
+        if path:
+            return ("error: no commits touching %s in %s..%s, so "
+                    "there is nothing to bisect" % (path, good, bad))
+        return "error: empty range: no commits in %s..%s" % (good, bad)
+    count = len(commits)
+    # Each test halves the candidates, so the worst case is
+    # ceil(log2(count + 1)) steps; bit_length computes exactly that.
+    steps = count.bit_length()
+    mid = commits[count // 2]
+    scope = " touching %s" % path if path else ""
+    out = ["Bisect plan for %s..%s%s: %d candidate commit(s), about "
+           "%d bisect step(s) (ceil(log2(%d + 1)) — each test halves "
+           "the candidates)."
+           % (good, bad, scope, count, steps, count),
+           "Test next (the midpoint): %s %s (%s, %s)"
+           % (mid["sha"], mid["subject"], mid["date"], mid["author"]),
+           "Run:",
+           "  git bisect start%s"
+           % (" -- " + shlex.quote(path) if path else ""),
+           "  git bisect bad %s" % shlex.quote(bad),
+           "  git bisect good %s" % shlex.quote(good),
+           "  # test the midpoint, then `git bisect good` or "
+           "`git bisect bad`, and repeat;",
+           "  # or automate it: git bisect run <your-test-command>",
+           "  git bisect reset   # when done, back to where you started",
+           "Candidates, oldest first:"]
+    if count <= 20:
+        shown = list(enumerate(commits))
+    else:
+        shown = (list(enumerate(commits[:8])) + [None]
+                 + list(enumerate(commits[-8:], count - 8)))
+    for item in shown:
+        if item is None:
+            out.append("  ... %d commit(s) not shown ..." % (count - 16))
+            continue
+        index, commit = item
+        marker = "  <- test next" if commit is mid else ""
+        out.append("  %3d. %s %s (%s, %s)%s"
+                   % (index + 1, commit["sha"], commit["subject"],
+                      commit["date"], commit["author"], marker))
+    return "\n".join(out)
+
+
+# --------------------------------------------------------------------------
 # Reviewing a pull request (issue #100)
 # --------------------------------------------------------------------------
 # --review also accepts a PR number or a github.com PR URL for the
@@ -21368,6 +21477,7 @@ REPL_COMMANDS = [
     ("/commit [hint]", "draft a commit message from the session diff and commit the session-changed files after confirmation"),
     ("/translate <file> <python|javascript|rust> [--write]", "translate a Python, JavaScript or Rust file to another of those languages, keeping the same intent (--write saves the sibling file, never overwriting)"),
     ("/weather [path]", "code weather: forecast risk per module (sunny/cloudy/rainy/stormy) from size, TODO/FIXME markers, long lines and branch density, riskiest first"),
+    ("/bisect <good-ref> <bad-ref> [path]", "time travel: plan a git bisect between a known-good and a known-bad ref — candidate count, expected steps, the midpoint commit to test next, and the exact git bisect commands (optionally scoped to a path)"),
     ("/copy [code]", "copy the last response to the clipboard via OSC 52 "
                      "(with `code`, copy the last fenced code block)"),
     ("/rewind [id]", "list conversation checkpoints, or rewind messages and files to one"),
@@ -21797,6 +21907,15 @@ def handle_repl_command(line, session, input_fn=None):
     if line == "/weather" or line.startswith("/weather "):
         print(format_code_weather(ctx.root,
                                   line[len("/weather"):].strip()))
+        return True
+    if line == "/bisect" or line.startswith("/bisect "):
+        parts = line[len("/bisect"):].strip().split()
+        if len(parts) not in (2, 3):
+            print("usage: /bisect <good-ref> <bad-ref> [path]  "
+                  "(e.g. /bisect v1.2.0 HEAD src/app.py)")
+            return True
+        print(format_bisect_plan(ctx.root, parts[0], parts[1],
+                                 parts[2] if len(parts) == 3 else ""))
         return True
     if line == "/rewind" or line.startswith("/rewind "):
         arg = line[len("/rewind"):].strip()
