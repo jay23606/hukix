@@ -5535,9 +5535,10 @@ class TestSkills(unittest.TestCase):
         self.assertIn("release-notes", skills)
         self.assertIn("test-writing", skills)
         self.assertIn("backend-patterns", skills)
+        self.assertIn("accessibility", skills)
         self.assertIn("self-teacher", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
-                     "self-teacher"):
+                     "accessibility", "self-teacher"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -5557,6 +5558,15 @@ class TestSkills(unittest.TestCase):
         self.assertIn("cache-aside", bp_body)
         self.assertIn("loophalt_scan", bp_body)
         self.assertLessEqual(len(bp_body), 16000)
+        a11y_body = skills["accessibility"]["body"]
+        self.assertIn("ECC", a11y_body)
+        self.assertIn("semantic HTML", a11y_body)
+        self.assertIn("focus-visible", a11y_body)
+        self.assertIn("aria-live", a11y_body)
+        self.assertIn("4.5:1", a11y_body)
+        self.assertIn("prefers-reduced-motion", a11y_body)
+        self.assertIn("loophalt_scan", a11y_body)
+        self.assertLessEqual(len(a11y_body), 16000)
         self.assertIn("log_error", skills["self-teacher"]["body"])
 
     def test_shipped_examples_usable_via_use_skill(self):
@@ -5569,6 +5579,9 @@ class TestSkills(unittest.TestCase):
         out = la.run_tool(ctx, "use_skill", {"name": "backend-patterns"})
         self.assertIn("N+1", out)
         self.assertIn("Express", out)
+        out = la.run_tool(ctx, "use_skill", {"name": "accessibility"})
+        self.assertIn("skip link", out)
+        self.assertIn("placeholder is not a", out)
         out = la.run_tool(ctx, "use_skill", {"name": "self-teacher"})
         self.assertIn("log_error", out)
         self.assertIn("diary weekly", out)
