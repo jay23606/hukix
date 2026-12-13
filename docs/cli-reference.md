@@ -20,6 +20,7 @@ hukix run --detach "refactor the auth module" # start a task in the background a
 hukix runs list                             # list detached background runs (logs / attach / stop)
 hukix config validate                       # check .hukix.json without starting a session
 hukix doctor                                  # run the setup checkup without starting a session (see below)
+hukix dream                                   # build the nightly repo improvement list (see below)
 hukix wiki [build|ask|status]               # generate the repo wiki: overview + one page per top-level module under .hukix/wiki/ (ask takes a question; see below)
 hukix sessions export my-session            # render a saved session as Markdown (see below)
 hukix completions bash                      # print a bash completion script (zsh and fish also available)
@@ -91,6 +92,7 @@ interactive session.
 |------------|-------|--------|
 | `hukix config validate` | `--cwd PATH` (default `.`) | Validate `<cwd>/.hukix.json` and a project `<cwd>/.mcp.json` (when present) without starting a session. Exit 0 when the config is valid (or no config file exists — defaults are valid); exit 2 when validation errors are found. Unknown keys warn but do not fail. |
 | `hukix doctor` | `--cwd PATH` (default `.`) | Run the setup checkup without starting a session (see Doctor below). Exit 0 when every check passes (warnings allowed); exit 1 when any check fails, so it can gate scripts. |
+| `hukix dream` | `--cwd PATH` (default `.`), `--path PATH` (default `.`), `--limit N` (default `10`), `--output PATH` | Build the nightly repo improvement list (Dreaming Agent, issue #361): stale TODO/FIXME/HACK/XXX markers, Python modules no test file mentions, and files over 500 lines, ranked markers first (see Dream below). Prints the Markdown report; with `--output` also writes it to `PATH`. Exit 0 on success, 2 for a bad path or limit. |
 | `hukix wiki [build\|ask\|status]` | `--cwd PATH` (default `.`) | Generate the repo wiki (issue #299): index the tree, manifests, entry points and per-directory summaries, cached under `.hukix/wiki/` keyed by git HEAD, and write `.hukix/wiki/overview.md` plus `.hukix/wiki/modules/<module>.md` (one page per top-level module, with a mermaid architecture diagram from the import graph). Steering in `.hukix/wiki.json` excludes paths (`exclude` globs) and forces top-level pages (`top_level` paths). `ask <question>` answers from the index, citing real file paths (and lines for symbols); an answer with no matching source is labelled inference. `status` reports whether the cached index matches the current HEAD. Exit 0 on success, 2 for a usage error. |
 | `hukix run <task...>` | `--detach`, `--cwd PATH` (default `.`) | Run one task: in the foreground exactly like a bare one-shot prompt, or detached in the background with `--detach` (see Detached background runs below). Exit 2 when no provider can be built. |
 | `hukix runs list` | `--cwd PATH` (default `.`) | List detached background runs, newest first, with status, start time and task. |
@@ -616,6 +618,28 @@ when there is one.
   `hukix diary weekly` from cron once a week is the intended rhythm;
   the shipped `self-teacher` skill (`.hukix/skills/self-teacher/`)
   tells the agent when to log an error and how to phrase the lesson.
+
+## Dream
+
+`hukix dream` builds the nightly repo improvement list (Dreaming Agent,
+issue #361) without starting a session: it scans the tree
+deterministically — no model, no network — and ranks the candidates
+markers first, then untested modules, then oversized files:
+
+- **Markers** — comment lines (or list items) with `TODO`, `FIXME`,
+  `HACK` or `XXX`, ranked `FIXME` first, then `TODO`, `HACK`, `XXX`,
+  with file and line. The word inside code, a string or mid-prose is
+  not a marker.
+- **Untested modules** — a `.py` file outside `tests/` whose name no
+  test file mentions.
+- **Oversized files** — text files over 500 lines, largest first.
+
+`--path` scans a subdirectory instead of the whole project, `--limit`
+caps how many candidates the report shows (default `10`), and
+`--output` also writes the Markdown report to a file. Point cron at
+`hukix dream --output DREAMING.md` for the nightly run: the report
+file `DREAMING.md` is never scanned, so re-running never re-lists its
+own quoted markers. Exit 0 on success, 2 for a bad path or limit.
 
 ## Folder trust
 
