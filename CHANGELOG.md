@@ -51,7 +51,7 @@
   churn, secret-looking or sensitive paths, deletions, binary files
   and merge conflicts lower the score, while test files changed
   alongside source raise it. It runs nothing and writes nothing.
-  9 new selftests (835 total).
+  9 new selftests (888 total).
 
 - `change-impact` skill (adapted from the ECC change-impact skill).
   `.hukix/skills/change-impact/SKILL.md` ships with the repo's other
