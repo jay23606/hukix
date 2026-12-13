@@ -13046,6 +13046,77 @@ class TestConversationCheckpoints(unittest.TestCase):
         self.assertEqual(provider.calls, 0)
 
 
+class TestTranslateCommand(unittest.TestCase):
+    """Issue #359: /translate — same intent in Python, JS and Rust."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=lambda s: None)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _run(self, line, script):
+        provider = ScriptedProvider(script)
+        provider.model = "mock-model"
+        session = la.ReplSession(provider, self.ctx, [], {}, {},
+                                 max_steps=40)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertTrue(la.handle_repl_command(line, session))
+        return provider, buf.getvalue()
+
+    def test_translate_prints_code_without_writing(self):
+        (self.root / "add.py").write_text(
+            "def add(a, b):\n    return a + b\n", encoding="utf-8")
+        provider, out = self._run(
+            "/translate add.py javascript",
+            [{"text": "function add(a, b) { return a + b; }",
+              "tool_calls": []}])
+        self.assertEqual(provider.calls, 1)
+        self.assertIn("function add(a, b)", out)
+        self.assertIn("--write", out)
+        self.assertFalse((self.root / "add.js").exists())
+
+    def test_translate_write_saves_sibling_and_strips_fence(self):
+        (self.root / "add.js").write_text(
+            "function add(a, b) { return a + b; }\n", encoding="utf-8")
+        _provider, out = self._run(
+            "/translate add.js rust --write",
+            [{"text": "```rust\nfn add(a: i64, b: i64) -> i64 "
+                      "{ a + b }\n```", "tool_calls": []}])
+        self.assertIn("Wrote add.rs", out)
+        self.assertEqual(
+            (self.root / "add.rs").read_text(encoding="utf-8"),
+            "fn add(a: i64, b: i64) -> i64 { a + b }\n")
+
+    def test_translate_write_never_overwrites(self):
+        (self.root / "add.py").write_text("x = 1\n", encoding="utf-8")
+        (self.root / "add.rs").write_text("fn main() {}\n",
+                                          encoding="utf-8")
+        provider, out = self._run("/translate add.py rs --write", [])
+        self.assertIn("already exists", out)
+        self.assertEqual(provider.calls, 0)
+        self.assertEqual((self.root / "add.rs").read_text(
+            encoding="utf-8"), "fn main() {}\n")
+
+    def test_translate_clean_errors(self):
+        (self.root / "add.py").write_text("x = 1\n", encoding="utf-8")
+        (self.root / "notes.txt").write_text("hi\n", encoding="utf-8")
+        for line, needle in (
+                ("/translate", "usage: /translate"),
+                ("/translate add.py go", "unsupported target language"),
+                ("/translate add.py python", "already Python"),
+                ("/translate missing.py rust", "no such file"),
+                ("/translate notes.txt rust", "not a Python"),
+                ("/translate ../outside.py rust", "outside the project")):
+            provider, out = self._run(line, [])
+            self.assertIn(needle, out, line)
+            self.assertEqual(provider.calls, 0, line)
+
+
 class TestPriorReadEnforcement(unittest.TestCase):
     """Issue #23: refuse to edit files the agent has not read."""
 
