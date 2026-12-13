@@ -42,7 +42,10 @@ pip install loophalt
 ```
 
 Every flag, REPL command, config key and environment variable is
-documented in the [CLI reference](docs/cli-reference.md).
+documented in the [CLI reference](docs/cli-reference.md). If the
+install fails, see [docs/troubleshooting.md](docs/troubleshooting.md)
+for the common errors (old Python, `externally-managed-environment`,
+`hukix: command not found`, missing scanner) and their fixes.
 
 ## Configure a model
 
@@ -385,7 +388,7 @@ to its token count; `HUKIX_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 813 tests, no network or API key —
+python3 -m unittest tests.selftest   # 815 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```
