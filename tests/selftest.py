@@ -16209,6 +16209,81 @@ class TestEvalHarness(unittest.TestCase):
 
 
 
+
+class TestCostLens(unittest.TestCase):
+    # Issue #355: cost_lens prices a feature's running cost before
+    # it is built, with the session meter's price table.
+    def test_priced_feature_maths(self):
+        report = la.cost_lens_estimate(
+            "Summarise support tickets", calls_per_day=1000,
+            input_tokens_per_call=2000, output_tokens_per_call=500,
+            provider_name="anthropic", model="claude-sonnet-4-5")
+        # (2000*3 + 500*15) / 1M = $0.0135 per call.
+        self.assertAlmostEqual(report["cost_per_call_usd"], 0.0135)
+        self.assertAlmostEqual(report["cost_per_day_usd"], 13.5)
+        self.assertAlmostEqual(report["cost_per_month_usd"], 405.0)
+        self.assertAlmostEqual(report["cost_per_year_usd"], 4927.5)
+        self.assertEqual(report["tokens_per_day"], 2_500_000)
+        self.assertFalse(report["tokens_guessed"])
+        text = la.format_cost_lens(report)
+        self.assertIn("$0.0135/call", text)
+        self.assertIn("$405.00/month", text)
+
+    def test_cached_share_and_pricing_override(self):
+        report = la.cost_lens_estimate(
+            "Chat over docs", calls_per_day=10,
+            input_tokens_per_call=10000, output_tokens_per_call=0,
+            cached_input_share=0.9,
+            provider_name="anthropic", model="claude-sonnet-4-5")
+        self.assertEqual(report["cached_input_tokens_per_call"], 9000)
+        # (1000*3 + 9000*0.30) / 1M
+        self.assertAlmostEqual(report["cost_per_call_usd"], 0.0057)
+        overridden = la.cost_lens_estimate(
+            "Chat", calls_per_day=1, input_tokens_per_call=1_000_000,
+            output_tokens_per_call=0, provider_name="acme", model="acme-1",
+            pricing={"acme/acme-1": {"input": 1.0, "output": 2.0}})
+        self.assertAlmostEqual(overridden["cost_per_call_usd"], 1.0)
+
+    def test_guessed_tokens_and_unpriced_model(self):
+        report = la.cost_lens_estimate(
+            "Mystery feature", provider_name="acme", model="acme-1")
+        self.assertTrue(report["tokens_guessed"])
+        self.assertIsNone(report["cost_per_call_usd"])
+        self.assertIsNone(report["cost_per_month_usd"])
+        self.assertGreater(report["tokens_per_day"], 0)
+        text = la.format_cost_lens(report)
+        self.assertIn("rough guess", text)
+        self.assertIn("Cost unknown", text)
+        local = la.cost_lens_estimate(
+            "Local summariser", calls_per_day=5,
+            input_tokens_per_call=1000, output_tokens_per_call=100,
+            provider_name="ollama", model="qwen2.5-coder")
+        self.assertEqual(local["cost_per_month_usd"], 0.0)
+
+    def test_validation_and_tool_registration(self):
+        for kwargs in ({"feature": ""},
+                       {"feature": "x", "calls_per_day": 0},
+                       {"feature": "x", "calls_per_day": "many"},
+                       {"feature": "x", "cached_input_share": 1.5}):
+            with self.assertRaises(la.ToolError, msg=str(kwargs)):
+                la.cost_lens_estimate(**kwargs)
+        tmp = tempfile.mkdtemp(prefix="hukix-costlens-")
+        try:
+            ctx = la.Context(tmp, print_fn=lambda text: None)
+            out = la.tool_cost_lens(
+                ctx, "Summarise tickets", calls_per_day=100,
+                input_tokens_per_call=2000, output_tokens_per_call=500,
+                provider="anthropic", model="claude-sonnet-4-5")
+            self.assertIn("Cost Lens: Summarise tickets", out)
+            self.assertIn("$40.50/month", out)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        self.assertIn("cost_lens", la.TOOL_FUNCS)
+        self.assertIn("cost_lens", {s["name"] for s in la.TOOL_SPECS})
+        self.assertIn("cost_lens", la.READ_ONLY_TOOLS)
+        self.assertNotIn("cost_lens", la.WRITE_TOOLS)
+
+
 class TestCostAccounting(unittest.TestCase):
     # Issue #35: session cost accounting — a built-in price table
     # (overridable in config) converts usage to an estimated USD
