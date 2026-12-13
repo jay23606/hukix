@@ -1,0 +1,1 @@
+- Fixed `search_code` fallback leaking through file symlinks that escape the project root: symlinked files pointing outside the root are now skipped, matching the existing directory-symlink guard.
