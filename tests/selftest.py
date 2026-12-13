@@ -16872,5 +16872,103 @@ class TestOwnershipMap(unittest.TestCase):
         self.assertIn("large.py", out)
 
 
+class TestDryRun(unittest.TestCase):
+    """Selftests for dry-run mode (issue #413)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.printed = []
+        self.ctx = la.Context(self.root, auto_yes=True, dry_run=True,
+                              print_fn=self.printed.append)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_write_file_preview_creates_nothing(self):
+        result = la.run_tool(self.ctx, "write_file",
+                             {"path": "new.py", "content": "x = 1\n"})
+        self.assertIn("dry-run: would create new.py", result)
+        self.assertIn("+x = 1", result)
+        self.assertFalse((self.root / "new.py").exists())
+        self.assertEqual(len(self.ctx.dry_run_log), 1)
+        self.assertTrue(any("[dry-run]" in line for line in self.printed))
+
+    def test_edit_and_delete_previews_leave_file_unchanged(self):
+        (self.root / "a.py").write_text("x = 1\ny = 2\n")
+        result = la.run_tool(self.ctx, "edit_file",
+                             {"path": "a.py", "old_text": "x = 1",
+                              "new_text": "x = 10"})
+        self.assertIn("dry-run: would edit a.py", result)
+        self.assertIn("-x = 1", result)
+        self.assertIn("+x = 10", result)
+        deleted = la.run_tool(self.ctx, "delete_file", {"path": "a.py"})
+        self.assertIn("dry-run: would delete a.py", deleted)
+        self.assertEqual((self.root / "a.py").read_text(), "x = 1\ny = 2\n")
+
+    def test_would_have_failed_calls_still_error(self):
+        (self.root / "a.py").write_text("x = 1\nx = 1\n")
+        missing = la.run_tool(self.ctx, "edit_file",
+                              {"path": "a.py", "old_text": "zzz",
+                               "new_text": "q"})
+        self.assertTrue(missing.startswith("error:"), missing)
+        ambiguous = la.run_tool(self.ctx, "edit_file",
+                                {"path": "a.py", "old_text": "x = 1",
+                                 "new_text": "x = 2"})
+        self.assertIn("appears 2 times", ambiguous)
+        self.assertEqual(self.ctx.dry_run_log, [])
+
+    def test_shell_and_move_are_previewed_not_executed(self):
+        (self.root / "a.py").write_text("x = 1\n")
+        shell = la.run_tool(self.ctx, "run_shell",
+                            {"command": "touch touched.txt"})
+        self.assertIn("dry-run: would run", shell)
+        self.assertFalse((self.root / "touched.txt").exists())
+        moved = la.run_tool(self.ctx, "move_file",
+                            {"src": "a.py", "dst": "b.py"})
+        self.assertIn("would move a.py to b.py", moved)
+        self.assertTrue((self.root / "a.py").exists())
+        self.assertFalse((self.root / "b.py").exists())
+
+    def test_reads_still_work_and_summary_lists_previews(self):
+        (self.root / "a.py").write_text("hello\n")
+        read = la.run_tool(self.ctx, "read_file", {"path": "a.py"})
+        self.assertIn("hello", read)
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "b.py", "content": "y = 2\n"})
+        summary = la.format_dry_run_summary(self.ctx)
+        self.assertIn("1 change(s) previewed, nothing was written", summary)
+        self.assertIn("would create b.py", summary)
+
+    def test_off_by_default_and_plan_mode_still_refuses(self):
+        plain = la.Context(self.root, auto_yes=True, print_fn=lambda s: None)
+        self.assertFalse(plain.dry_run)
+        result = la.run_tool(plain, "write_file",
+                             {"path": "real.py", "content": "z = 3\n"})
+        self.assertIn("wrote real.py", result)
+        self.assertTrue((self.root / "real.py").exists())
+        both = la.Context(self.root, auto_yes=True, plan_mode=True,
+                          dry_run=True, print_fn=lambda s: None)
+        refused = la.run_tool(both, "write_file",
+                              {"path": "no.py", "content": "z = 3\n"})
+        self.assertIn("plan mode is ON", refused)
+        self.assertFalse((self.root / "no.py").exists())
+
+    def test_cli_flag_wires_dry_run(self):
+        seen = {}
+
+        def fake_turn(provider, ctx, messages, prompt, **kwargs):
+            seen["ctx"] = ctx
+            return "done"
+
+        with patch.object(la, "make_provider",
+                          return_value=_CompletingProvider()), \
+                patch.object(la, "agent_turn", fake_turn):
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                rc = la.main(["--cwd", str(self.root), "--dry-run", "do it"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(seen["ctx"].dry_run)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
