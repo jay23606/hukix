@@ -433,15 +433,15 @@ TOOL_SPECS = [
     {
         "name": "repo_diagram",
         "description": ("Draw a Mermaid architecture diagram of a project directory from "
-                        "its real import graph: Python imports (ast) and JS/TS "
+                        "its real import graph: Python imports via ``ast``, JS/TS "
                         "import/require edges, grouped by top-level directory and "
-                        "capped at max_components components (default 34). Every node "
+                        "capped at ``max_components`` components (default 34). Every node "
                         "links to a real file or directory path in the tree — paths are "
                         "validated before rendering, so no node is ever invented — and "
-                        "the diagram is compiled deterministically, so paste it into "
+                        "the Mermaid source is compiled deterministically, so paste it into "
                         "any Mermaid renderer unchanged. Returns the Mermaid source "
                         "plus the component list; add only a short explanation around "
-                        "it, never write diagram syntax yourself."),
+                        "it, never write diagram syntax."),
         "properties": {
             "path": {"type": "string", "description": "Directory relative to the project root"},
             "max_components": {"type": "integer", "description": "Maximum components in the diagram (default 34)"},
@@ -456,6 +456,17 @@ TOOL_SPECS = [
                        "the repo is empty."),
         "properties": {
             "path": {"type": "string", "description": "Directory relative to the project root (default: .)"},
+        },
+        "required": [],
+    }, {
+        "name": "ownership_map",
+        "description": ("Shows an ownership map of the project: which parts "
+                        "of the codebase are understood by which tools or "
+                        "components. Reports file paths, sizes, and which "
+                        "loophalt rules apply, giving a view of code "
+                        "comprehension across the project."),
+        "properties": {
+            "path": {"type": "string", "description": "Directory relative to the project root (default: the root)"},
         },
         "required": [],
     }, {
@@ -3376,6 +3387,71 @@ def tool_repo_style(ctx, path="."):
     """
     summary = scan_repo_style(ctx.root)
     return summary
+
+
+def tool_ownership_map(ctx, path="."):
+    """Show an ownership map of the project: which parts of the codebase
+    are understood by which tools or components.
+
+    Reports file paths, sizes, and which loophalt rules apply, giving
+    a view of code comprehension across the project.
+    """
+    from hukix import _is_ignored, _gitignore_rules, READ_ONLY_TOOLS, WRITE_TOOLS
+
+    base = _resolve(ctx, path)
+    if not base.is_dir():
+        raise ToolError("not a directory: %s" % path)
+
+    rules = [] if ctx.no_network else _gitignore_rules(ctx.root)
+    rels = tool_list_files(ctx, path=".", pattern=None)
+    rels = [ln for ln in rels.splitlines() if ln and not ln.startswith("... [listing")]
+    included = []
+    skipped = []
+    for rel in sorted(rels):
+        full = base / rel
+        if not full.is_file():
+            continue
+        name = full.name.lower()
+        size = full.stat().st_size
+        # Check loophalt scanner availability
+        has_scanner = ctx.scanner is not None
+        # Check if file has been read in this session
+        was_read = rel in ctx.read_registry
+        # Determine which tools can understand this file
+        understanding = []
+        if "read_file" in READ_ONLY_TOOLS:
+            understanding.append("read_file")
+        if "grep" in READ_ONLY_TOOLS:
+            understanding.append("grep")
+        if "search_code" in READ_ONLY_TOOLS:
+            understanding.append("search_code")
+        if "loophalt_scan" in READ_ONLY_TOOLS and has_scanner:
+            understanding.append("loophalt_scan")
+        # Check gitignore status
+        ignored = _is_ignored(rel, False, rules)
+        if ignored:
+            understanding.append("(ignored)")
+        included.append({
+            "path": rel,
+            "size": size,
+            "understanding": ", ".join(understanding),
+            "ignored": ignored,
+        })
+    lines = ["Ownership map for %s" % (path or "."),
+             "Total files: %d" % len(included),
+             ""]
+    for f in included:
+        markers = []
+        if f["ignored"]:
+            markers.append("IGNORED")
+        if f["size"] > 10000:
+            markers.append("LARGE")
+        summary = "%s (%d bytes) [%s]" % (f["path"], f["size"],
+                                          f["understanding"])
+        if markers:
+            summary += " " + " | ".join(markers)
+        lines.append("- " + summary)
+    return "\n".join(lines)
 
 
 # repo_wiki (issue #299): generated module docs with source-cited Q&A.
@@ -7983,6 +8059,7 @@ TOOL_FUNCS = {
     "list_files": tool_list_files,
     "repo_digest": tool_repo_digest,
     "repo_diagram": tool_repo_diagram,
+    "ownership_map": tool_ownership_map,
     "repo_wiki": tool_repo_wiki,
     "repo_style": tool_repo_style,
     "setup_manual": tool_setup_manual,
