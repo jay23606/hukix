@@ -14,6 +14,76 @@
   broken) in its final summary instead of claiming a clean finish.
   7 new selftests.
 
+- Shell allowlist: an escaped quote no longer hides a chained
+  command. `_shell_has_chaining` toggled its quote state on every
+  quote character, so `echo \"; <anything>; echo \"` looked like one
+  quoted argument and ran without the approval prompt even though
+  the shell treats `\"` as a literal quote and `;` as a separator.
+  The scanner now skips the character after a backslash (except
+  inside single quotes, where backslash is literal), which also
+  stops `echo \$(id)` prompting for a substitution that never runs.
+  1 new selftest (886 total).
+
+- Session cost accounting (fixes #35). A small built-in price table (USD per 1M tokens, per provider/model, overridable in `.hukix.json` with the `pricing` key) converts usage to an estimated USD figure; the per-turn line and the session summary (`/cost`, printed on exit, saved with the session and shown in exports) show tokens and estimated cost side by side, always labelled as an estimate. Costs accumulate across compaction (the summariser call is counted) and sub-agent runs (a child's spend rolls into the parent total), and selftests cover the arithmetic for each provider's usage shape, including cached-token pricing (Anthropic `cache_read_input_tokens`, OpenAI `prompt_tokens_details.cached_tokens`, Gemini `cachedContentTokenCount`). 22 new selftests (875 total).
+
+- Run reports preserve partial work on fatal failure (fixes #80). When a run ends abnormally — step/budget/token cap, loop detection, provider outage, crash, malformed-call stop, or Ctrl-C — Hukix writes a run report next to the session (`~/.hukix/sessions/<name>.run-report.json`) with the task, the stop reason, the files changed in the session with a diff summary, and the last known todo state, and saves the transcript so far; the next `--resume` / `--continue` (or `/resume`) surfaces it ("last run ended abnormally — run report available"). A provisional report is written before the turn runs and refreshed after every tool step, so even a SIGKILL mid-turn leaves one behind; normal completions write no failure report (and clear a stale one), and the machine-readable result reports the path as `run_report`. 14 new selftests (853 total).
+
+- New `repo_style` tool (fixes #345): samples the repo and returns a
+  short style summary inferring naming conventions, formatting, and
+  test placement from the existing code — layout and root files,
+  Python naming, `.editorconfig` / Black / Ruff / mypy config, test
+  placement, and CI workflows — with every fact verified on disk.
+  No summary when the repo is empty, and the summary is also loaded
+  into the system prompt. 6 new selftests (832 total).
+- Loop detection (fixes #7). The agent loop now counts identical
+  (tool, arguments) calls per run — arguments are canonicalised, so
+  dict key order does not disguise a repeat, and interleaving different
+  calls does not reset a count. The 3rd identical call still runs but
+  its result carries a system observation telling the model it is
+  looping and must change approach; the 5th is not executed and stops
+  the run with a clear message (outcome `loop_detected`, exit code 3
+  in one-shot mode). Sub-agent runs get their own counters, so a
+  child's repeats never count against the parent or a sibling.
+  7 new selftests (839 total).
+- Task-success eval harness (fixes #13). New `evals/` folder with a
+  runner (`evals/run_evals.py`) that copies each task's fixture to a
+  temp directory, runs the agent one-shot there (configurable via
+  `--agent-cmd` template, so tests use a scripted fake agent), then
+  runs the task's checker and reports pass/fail per task with a
+  summary and exit code. Five starter tasks — fix-the-bug,
+  add-a-function, rename-across-files, write-a-test, follow-the-spec —
+  each with an instruction, a tiny fixture and a stdlib-only checker.
+  Every checker inspects the requested change itself so a no-op agent
+  fails (the rename checker verifies the old name is gone, not just
+  that behaviour still works; write-a-test re-runs the new tests
+  against a deliberately broken implementation). 6 new selftests
+  (885 total).
+
+- `backend-patterns` skill adapted for Hukix (fixes #375): a third
+  worked example ships in `.hukix/skills/backend-patterns/`, adapted
+  from the ECC backend-patterns skill (affaan-m/ECC) for the Flask,
+  FastAPI, Express and Next.js scaffolds Hukix ships. It covers
+  resource-based API design with pagination and one JSON error
+  shape, handler/service/repository layering, boundary validation
+  with centralised errors, query discipline (needed columns only,
+  N+1 batch-fetch, indexes, parameterised queries, transactions),
+  per-resource auth checks, cache-aside with invalidation and
+  shared-store rate limiting, idempotent background jobs with
+  bounded backoff, and secret-free structured logging, ending with
+  a Hukix verification step (project tests, endpoint error paths,
+  `loophalt_scan`). `docs/writing-skills.md` and the README list it
+  alongside `release-notes` and `test-writing`, and the shipped-
+  examples selftests load it and run it through `use_skill`.
+
+- `change-impact` skill (adapted from the ECC change-impact skill).
+  `.hukix/skills/change-impact/SKILL.md` ships with the repo's other
+  skills: it performs evidence-based impact analysis for a Hukix
+  change before and after it (blast radius, affected code, data,
+  interfaces, tests, docs, rollback) using real evidence from
+  `read_file`, `grep`, `list_files`, `git grep` and `git diff`, and
+  compares the completed diff with the planned impact. The shipped
+  examples now load through the selftests, and the writing-skills
+  guide and README list it.
 - `.gitignore` leading-slash patterns now work: `/generated/` and
   `/root-only.txt` anchor to the project root (and `!/important.log`
   re-includes only the root file), as git specifies and the
@@ -94,6 +164,19 @@
   unknown instead of guessed, and nothing is written or run.
   Pattern learned from gitmanual (MIT); implementation is Hukix's
   own. 5 new selftests (809 total).
+
+- `repo_digest` remote mode hardened (follow-up to #300): the
+  GitHub API size is checked before downloading, so an oversized
+  repo is refused without a clone; a missing or private repo now
+  fails with a clear "not found or private" message instead of a
+  raw git error (and git can no longer block on a credential
+  prompt); a `/tree/<branch>/<subdir>` URL whose subdir escapes
+  the clone (`../../etc`, encoded or via symlink) or whose branch
+  would reach git as an option is refused; and remote digests
+  honour `--no-network` like the other outbound tools. The API
+  check is unauthenticated and token-free, and the post-clone
+  byte cap still applies when the size is unknown. 4 new
+  selftests (808 total).
 - New read-only `repo_digest` tool: packs a project directory (or one
   subdirectory, optionally glob-filtered) into a single prompt-ready
   text digest — summary with file count, bytes and estimated tokens,

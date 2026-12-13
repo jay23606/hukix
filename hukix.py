@@ -35,11 +35,12 @@ Usage:
   hukix --run-automations                  # run due automations (for cron)
   hukix --json "add a login form"          # one-shot; prints one JSON object
                                              # {"outcome", "stop_reason", "exit_code", "text", "steps",
-                                             #  "usage", ...} (see docs/cli-reference.md)
+                                             #  "usage", "run_report", ...} (see docs/cli-reference.md)
   hukix --output-format json "..."         # same as --json
   hukix --output-format stream-json "..."  # one-shot; NDJSON events as they happen
   hukix skills install <git-url>   # install a skill pack (list / update / remove manage it)
   hukix wiki [build|ask|status]   # generate the repo wiki under .hukix/wiki/ (overview + module pages)
+  hukix diary [list|add|weekly]   # error diary: list it, record an error, or run the weekly review
 
 Part of the Loophalt family: https://github.com/loophalt
 Scanner: https://github.com/loophalt/loophalt
@@ -55,6 +56,7 @@ import hashlib
 import io
 import ipaddress
 import json
+import keyword
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -79,6 +81,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
+import zlib
 from pathlib import Path
 
 try:
@@ -121,13 +124,17 @@ TURN_BUDGET_CAP = "budget_cap"
 # Issue #56: the run stopped because cumulative session tokens reached
 # the --session-token-budget cap. Reported like budget_cap (exit 3).
 TURN_TOKEN_LIMIT = "token_limit"
+# Issue #7: the run stopped because the model repeated the identical
+# (tool, arguments) call LOOP_STOP_AT times in one run. Reported like
+# step_cap (exit code 3).
+TURN_LOOP_DETECTED = "loop_detected"
 # Default fraction of the session token budget at which the user is
 # warned (issue #56); override with token_budget_warn_threshold.
 DEFAULT_TOKEN_BUDGET_WARN_THRESHOLD = 0.8
 STOP_REASONS = frozenset({
     TURN_COMPLETED, TURN_STEP_CAP, TURN_PROVIDER_ERROR,
     TURN_INTERRUPTED, TURN_MALFORMED_CALL, TURN_BUDGET_CAP,
-    TURN_TOKEN_LIMIT,
+    TURN_TOKEN_LIMIT, TURN_LOOP_DETECTED,
 })
 
 
@@ -146,7 +153,7 @@ class TurnResult(str):
     """
 
     def __new__(cls, text="", stop_reason=TURN_COMPLETED, steps=0,
-                usage=None, cost_usd=0.0):
+                usage=None, cost_usd=0.0, proof_receipt=None):
         if stop_reason not in STOP_REASONS:
             raise ValueError("unknown stop reason %r (expected one of %s)"
                              % (stop_reason, ", ".join(sorted(STOP_REASONS))))
@@ -154,6 +161,8 @@ class TurnResult(str):
         obj.text = str(text or "")
         obj.stop_reason = stop_reason
         obj.steps = int(steps)
+        obj.proof_receipt = proof_receipt or (
+            f"proof: stop_reason={stop_reason}, steps={steps}")
         usage = usage or {}
         obj.usage = {"input": int(usage.get("input", 0) or 0),
                      "output": int(usage.get("output", 0) or 0)}
@@ -173,9 +182,21 @@ class TurnResult(str):
 # each time; once the cap is spent the turn fails with TURN_MALFORMED_CALL.
 MAX_REQUERIES = 2
 
+# Loop detection (fixes #7): identical (tool, arguments) calls are counted
+# per run — one agent_turn invocation, so a sub-agent's counters are its
+# own and never shared with the parent run. The 3rd identical call still
+# runs but its result carries a corrective observation telling the model
+# it is looping; the 5th is not executed and stops the run instead
+# (TURN_LOOP_DETECTED). Counts accumulate for the whole run: interleaving
+# different calls does not reset a signature's count, so an A/B/A/B/A
+# cycle is caught just like A/A/A.
+LOOP_WARN_AT = 3
+LOOP_STOP_AT = 5
+
 SYSTEM_PROMPT = """You are Hukix, a coding agent working in the user's project directory from their terminal. Your headline job: take one prompt and deliver a complete, working website or app — plan it, write all the files, run the build, fix what breaks, and prove the result works.
 
 How you work:
+- Questions First: before starting large or complex tasks, ask the user clarifying questions to ensure you understand the task correctly. Use the `ask_user` tool (2-4 options) when a decision is genuinely yours to make; in headless/one-shot mode you may proceed with your best judgement and state your assumption.
 - Use the tools to inspect the project before changing it. Read the relevant files first; never guess at code you have not seen.
 - Make the smallest change that fully solves the task. Match the project's existing style, naming and dependencies. Do not add new dependencies unless the task requires them.
 - After writing or editing code, verify your work: run the project's tests or the relevant command with run_shell when one exists.
@@ -217,6 +238,9 @@ IMAGE_MEDIA_TYPES = {
     ".webp": "image/webp",
 }
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
+MAX_PDF_BYTES = 20 * 1024 * 1024  # refuse larger files instead of parsing them
+MAX_PDF_PAGES = 50  # pages returned by one read_pdf call
+MAX_PDF_STREAM_BYTES = 50 * 1024 * 1024  # cap on one decompressed stream
 MAX_IMAGE_DIMENSION = 1568
 RETRY_MAX_DELAY = 120.0  # seconds; no single retry wait exceeds this
 PROVIDER_CALL_BUDGET = 600.0  # seconds; overall cap on one non-streaming provider call
@@ -328,6 +352,21 @@ TOOL_SPECS = [
         "required": ["path"],
     },
     {
+        "name": "read_pdf",
+        "description": ("Extract the text of a local PDF (a spec, invoice, paper or contract), page by page, "
+                        "instead of reading its bytes. Standard library only: unencrypted PDFs with "
+                        "uncompressed or Flate-compressed text. At most %d pages per call; pass "
+                        "start_page/end_page for a range. Encrypted PDFs, scanned images and fonts "
+                        "without a Unicode mapping are reported as such, never guessed."
+                        % MAX_PDF_PAGES),
+        "properties": {
+            "path": {"type": "string", "description": "Path relative to the project root"},
+            "start_page": {"type": "integer", "description": "First page to read (1-based, default 1)"},
+            "end_page": {"type": "integer", "description": "Last page to read (inclusive, default the last page)"},
+        },
+        "required": ["path"],
+    },
+    {
         "name": "write_file",
         "description": "Create a file, or completely overwrite an existing one, with the given content. Parent directories are created as needed. Overwriting an existing file requires having read it in this session first (prior-read rule); creating a new file does not. A file that changed or was deleted since you read it is refused.",
         "properties": {
@@ -381,6 +420,24 @@ TOOL_SPECS = [
         "required": ["fact"],
     },
     {
+        "name": "log_error",
+        "description": ("Record one failure and the lesson learned from fixing it "
+                        "in the error diary (.hukix/error-diary.md, plain Markdown), "
+                        "so the weekly review can promote recurring lessons into "
+                        "auto-memory. Use it after fixing a non-trivial error or a "
+                        "repeated failure: category is the tool or area (e.g. "
+                        "run_shell, edit_file, tests), summary is what went wrong "
+                        "in one line, lesson is what to do instead next time. "
+                        "Failed tool calls are also recorded automatically, without "
+                        "a lesson. Never record secrets: flagged text is refused."),
+        "properties": {
+            "category": {"type": "string", "description": "Tool or area the error belongs to (e.g. run_shell, tests)"},
+            "summary": {"type": "string", "description": "What went wrong, in one line"},
+            "lesson": {"type": "string", "description": "What to do instead next time, in one line"},
+        },
+        "required": ["category", "summary"],
+    },
+    {
         "name": "list_files",
         "description": ("List the files in a project directory (recursive, skipping .git, node_modules, "
                         "__pycache__ and other noise). Respects .gitignore by default. "
@@ -428,6 +485,17 @@ TOOL_SPECS = [
         "properties": {
             "path": {"type": "string", "description": "Directory relative to the project root"},
             "max_components": {"type": "integer", "description": "Maximum components in the diagram (default 34)"},
+        },
+        "required": [],
+    },
+    {
+        "name": "repo_style",
+        "description": ("Sample the repo and return a short style summary "
+                       "inferring naming conventions, formatting, and test "
+                       "placement from the existing code. No summary when "
+                       "the repo is empty."),
+        "properties": {
+            "path": {"type": "string", "description": "Directory relative to the project root (default: .)"},
         },
         "required": [],
     }, {
@@ -489,22 +557,29 @@ TOOL_SPECS = [
         "name": "lsp",
         "description": ("Ask a Python language server (pyright or jedi-language-server, "
                         "started lazily on first use and shut down with the session) "
-                        "about a Python file: action 'definition' or 'references' "
-                        "for the symbol at path/line/character (1-based), or "
-                        "'diagnostics' for the errors and warnings the server "
-                        "reports for path. Returns file:line:column locations with "
-                        "the source line, or severity/message diagnostics, capped "
-                        "at 100. Needs a server installed (pip install pyright or "
+                        "about a Python file: action 'definition', 'references' "
+                        "or 'hover' (type/docstring text) for the symbol at "
+                        "path/line/character (1-based), 'diagnostics' for the "
+                        "errors and warnings the server reports for path, or "
+                        "'rename' with new_name to rename the symbol across the "
+                        "project (edits are checkpointed, so /undo reverts them; "
+                        "edits outside the project root are refused). Returns "
+                        "file:line:column locations with the source line, hover "
+                        "text, or severity/message diagnostics, capped at 100. "
+                        "Needs a server installed (pip install pyright or "
                         "pip install jedi-language-server; override the command "
                         "with HUKIX_LSP_PYTHON) — without one it returns a clear "
                         "error naming what to install instead of guessing. Prefer "
                         "this over grep for cross-file definitions and references."),
         "properties": {
-            "action": {"type": "string", "enum": ["definition", "references", "diagnostics"],
+            "action": {"type": "string",
+                       "enum": ["definition", "references", "diagnostics",
+                                "hover", "rename"],
                        "description": "What to ask the language server"},
             "path": {"type": "string", "description": "Python file relative to the project root"},
-            "line": {"type": "integer", "description": "1-based line of the symbol (definition/references)"},
-            "character": {"type": "integer", "description": "1-based column of the symbol (definition/references)"},
+            "line": {"type": "integer", "description": "1-based line of the symbol (definition/references/hover/rename)"},
+            "character": {"type": "integer", "description": "1-based column of the symbol (definition/references/hover/rename)"},
+            "new_name": {"type": "string", "description": "New identifier for the symbol (rename only)"},
         },
         "required": ["action", "path"],
     },
@@ -1067,7 +1142,7 @@ class Context:
                  shell_env_allowlist=None, no_network=False,
                  interactive=False, trusted=True, small_model=None,
                  fallback_providers=None,
-                 shell_session_idle_timeout=900):
+                 shell_session_idle_timeout=900, pricing=None):
         self.root = Path(root).resolve()
         self.auto_yes = auto_yes
         self.scanner = scanner  # explicit path to loophalt.py, or None
@@ -1107,6 +1182,10 @@ class Context:
         # Name of the session this context belongs to, when known;
         # recorded as the origin of auto-memory facts (issue #50).
         self.session_name = None
+        # Issue #80: session name this turn's run report is written
+        # under, or None when this context writes no report (sub-agents
+        # and automation runs). Set by main() around live turns only.
+        self.run_report_name = None
         self.depth = depth      # 0 = main agent; sub-agents run at depth+1
         self.provider = provider  # set by agent_turn; spawn_agent needs it
         # Image payload for the next tool message (issue #19):
@@ -1179,6 +1258,23 @@ class Context:
         # as the token usage above, priced by estimate_cost_usd. The
         # --max-budget-usd cap is checked against this total.
         self.session_cost_usd = 0.0
+        # Session cost accounting (issue #35): cached input tokens are
+        # a subset of usage_input (every provider reports them inside
+        # the input count) and are billed at the cached rate; cost is
+        # accumulated in USD at the rates in force when the tokens were
+        # spent, so a mid-session /model switch prices each leg at its
+        # own model's rates. usage_cost_usd stays None until the first
+        # priced reply lands, so "priced at $0" (a local model) and
+        # "never priced" (an unknown model) stay distinguishable;
+        # usage_unpriced counts replies no price was known for. This
+        # is the honest per-model estimate shown to the user; the
+        # budget cap above keeps its own conservative pricing.
+        self.usage_cost_usd = None
+        self.usage_unpriced = 0
+        # Price overrides from .hukix.json ("pricing"); sub-agents
+        # inherit the parent's table (see _run_child_agent).
+        self.pricing = dict(pricing or {})
+        self._usage_lock = threading.Lock()
         # Session token budget (issue #56): set by agent_turn from its
         # session_token_budget / token_budget_warn_threshold arguments
         # so sub-agents can share the remaining budget. None = no cap.
@@ -1199,6 +1295,40 @@ class Context:
         # which leaves agent_turn behaviour exactly as before.
         self.stream_fn = None
         self.event_fn = None
+
+    def note_usage(self, provider_name, model, usage):
+        """Add one provider reply's usage to the session totals
+        (issue #35). Thread-safe: sub-agents roll their spend into
+        the parent concurrently (see absorb_usage)."""
+        if not isinstance(usage, dict):
+            return
+        in_n = _usage_int(usage.get("input"))
+        out_n = _usage_int(usage.get("output"))
+        cached_n = _usage_int(usage.get("cached_input"))
+        cost = estimate_cost(provider_name, model, usage, self.pricing)
+        with self._usage_lock:
+            self.usage_input += in_n
+            self.usage_output += out_n
+            self.usage_cached_input += cached_n
+            if cost is None:
+                if in_n or out_n:
+                    self.usage_unpriced += 1
+            else:
+                self.usage_cost_usd = (self.usage_cost_usd or 0.0) + cost
+
+    def absorb_usage(self, other):
+        """Roll another context's session totals into this one
+        (issue #35): a sub-agent's spend counts towards the parent's
+        session total, so the per-turn line and the session summary
+        price the whole turn, not just the parent's own calls."""
+        with self._usage_lock:
+            self.usage_input += getattr(other, "usage_input", 0)
+            self.usage_output += getattr(other, "usage_output", 0)
+            self.usage_cached_input += getattr(other, "usage_cached_input", 0)
+            other_cost = getattr(other, "usage_cost_usd", None)
+            if other_cost is not None:
+                self.usage_cost_usd = (self.usage_cost_usd or 0.0) + other_cost
+            self.usage_unpriced += getattr(other, "usage_unpriced", 0)
 
     @staticmethod
     def _registry_key(path):
@@ -1342,6 +1472,28 @@ class Context:
         self.conversation_checkpoints = [
             c for c in self.conversation_checkpoints
             if c.get("id", 0) <= checkpoint_id]
+        return {"checkpoint": target, "undone": undone}
+
+    def undo_last_task(self):
+        """Revert every file change from the last task (fixes #383).
+
+        A task is one user turn: snapshot_conversation records the
+        file-checkpoint seq before it runs, so undoing the task means
+        undoing every file checkpoint recorded after that seq, newest
+        first — creations removed, edits and deletes restored, moves
+        moved back. Unlike rewind_to the conversation is left alone,
+        and the consumed checkpoint is dropped so calling this again
+        steps back one more task. Returns {"checkpoint": cp or None,
+        "undone": [messages]}; cp is None when no task has run yet,
+        and undone is empty when the last task changed no files.
+        """
+        if not self.conversation_checkpoints:
+            return {"checkpoint": None, "undone": []}
+        target = self.conversation_checkpoints.pop()
+        undone = []
+        while (self.checkpoints
+               and self.checkpoints[-1][0] > target.get("file_snapshot_id", 0)):
+            undone.append(self.undo_last())
         return {"checkpoint": target, "undone": undone}
 
     def undo_last(self):
@@ -1655,6 +1807,9 @@ def tool_read_file(ctx, path, start_line=None, end_line=None):
     )
     if is_binary:
         mime_type = mimetypes.guess_type(str(p))[0] or "application/octet-stream"
+        if mime_type == "application/pdf":
+            return ("%s is a PDF file (%d bytes) — read_file cannot show it as text. "
+                    "Use read_pdf to extract its text." % (path, actual_size))
         if mime_type.startswith("image/"):
             return ("%s is an image file (%s, %d bytes) — read_file cannot show it as text. "
                     "Use view_image to look at it."
@@ -1909,6 +2064,711 @@ def tool_view_image(ctx, path):
             % (path, media_type, dims[0], dims[1], len(data),
                " (downscaled to fit the %d px limit)"
                % MAX_IMAGE_DIMENSION if downscaled else ""))
+
+
+class _PdfError(Exception):
+    """A PDF this reader cannot handle; the message names the limitation."""
+
+
+class _PdfRef(tuple):
+    """An indirect reference `n g R`."""
+
+    __slots__ = ()
+
+    def __new__(cls, num, gen):
+        return tuple.__new__(cls, (num, gen))
+
+
+class _PdfName(str):
+    """A PDF name (`/Font`), kept apart from string values."""
+
+    __slots__ = ()
+
+
+class _PdfOp(bytes):
+    """A bare keyword: an operator, `true`, `null`, `obj`, `stream`..."""
+
+    __slots__ = ()
+
+
+_PDF_WS = b" \t\r\n\x0c\x00"
+_PDF_DELIMS = b"()<>[]{}/%"
+_PDF_ESCAPES = {ord("n"): b"\n", ord("r"): b"\r", ord("t"): b"\t",
+                ord("b"): b"\b", ord("f"): b"\x0c", ord("("): b"(",
+                ord(")"): b")", ord("\\"): b"\\"}
+
+
+class _PdfLexer:
+    """Tokens of PDF object syntax and of content streams (ISO 32000 §7.2)."""
+
+    def __init__(self, data, pos=0):
+        self.data = data
+        self.pos = pos
+
+    def _skip_ws(self):
+        data, n = self.data, len(self.data)
+        while self.pos < n:
+            c = data[self.pos]
+            if c in _PDF_WS:
+                self.pos += 1
+            elif c == 0x25:  # % comment to end of line
+                while self.pos < n and data[self.pos] not in b"\r\n":
+                    self.pos += 1
+            else:
+                break
+
+    def next(self):
+        """Return the next (kind, value), or None at the end."""
+        self._skip_ws()
+        data, n = self.data, len(self.data)
+        if self.pos >= n:
+            return None
+        c = data[self.pos]
+        if c == 0x28:  # (
+            return "str", self._literal()
+        if c == 0x3C:  # <
+            if data[self.pos + 1:self.pos + 2] == b"<":
+                self.pos += 2
+                return "<<", None
+            return "str", self._hex()
+        if c == 0x3E:  # >
+            self.pos += 2 if data[self.pos + 1:self.pos + 2] == b">" else 1
+            return ">>", None
+        if c in b"[]{}":
+            self.pos += 1
+            return chr(c), None
+        if c == 0x2F:  # /
+            start = self.pos = self.pos + 1
+            while self.pos < n and data[self.pos] not in _PDF_WS \
+                    and data[self.pos] not in _PDF_DELIMS:
+                self.pos += 1
+            raw = data[start:self.pos]
+            name = re.sub(rb"#([0-9A-Fa-f]{2})",
+                          lambda m: bytes([int(m.group(1), 16)]), raw)
+            return "name", _PdfName(name.decode("latin-1"))
+        start = self.pos
+        while self.pos < n and data[self.pos] not in _PDF_WS \
+                and data[self.pos] not in _PDF_DELIMS:
+            self.pos += 1
+        if self.pos == start:  # a stray ")" or "}": skip it
+            self.pos += 1
+            return self.next()
+        word = data[start:self.pos]
+        if re.fullmatch(rb"[+-]?(\d+\.?\d*|\.\d+)", word):
+            text = word.decode("ascii")
+            return "num", float(text) if "." in text else int(text)
+        return "op", _PdfOp(word)
+
+    def _literal(self):
+        data, n = self.data, len(self.data)
+        self.pos += 1
+        depth, out = 1, bytearray()
+        while self.pos < n:
+            c = data[self.pos]
+            self.pos += 1
+            if c == 0x5C:  # backslash
+                if self.pos >= n:
+                    break
+                e = data[self.pos]
+                self.pos += 1
+                if e in _PDF_ESCAPES:
+                    out += _PDF_ESCAPES[e]
+                elif 0x30 <= e <= 0x37:  # \ddd octal
+                    digits = bytes([e])
+                    while len(digits) < 3 and self.pos < n \
+                            and 0x30 <= data[self.pos] <= 0x37:
+                        digits += data[self.pos:self.pos + 1]
+                        self.pos += 1
+                    out.append(int(digits, 8) & 0xFF)
+                elif e == 0x0D:  # line continuation
+                    if data[self.pos:self.pos + 1] == b"\n":
+                        self.pos += 1
+                elif e != 0x0A:
+                    out.append(e)
+            elif c == 0x28:
+                depth += 1
+                out.append(c)
+            elif c == 0x29:
+                depth -= 1
+                if depth == 0:
+                    break
+                out.append(c)
+            else:
+                out.append(c)
+        return bytes(out)
+
+    def _hex(self):
+        end = self.data.find(b">", self.pos)
+        if end < 0:
+            end = len(self.data)
+        digits = re.sub(rb"[^0-9A-Fa-f]", b"", self.data[self.pos + 1:end])
+        self.pos = end + 1
+        if len(digits) % 2:
+            digits += b"0"
+        return bytes.fromhex(digits.decode("ascii"))
+
+
+def _pdf_value(lex, tok):
+    """Parse one value whose first token is `tok`; refs `n g R` included."""
+    kind, value = tok
+    if kind == "<<":
+        out = {}
+        while True:
+            tok = lex.next()
+            if tok is None or tok[0] == ">>":
+                return out
+            if tok[0] != "name":
+                continue  # malformed: skip what is not a key
+            key = tok[1]
+            tok = lex.next()
+            if tok is None or tok[0] == ">>":
+                return out
+            out[key] = _pdf_value(lex, tok)
+    if kind == "[":
+        items = []
+        while True:
+            tok = lex.next()
+            if tok is None or tok[0] == "]":
+                return items
+            items.append(_pdf_value(lex, tok))
+    if kind == "num" and isinstance(value, int) and value >= 0:
+        save = lex.pos
+        second = lex.next()
+        if second is not None and second[0] == "num" \
+                and isinstance(second[1], int):
+            third = lex.next()
+            if third is not None and third == ("op", b"R"):
+                return _PdfRef(value, second[1])
+        lex.pos = save
+    if kind == "op":
+        if value == b"true":
+            return True
+        if value == b"false":
+            return False
+        if value == b"null":
+            return None
+    return value
+
+
+def _pdf_inflate(data, limit=MAX_PDF_STREAM_BYTES):
+    d = zlib.decompressobj()
+    try:
+        out = d.decompress(data, limit)
+    except zlib.error:
+        # A stream cut short or with a bad checksum still yields what
+        # decompressed before the damage; try that once more, raw.
+        try:
+            out = zlib.decompressobj(-15).decompress(data[2:], limit)
+        except zlib.error:
+            raise _PdfError("a compressed stream is corrupt")
+    if d.unconsumed_tail:
+        raise _PdfError("a stream decompresses to more than %d bytes"
+                        % limit)
+    return out
+
+
+class _PdfDocument:
+    """Just enough of a PDF reader to pull text out of its pages."""
+
+    def __init__(self, data):
+        if not data.lstrip(_PDF_WS)[:5] == b"%PDF-":
+            raise _PdfError("not a PDF file (no %PDF- header)")
+        self.data = data
+        self.objects = {}  # num -> (value, stream start or None)
+        self.trailers = []
+        self._stream_cache = {}
+        self._fonts = {}
+        skip_until = 0
+        for m in re.finditer(rb"(?<![0-9])(\d+)\s+(\d+)\s+obj\b", data):
+            if m.start() < skip_until:
+                continue  # "n g obj" bytes inside a stream are not objects
+            lex = _PdfLexer(data, m.end())
+            tok = lex.next()
+            if tok is None:
+                continue
+            value = _pdf_value(lex, tok)
+            stream_at = None
+            after = lex.next()
+            if isinstance(value, dict) and after == ("op", b"stream"):
+                stream_at = lex.pos
+                if data[stream_at:stream_at + 2] == b"\r\n":
+                    stream_at += 2
+                elif data[stream_at:stream_at + 1] in (b"\n", b"\r"):
+                    stream_at += 1
+                end = data.find(b"endstream", stream_at)
+                skip_until = end if end >= 0 else len(data)
+            # A later definition wins, as in an incremental update.
+            self.objects[int(m.group(1))] = (value, stream_at)
+        for m in re.finditer(rb"trailer\s*<<", data):
+            lex = _PdfLexer(data, m.end() - 2)
+            self.trailers.append(_pdf_value(lex, lex.next()))
+        for num, (value, _) in list(self.objects.items()):
+            if isinstance(value, dict) and value.get("Type") == "XRef":
+                self.trailers.append(value)
+        if any(isinstance(t, dict) and "Encrypt" in t for t in self.trailers):
+            raise _PdfError("the PDF is encrypted; read_pdf only reads "
+                            "unencrypted PDFs")
+        self._load_object_streams()
+
+    def _load_object_streams(self):
+        for num, (value, stream_at) in list(self.objects.items()):
+            if not (isinstance(value, dict) and value.get("Type") == "ObjStm"):
+                continue
+            try:
+                body = self.stream(num)
+                count = int(self.resolve(value.get("N", 0)))
+                first = int(self.resolve(value.get("First", 0)))
+            except (_PdfError, TypeError, ValueError):
+                continue
+            lex = _PdfLexer(body)
+            header = []
+            for _ in range(2 * count):
+                tok = lex.next()
+                if tok is None or tok[0] != "num":
+                    break
+                header.append(int(tok[1]))
+            for i in range(0, len(header) - 1, 2):
+                obj_num, offset = header[i], header[i + 1]
+                if obj_num in self.objects:
+                    continue  # a direct definition takes precedence
+                sub = _PdfLexer(body, first + offset)
+                tok = sub.next()
+                if tok is not None:
+                    self.objects[obj_num] = (_pdf_value(sub, tok), None)
+
+    def resolve(self, value, depth=0):
+        while isinstance(value, _PdfRef) and depth < 32:
+            value = self.objects.get(value[0], (None, None))[0]
+            depth += 1
+        return value
+
+    def _stream_ref_num(self, value):
+        return value[0] if isinstance(value, _PdfRef) else None
+
+    def stream(self, num):
+        """The decoded bytes of stream object `num`."""
+        if num in self._stream_cache:
+            return self._stream_cache[num]
+        value, start = self.objects.get(num, (None, None))
+        if start is None or not isinstance(value, dict):
+            raise _PdfError("object %d is not a stream" % num)
+        data = self.data
+        length = self.resolve(value.get("Length"))
+        raw = None
+        if isinstance(length, int) and 0 <= length <= len(data) - start:
+            tail = data[start + length:start + length + 32].lstrip(_PDF_WS)
+            if tail.startswith(b"endstream"):
+                raw = data[start:start + length]
+        if raw is None:
+            end = data.find(b"endstream", start)
+            if end < 0:
+                raise _PdfError("a stream has no end")
+            raw = data[start:end]
+            if raw.endswith(b"\r\n"):
+                raw = raw[:-2]
+            elif raw.endswith((b"\n", b"\r")):
+                raw = raw[:-1]
+        filters = self.resolve(value.get("Filter"))
+        if filters is None:
+            filters = []
+        elif not isinstance(filters, list):
+            filters = [filters]
+        for f in filters:
+            f = self.resolve(f)
+            if f in ("FlateDecode", "Fl"):
+                raw = _pdf_inflate(raw)
+            elif f in ("ASCII85Decode", "A85"):
+                body = re.sub(rb"\s", b"", raw)
+                if body.startswith(b"<~"):
+                    body = body[2:]
+                body = body.split(b"~>", 1)[0]
+                try:
+                    raw = base64.a85decode(body)
+                except ValueError:
+                    raise _PdfError("an ASCII85 stream is corrupt")
+            elif f in ("ASCIIHexDecode", "AHx"):
+                digits = re.sub(rb"[^0-9A-Fa-f]", b"",
+                                raw.split(b">", 1)[0])
+                if len(digits) % 2:
+                    digits += b"0"
+                raw = bytes.fromhex(digits.decode("ascii"))
+            else:
+                raise _PdfError("stream filter /%s is not supported" % f)
+        self._stream_cache[num] = raw
+        return raw
+
+    def pages(self):
+        """Page dictionaries in order, each with its inherited resources."""
+        root = None
+        for t in reversed(self.trailers):
+            if isinstance(t, dict) and "Root" in t:
+                root = self.resolve(t["Root"])
+                break
+        if not isinstance(root, dict):
+            root = next((v for v, _ in self.objects.values()
+                         if isinstance(v, dict)
+                         and v.get("Type") == "Catalog"), None)
+        out, seen = [], set()
+
+        def walk(node, resources, depth):
+            node_id = id(node)
+            if depth > 64 or node_id in seen or not isinstance(node, dict):
+                return
+            seen.add(node_id)
+            resources = self.resolve(node.get("Resources", resources))
+            kids = self.resolve(node.get("Kids"))
+            if isinstance(kids, list):
+                for kid in kids:
+                    walk(self.resolve(kid), resources, depth + 1)
+            elif node.get("Type") == "Page" or "Contents" in node:
+                out.append((node, resources))
+
+        if isinstance(root, dict):
+            walk(self.resolve(root.get("Pages")), None, 0)
+        if not out:  # no usable page tree: fall back to file order
+            for num in sorted(self.objects):
+                value = self.objects[num][0]
+                if isinstance(value, dict) and value.get("Type") == "Page":
+                    out.append((value, self.resolve(value.get("Resources"))))
+        return out
+
+    def _font(self, ref):
+        key = ref[0] if isinstance(ref, _PdfRef) else id(ref)
+        if key not in self._fonts:
+            self._fonts[key] = _PdfFont(self, self.resolve(ref))
+        return self._fonts[key]
+
+    def page_text(self, page, resources):
+        """Return (text, undecodable) for one page."""
+        contents = page.get("Contents")
+        refs = self.resolve(contents)
+        if not isinstance(refs, list):
+            refs = [contents]
+        chunks = []
+        for ref in refs:
+            num = self._stream_ref_num(ref)
+            if num is not None:
+                chunks.append(self.stream(num))
+        fonts = {}
+        resources = self.resolve(resources)
+        if isinstance(resources, dict):
+            table = self.resolve(resources.get("Font"))
+            if isinstance(table, dict):
+                fonts = {name: ref for name, ref in table.items()}
+        return self._interpret(b"\n".join(chunks), fonts)
+
+    def _interpret(self, content, fonts):
+        lex = _PdfLexer(content)
+        operands, out = [], []
+        font = None
+        font_size = 0
+        run_chars = 0  # characters shown since the last text position
+        undecodable = False
+        last_y = None
+
+        def newline():
+            if out and not out[-1].endswith("\n"):
+                out.append("\n")
+
+        def show(raw):
+            nonlocal undecodable, run_chars
+            if font is None:
+                text = raw.decode("latin-1")
+            else:
+                text = font.decode(raw)
+            if text is None:
+                undecodable = True
+            else:
+                out.append(text)
+                run_chars += len(text)
+
+        while True:
+            tok = lex.next()
+            if tok is None:
+                break
+            if tok[0] != "op":
+                operands.append(_pdf_value(lex, tok))
+                continue
+            op = tok[1]
+            if op == b"ID":  # inline image data: skip to EI
+                m = re.compile(rb"\sEI(?=[\s]|$)").search(content, lex.pos)
+                lex.pos = m.end() if m else len(content)
+            elif op == b"Tf" and len(operands) >= 2:
+                ref = fonts.get(operands[-2])
+                font = self._font(ref) if ref is not None else None
+                if isinstance(operands[-1], (int, float)):
+                    font_size = abs(operands[-1])
+            elif op == b"Tj" and operands:
+                if isinstance(operands[-1], bytes):
+                    show(operands[-1])
+            elif op in (b"'", b'"') and operands:
+                newline()
+                if isinstance(operands[-1], bytes):
+                    show(operands[-1])
+            elif op == b"TJ" and operands and isinstance(operands[-1], list):
+                for item in operands[-1]:
+                    if isinstance(item, bytes):
+                        show(item)
+                    elif isinstance(item, (int, float)) and item < -250:
+                        out.append(" ")
+            elif op in (b"Td", b"TD") and len(operands) >= 2:
+                if operands[-1] != 0:
+                    newline()
+                elif out and not out[-1].endswith((" ", "\n")) \
+                        and operands[-2] > font_size * (0.5 * run_chars + 0.2):
+                    # Glyph widths are not read, so a move counts as a
+                    # word gap only when it is clearly wider than the text
+                    # shown since the last position (about half an em a
+                    # character); a kerning nudge after "T" is not one.
+                    out.append(" ")
+                run_chars = 0
+            elif op == b"Tm" and len(operands) >= 6:
+                y = operands[-1]
+                if last_y is not None and y != last_y:
+                    newline()
+                last_y = y
+                run_chars = 0
+            elif op in (b"T*", b"ET"):
+                newline()
+            operands = []
+        text = "".join(out)
+        text = re.sub(r"[ \t]+\n", "\n", text)
+        text = re.sub(r"\n{3,}", "\n\n", text).strip()
+        return text, undecodable
+
+
+# Glyph names a /Differences array most often uses for ASCII punctuation.
+_PDF_GLYPHS = {
+    "space": " ", "exclam": "!", "quotedbl": '"', "numbersign": "#",
+    "dollar": "$", "percent": "%", "ampersand": "&", "quotesingle": "'",
+    "quoteright": "’", "quoteleft": "‘", "parenleft": "(",
+    "parenright": ")", "asterisk": "*", "plus": "+", "comma": ",",
+    "hyphen": "-", "period": ".", "slash": "/", "colon": ":",
+    "semicolon": ";", "less": "<", "equal": "=", "greater": ">",
+    "question": "?", "at": "@", "bracketleft": "[", "backslash": "\\",
+    "bracketright": "]", "underscore": "_", "braceleft": "{", "bar": "|",
+    "braceright": "}", "asciitilde": "~", "endash": "–",
+    "emdash": "—", "bullet": "•", "quotedblleft": "“",
+    "quotedblright": "”", "fi": "fi", "fl": "fl",
+    "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4",
+    "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9",
+}
+
+
+class _PdfFont:
+    """Maps the byte codes of shown strings to text for one font."""
+
+    def __init__(self, doc, font):
+        self.cmap = {}
+        self.code_len = 1
+        self.composite = isinstance(font, dict) and font.get("Subtype") == "Type0"
+        self.encoding = "cp1252"
+        self.differences = {}
+        if not isinstance(font, dict):
+            return
+        to_unicode = font.get("ToUnicode")
+        if isinstance(to_unicode, _PdfRef):
+            try:
+                self._parse_cmap(doc.stream(to_unicode[0]))
+            except _PdfError:
+                self.cmap = {}
+        if self.composite and not self.cmap:
+            self.code_len = 2
+        encoding = doc.resolve(font.get("Encoding"))
+        if encoding == "MacRomanEncoding":
+            self.encoding = "mac_roman"
+        if isinstance(encoding, dict):
+            if encoding.get("BaseEncoding") == "MacRomanEncoding":
+                self.encoding = "mac_roman"
+            diffs = doc.resolve(encoding.get("Differences"))
+            code = 0
+            for item in diffs if isinstance(diffs, list) else []:
+                if isinstance(item, int):
+                    code = item
+                elif isinstance(item, _PdfName):
+                    char = _pdf_glyph_char(item)
+                    if char is not None:
+                        self.differences[code] = char
+                    code += 1
+
+    def _parse_cmap(self, data):
+        lex = _PdfLexer(data)
+        operands = []
+        lengths = set()
+        while True:
+            tok = lex.next()
+            if tok is None:
+                break
+            if tok[0] != "op":
+                operands.append(_pdf_value(lex, tok))
+                continue
+            op = tok[1]
+            if op == b"endcodespacerange":
+                lengths.update(len(o) for o in operands
+                               if isinstance(o, bytes))
+            elif op == b"endbfchar":
+                for src, dst in zip(operands[0::2], operands[1::2]):
+                    if isinstance(src, bytes) and isinstance(dst, bytes):
+                        self.cmap[src] = _pdf_utf16(dst)
+                        lengths.add(len(src))
+            elif op == b"endbfrange":
+                for i in range(0, len(operands) - 2, 3):
+                    lo, hi, dst = operands[i:i + 3]
+                    if not (isinstance(lo, bytes) and isinstance(hi, bytes)):
+                        continue
+                    width = len(lo)
+                    lengths.add(width)
+                    start = int.from_bytes(lo, "big")
+                    stop = min(int.from_bytes(hi, "big"), start + 0xFFFF)
+                    for k, code in enumerate(range(start, stop + 1)):
+                        src = code.to_bytes(width, "big")
+                        if isinstance(dst, list):
+                            if k < len(dst) and isinstance(dst[k], bytes):
+                                self.cmap[src] = _pdf_utf16(dst[k])
+                        elif isinstance(dst, bytes) and dst:
+                            base = int.from_bytes(dst, "big") + k
+                            self.cmap[src] = _pdf_utf16(
+                                base.to_bytes(len(dst), "big"))
+            if op.startswith(b"end") or op.startswith(b"begin"):
+                operands = []
+        if lengths:
+            self.code_len = max(lengths)
+
+    def decode(self, raw):
+        """Text for the bytes of one shown string; None if it has no mapping."""
+        if self.cmap:
+            out, i, n = [], 0, len(raw)
+            while i < n:
+                for width in (self.code_len, 1, 2, 3, 4):
+                    chunk = raw[i:i + width]
+                    if chunk in self.cmap:
+                        out.append(self.cmap[chunk])
+                        i += width
+                        break
+                else:
+                    i += self.code_len
+            return "".join(out)
+        if self.composite:
+            return None  # two-byte glyph ids with no Unicode mapping
+        out = []
+        for b in raw:
+            char = self.differences.get(b)
+            if char is None:
+                char = bytes([b]).decode(self.encoding, "replace")
+            out.append(char)
+        return "".join(out)
+
+
+def _pdf_utf16(dst):
+    return dst.decode("utf-16-be", "replace")
+
+
+def _pdf_glyph_char(name):
+    if len(name) == 1:
+        return name
+    if name in _PDF_GLYPHS:
+        return _PDF_GLYPHS[name]
+    m = re.fullmatch(r"uni([0-9A-Fa-f]{4})", name)
+    if m:
+        return chr(int(m.group(1), 16))
+    return None
+
+
+def _pdf_page_range(start_page, end_page, total):
+    for name, value in (("start_page", start_page), ("end_page", end_page)):
+        if value is not None and (isinstance(value, bool)
+                                  or not isinstance(value, int) or value < 1):
+            raise ToolError("%s must be a positive integer" % name)
+    first = start_page or 1
+    last = end_page or total
+    if first > total:
+        raise ToolError("start_page %d is past the last page (%d)"
+                        % (first, total))
+    if last < first:
+        raise ToolError("end_page must not be before start_page")
+    return first, min(last, total)
+
+
+def tool_read_pdf(ctx, path, start_page=None, end_page=None):
+    """Extract the text of a local, unencrypted PDF (issue #317).
+
+    Standard library only: objects (also inside object streams) are
+    read by scanning the file, FlateDecode streams are inflated with
+    zlib, and the text-showing operators (Tj, TJ, ', ") of each page
+    are decoded through the font's ToUnicode CMap where there is one.
+    A PDF it cannot read (encrypted, other stream filters, images
+    only, fonts with no Unicode mapping) gets an error that says so,
+    never bytes passed off as text.
+    """
+    p = _resolve(ctx, path)
+    if not p.is_file():
+        raise ToolError("no such file: %s" % path)
+    try:
+        size = p.stat().st_size
+    except OSError as e:
+        raise ToolError("cannot read %s: %s" % (path, e))
+    if size > MAX_PDF_BYTES:
+        raise ToolError("%s is too large for read_pdf (%d bytes; limit %d)"
+                        % (path, size, MAX_PDF_BYTES))
+    try:
+        data = p.read_bytes()
+    except OSError as e:
+        raise ToolError("cannot read %s: %s" % (path, e))
+    try:
+        doc = _PdfDocument(data)
+        pages = doc.pages()
+    except _PdfError as e:
+        raise ToolError("cannot read %s: %s" % (path, e))
+    except (RecursionError, ValueError, IndexError) as e:
+        raise ToolError("cannot read %s: the PDF could not be parsed (%s)"
+                        % (path, type(e).__name__))
+    if not pages:
+        raise ToolError("cannot read %s: no pages found (the file may be "
+                        "damaged or not a PDF document)" % path)
+    first, last = _pdf_page_range(start_page, end_page, len(pages))
+    shown_last = min(last, first + MAX_PDF_PAGES - 1)
+    sections, any_text, skipped, errors = [], False, [], []
+    for number in range(first, shown_last + 1):
+        page, resources = pages[number - 1]
+        try:
+            text, undecodable = doc.page_text(page, resources)
+        except _PdfError as e:
+            errors.append(str(e))
+            sections.append("--- page %d ---\n[not extracted: %s]"
+                            % (number, e))
+            continue
+        except (RecursionError, ValueError, IndexError):
+            errors.append("a page could not be parsed")
+            sections.append("--- page %d ---\n[not extracted: the page "
+                            "could not be parsed]" % number)
+            continue
+        if text:
+            any_text = True
+        elif undecodable:
+            skipped.append(number)
+            text = ("[not extracted: its fonts have no Unicode mapping]")
+        else:
+            text = "[no text on this page]"
+        sections.append("--- page %d ---\n%s" % (number, text))
+    if not any_text:
+        if errors:
+            reason = errors[0]
+        elif skipped:
+            reason = "its fonts have no Unicode mapping"
+        else:
+            reason = ("it may contain only scanned images, which read_pdf "
+                      "cannot OCR")
+        raise ToolError("no extractable text in %s (pages %d-%d): %s"
+                        % (path, first, shown_last, reason))
+    header = "%s: %d page(s)" % (path, len(pages))
+    if (first, shown_last) != (1, len(pages)):
+        header += ", showing pages %d-%d" % (first, shown_last)
+    body = "\n".join([header] + sections)
+    if shown_last < last:
+        body += ("\n... [pages %d-%d not shown: read_pdf returns at most %d "
+                 "pages per call; pass start_page=%d to continue]"
+                 % (shown_last + 1, last, MAX_PDF_PAGES, shown_last + 1))
+    return _truncate(body)
 
 
 def _atomic_write_text(p, content):
@@ -2232,6 +3092,710 @@ def tool_remember(ctx, fact, source=None):
     return "remembered in %s: %s" % (AUTO_MEMORY_REL, fact)
 
 
+# --------------------------------------------------------------------------
+# Intent drift alarm (issue #346): warn when a change conflicts with
+# INTENT.md
+#
+# INTENT.md sits in the project root next to the memory files, and
+# load_memory_files loads it into every session like one of them, so
+# the model reads the intent before it acts. On top of that, a
+# successful write/edit/delete/move is checked against the file's
+# machine-readable rules and any conflict is reported as an alarm on
+# the tool result (so the model can react) and printed to the user.
+# The change itself is not blocked or reverted: the issue asks for a
+# warning, and blocking would make INTENT.md a second permission
+# system. Editing INTENT.md itself never alarms: it is the remedy.
+#
+# The rule grammar is deliberately tiny and deterministic, so a
+# check never depends on a model call. Bullets under a "Do not touch"
+# heading are path globs (fnmatch, matched against the
+# project-relative path); bullets under "Must keep" are one of:
+#
+#   src/auth.py contains "require_login"
+#   src/auth.py must not contain "debug_bypass"
+#   LICENSE exists
+#
+# (a bare path under "Must keep" means exists). The same rules can be
+# written anywhere in the file with an explicit prefix:
+#
+#   - forbid: secrets/**
+#   - require: src/auth.py contains require_login
+#
+# Everything else in INTENT.md is prose for the model: headings and
+# bullets that do not parse as a rule are ignored by the checker.
+# --------------------------------------------------------------------------
+
+INTENT_FILENAME = "INTENT.md"
+_INTENT_HEADING_RE = re.compile(r"^#{1,6}\s+(.+?)\s*$")
+_INTENT_BULLET_RE = re.compile(r"^\s*-\s+(.+?)\s*$")
+_INTENT_PREFIX_RE = re.compile(r"^(forbid|require)\s*:\s*(.+)$", re.IGNORECASE)
+_INTENT_READ_CAP = 1024 * 1024
+
+
+def _intent_clean_token(token):
+    token = (token or "").strip().strip("`").strip()
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in "\"'":
+        token = token[1:-1].strip()
+    token = token.strip("`").strip()
+    while token.startswith("./"):
+        token = token[2:]
+    return token
+
+
+def _intent_rule_path_ok(path):
+    """Refuse rules pointing outside the project root."""
+    if not path or path.startswith("/") or path.startswith("~"):
+        return False
+    parts = [part for part in path.replace("\\", "/").split("/") if part]
+    return bool(parts) and ".." not in parts
+
+
+def _parse_intent_required(bullet):
+    """One 'Must keep' bullet as {path, kind, text}, or None."""
+    bullet = bullet.strip()
+    match = re.match(r"^(\S+)\s+must not contain\s+(.+)$", bullet)
+    kind = "absent" if match else None
+    if not match:
+        match = re.match(r"^(\S+)\s+contains\s+(.+)$", bullet)
+        kind = "contains" if match else None
+    if match:
+        path = _intent_clean_token(match.group(1))
+        if _intent_rule_path_ok(path):
+            return {"path": path, "kind": kind,
+                    "text": _intent_clean_token(match.group(2))}
+        return None
+    match = re.match(r"^(\S+)\s+exists$", bullet)
+    if match:
+        path = _intent_clean_token(match.group(1))
+        if _intent_rule_path_ok(path):
+            return {"path": path, "kind": "exists", "text": ""}
+        return None
+    if re.match(r"^\S+$", bullet):
+        path = _intent_clean_token(bullet)
+        if _intent_rule_path_ok(path):
+            return {"path": path, "kind": "exists", "text": ""}
+    return None
+
+
+def parse_intent(text):
+    """Machine-readable rules from INTENT.md text.
+
+    Returns {"forbidden": [glob, ...],
+             "required": [{path, kind, text}, ...]} where kind is
+    "exists", "contains" or "absent". Prose and unparseable bullets
+    are ignored, so hand-written intent notes never break the check.
+    """
+    rules = {"forbidden": [], "required": []}
+    section = None
+    for line in (text or "").splitlines():
+        heading = _INTENT_HEADING_RE.match(line.strip())
+        if heading:
+            title = heading.group(1).lower()
+            if ("do not touch" in title or "forbidden" in title
+                    or "never" in title):
+                section = "forbidden"
+            elif ("must keep" in title or "required" in title
+                    or "must have" in title):
+                section = "required"
+            else:
+                section = None
+            continue
+        bullet_match = _INTENT_BULLET_RE.match(line)
+        if not bullet_match:
+            continue
+        bullet = bullet_match.group(1).strip()
+        prefix = _INTENT_PREFIX_RE.match(bullet)
+        if prefix:
+            rest = prefix.group(2).strip()
+            if prefix.group(1).lower() == "forbid":
+                glob = _intent_clean_token(rest.split()[0]) \
+                    if rest.split() else ""
+                # A glob may contain spaces only in quotes; the first
+                # token is the pattern, matching the required grammar.
+                if glob:
+                    rules["forbidden"].append(glob)
+            else:
+                rule = _parse_intent_required(rest)
+                if rule:
+                    rules["required"].append(rule)
+            continue
+        if section == "forbidden":
+            glob = _intent_clean_token(bullet)
+            if glob:
+                rules["forbidden"].append(glob)
+        elif section == "required":
+            rule = _parse_intent_required(bullet)
+            if rule:
+                rules["required"].append(rule)
+    return rules
+
+
+def load_intent(root):
+    """Parsed INTENT.md rules for a project, or None when there is none."""
+    try:
+        text = (Path(root) / INTENT_FILENAME).read_text(
+            encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    return parse_intent(text)
+
+
+def _intent_path_matches(pattern, rel_path):
+    """True when a forbidden glob matches a project-relative path.
+
+    fnmatch with a directory-prefix fallback: "secrets/", "secrets"
+    and "secrets/**" all cover files under secrets/.
+    """
+    rel = rel_path.replace("\\", "/").strip("/")
+    pat = pattern.replace("\\", "/").strip()
+    while pat.endswith("/"):
+        pat = pat[:-1]
+    if fnmatch.fnmatchcase(rel, pat):
+        return True
+    if not any(char in pat for char in "*?["):
+        return rel == pat or rel.startswith(pat + "/")
+    return False
+
+
+def _intent_touches(target, changed_paths):
+    """True when a changed path is, contains, or is inside the target."""
+    target = target.replace("\\", "/").strip("/")
+    for changed in changed_paths:
+        changed = changed.replace("\\", "/").strip("/")
+        if (changed == target or target.startswith(changed + "/")
+                or changed.startswith(target + "/")):
+            return True
+    return False
+
+
+def intent_warnings(root, changed_paths=None):
+    """INTENT.md conflicts as warning strings ([] when INTENT.md is
+    absent, has no matching rules, or nothing drifts).
+
+    changed_paths is the project-relative paths a tool call just
+    touched: forbidden globs only count against an actual change, so
+    with changed_paths=None (the whole-project check /doctor runs)
+    only the "must keep" rules are evaluated against the files on
+    disk. A required rule is only re-checked when its own path was
+    touched, so pre-existing drift does not re-alarm on every
+    unrelated edit.
+    """
+    root_path = Path(root)
+    rules = load_intent(root_path)
+    if rules is None:
+        return []
+    warnings = []
+    if changed_paths is not None:
+        for pattern in rules["forbidden"]:
+            for changed in changed_paths:
+                if changed == INTENT_FILENAME:
+                    continue
+                if _intent_path_matches(pattern, changed):
+                    warnings.append(
+                        "change to %s matches a 'do not touch' rule in "
+                        "%s: %s" % (changed, INTENT_FILENAME, pattern))
+    for rule in rules["required"]:
+        if (changed_paths is not None
+                and not _intent_touches(rule["path"], changed_paths)):
+            continue
+        target = root_path / rule["path"]
+        try:
+            resolved = target.resolve()
+            resolved.relative_to(root_path.resolve())
+        except (OSError, ValueError):
+            continue
+        if not target.is_file():
+            if rule["kind"] in ("exists", "contains"):
+                warnings.append(
+                    "%s requires %s to %s, but it is missing"
+                    % (INTENT_FILENAME, rule["path"],
+                       "exist" if rule["kind"] == "exists"
+                       else 'contain "%s"' % rule["text"]))
+            continue
+        if rule["kind"] == "exists":
+            continue
+        try:
+            content = target.read_bytes()[:_INTENT_READ_CAP].decode(
+                "utf-8", errors="replace")
+        except OSError:
+            continue
+        if rule["kind"] == "contains" and rule["text"] not in content:
+            warnings.append(
+                '%s requires %s to contain "%s", but it does not'
+                % (INTENT_FILENAME, rule["path"], rule["text"]))
+        elif rule["kind"] == "absent" and rule["text"] in content:
+            warnings.append(
+                '%s requires %s to not contain "%s", but it does'
+                % (INTENT_FILENAME, rule["path"], rule["text"]))
+    seen = set()
+    unique = []
+    for warning in warnings:
+        if warning not in seen:
+            seen.add(warning)
+            unique.append(warning)
+    return unique
+
+
+def _intent_changed_paths(ctx, name, args):
+    """Project-relative paths a file tool call touched, for the alarm."""
+    keys = ("src", "dst") if name == "move_file" else ("path",)
+    root_path = Path(ctx.root)
+    rels = []
+    for key in keys:
+        raw = (args or {}).get(key)
+        if not isinstance(raw, str) or not raw:
+            continue
+        candidate = Path(raw)
+        if not candidate.is_absolute():
+            candidate = root_path / candidate
+        try:
+            rel = str(candidate.resolve().relative_to(
+                root_path.resolve())).replace(os.sep, "/")
+        except (OSError, ValueError):
+            rel = raw.replace("\\", "/").strip("/")
+            while rel.startswith("./"):
+                rel = rel[2:]
+        rels.append(rel)
+    return rels
+
+
+def _intent_alarm(ctx, name, args):
+    """The alarm block for a finished file change, or "" when clean.
+
+    Any failure here must never break the tool call that already
+    succeeded: the caller treats exceptions as no alarm.
+    """
+    warnings = intent_warnings(
+        ctx.root, _intent_changed_paths(ctx, name, args))
+    if not warnings:
+        return ""
+    joined = "; ".join(warnings)
+    try:
+        ctx.print_fn("warning: intent drift: %s" % joined)
+    except Exception:
+        pass
+    return ("\n[intent drift alarm] %s. The change was kept (this is a "
+            "warning, not a block): fix it, or update %s if the intent "
+            "has changed." % (joined, INTENT_FILENAME))
+
+# --------------------------------------------------------------------------
+# Self Teacher (issue #362): an error diary that improves weekly
+#
+# Auto-memory stores facts worth keeping; it does not track mistakes.
+# The error diary (.hukix/error-diary.md) is the mistakes ledger, in the
+# same plain-Markdown style:
+#
+#   - 2026-12-13 [run_shell] make test failed: missing FOO env var -> export FOO before running tests (source: tool run_shell)
+#
+# Failed tool calls are recorded automatically (see _record_tool_error
+# in run_tool); the log_error tool records a failure together with the
+# lesson learned from fixing it. The weekly review (`hukix diary
+# weekly`, or /diary weekly) looks at the past seven days, groups
+# repeats, and promotes recurring lessons into auto-memory via the
+# remember rules, so later sessions start with the lesson loaded
+# instead of re-learning it. Secrets are handled exactly as in
+# auto-memory: flagged text is refused on a manual record and skipped
+# on an automatic one.
+# --------------------------------------------------------------------------
+
+ERROR_DIARY_REL = Path(".hukix") / "error-diary.md"
+ERROR_DIARY_MAX_ENTRIES = 500
+ERROR_DIARY_MAX_SUMMARY_CHARS = 300
+ERROR_DIARY_MAX_LESSON_CHARS = 300
+_ERROR_DIARY_LINE_RE = re.compile(
+    r"^-\s+(?P<date>\d{4}-\d{2}-\d{2})\s+\[(?P<category>[^\]]+)\]\s+"
+    r"(?P<summary>.+?)(?:\s+->\s+(?P<lesson>.+?))?"
+    r"(?:\s+\(source:\s*(?P<source>[^)]*)\))?\s*$")
+_ERROR_DIARY_CATEGORY_RE = re.compile(r"[^a-z0-9_-]+")
+
+
+def _error_diary_file(root):
+    return Path(root) / ERROR_DIARY_REL
+
+
+def _normalise_error_category(category):
+    """Slug for a diary category (tool name, area, ...); 'general' when
+    nothing usable remains."""
+    slug = _ERROR_DIARY_CATEGORY_RE.sub(
+        "-", str(category or "").strip().lower()).strip("-_")
+    return slug[:40].strip("-_") or "general"
+
+
+def _error_diary_date(when=None):
+    """Diary date for `when` (a date/datetime, a YYYY-MM-DD string, or
+    None for today), as a YYYY-MM-DD string."""
+    if when is None:
+        return datetime.now().strftime("%Y-%m-%d")
+    if hasattr(when, "strftime"):
+        return when.strftime("%Y-%m-%d")
+    text = str(when).strip()
+    try:
+        return datetime.strptime(text, "%Y-%m-%d").strftime("%Y-%m-%d")
+    except ValueError:
+        raise ToolError("error diary date must be YYYY-MM-DD, got %r"
+                        % (when,))
+
+
+def _diary_clean_text(text):
+    return " ".join(str(text or "").split()).strip()
+
+
+def _diary_check_no_secrets(*texts):
+    for text in texts:
+        if text and (_AUTO_MEMORY_DENY_RE.search(text)
+                     or _redact_secrets(text) != text):
+            raise ToolError(
+                "refusing to record that in the error diary: it looks "
+                "like it contains a secret, and secrets are never "
+                "stored there")
+
+
+def parse_error_diary(text):
+    """Entries from error-diary Markdown: [{date, category, summary,
+    lesson, source}, ...].
+
+    Lines the recorder wrote carry their date and category; a plain
+    bullet added by hand still counts, as a general entry with no
+    date, so editing the file by hand never breaks the review.
+    """
+    entries = []
+    for line in (text or "").splitlines():
+        line = line.strip()
+        match = _ERROR_DIARY_LINE_RE.match(line)
+        if match:
+            entries.append({
+                "date": match.group("date"),
+                "category": _normalise_error_category(
+                    match.group("category")),
+                "summary": match.group("summary").strip(),
+                "lesson": (match.group("lesson") or "").strip(),
+                "source": (match.group("source") or "").strip(),
+            })
+        elif line.startswith("- ") and line[2:].strip():
+            entries.append({"date": "", "category": "general",
+                            "summary": line[2:].strip(),
+                            "lesson": "", "source": ""})
+    return entries
+
+
+def load_error_diary(root):
+    """Stored error-diary entries for a project ([] when there are none)."""
+    try:
+        text = _error_diary_file(root).read_text(
+            encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    return parse_error_diary(text)
+
+
+def record_error_entry(root, category, summary, lesson=None, source=None,
+                       when=None, checkpoint_fn=None, dedupe=True):
+    """Append one entry to .hukix/error-diary.md; returns the entry.
+
+    With dedupe (the manual paths) an identical entry for the same day
+    is returned unchanged instead of stored twice; the automatic
+    recorder passes dedupe=False because repetitions are the signal
+    the weekly review counts.
+    """
+    summary = _diary_clean_text(summary)
+    lesson = _diary_clean_text(lesson)
+    if not summary:
+        raise ToolError("error diary needs a non-empty summary of what "
+                        "went wrong")
+    if len(summary) > ERROR_DIARY_MAX_SUMMARY_CHARS:
+        raise ToolError("error summary is too long (%d chars; at most "
+                        "%d) — distil it to one line"
+                        % (len(summary), ERROR_DIARY_MAX_SUMMARY_CHARS))
+    if len(lesson) > ERROR_DIARY_MAX_LESSON_CHARS:
+        raise ToolError("error lesson is too long (%d chars; at most "
+                        "%d) — distil it to one line"
+                        % (len(lesson), ERROR_DIARY_MAX_LESSON_CHARS))
+    category = _normalise_error_category(category)
+    origin = _diary_clean_text(source)
+    _diary_check_no_secrets(summary, lesson, category, origin)
+    date = _error_diary_date(when)
+    entry = {"date": date, "category": category, "summary": summary,
+             "lesson": lesson, "source": origin}
+    path = _error_diary_file(root)
+    existing = load_error_diary(root)
+    if dedupe:
+        for old in existing:
+            if (old["date"] == date and old["category"] == category
+                    and old["summary"].lower() == summary.lower()
+                    and old["lesson"].lower() == lesson.lower()):
+                return old
+    if len(existing) >= ERROR_DIARY_MAX_ENTRIES:
+        raise ToolError("error diary is full (%d entries in %s) — "
+                        "delete stale lines there first"
+                        % (len(existing), ERROR_DIARY_REL))
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        text = ""
+    if not text.strip():
+        text = ("# Error diary\n\n"
+                "<!-- Mistakes the agent learned from, in date order. "
+                "Failures are added automatically; add a lesson with "
+                "the log_error tool or `hukix diary add`. The weekly "
+                "review promotes recurring lessons to auto-memory. "
+                "-->\n")
+    if not text.endswith("\n"):
+        text += "\n"
+    line = "- %s [%s] %s" % (date, category, summary)
+    if lesson:
+        line += " -> %s" % lesson
+    if origin:
+        line += " (source: %s)" % origin
+    if checkpoint_fn is not None:
+        checkpoint_fn(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write_text(path, text + line + "\n")
+    return entry
+
+
+def tool_log_error(ctx, category, summary, lesson=None):
+    """Record one failure and its lesson in the error diary (issue #362)."""
+    origin = ("session %s" % ctx.session_name
+              if getattr(ctx, "session_name", None) else "current session")
+    entry = record_error_entry(
+        ctx.root, category, summary, lesson=lesson, source=origin,
+        checkpoint_fn=ctx.checkpoint)
+    outcome = "logged in %s: [%s] %s" % (
+        ERROR_DIARY_REL, entry["category"], entry["summary"])
+    if entry["lesson"]:
+        outcome += " -> %s" % entry["lesson"]
+    return outcome
+
+
+def _record_tool_error(ctx, tool_name, result):
+    """Best-effort automatic diary entry for a failed tool call.
+
+    Never raises and never checkpoints: a diary write must not crash
+    the turn, pollute the /undo stack, or store a flagged secret.
+    """
+    if getattr(ctx, "_diary_recording", False):
+        return
+    if tool_name in ("log_error", "remember"):
+        return  # the diary/auto-memory writers are not diary material
+    root = getattr(ctx, "root", None)
+    if root is None:
+        return
+    summary = ""
+    for raw in str(result or "").splitlines():
+        summary = _diary_clean_text(raw)
+        if summary:
+            break
+    if summary.lower().startswith("error:"):
+        summary = summary[len("error:"):].strip()
+    if not summary:
+        return
+    summary = summary[:ERROR_DIARY_MAX_SUMMARY_CHARS].rstrip()
+    try:
+        ctx._diary_recording = True
+        record_error_entry(root, tool_name, summary,
+                           source="tool %s" % tool_name, dedupe=False)
+    except Exception:
+        pass
+    finally:
+        ctx._diary_recording = False
+
+
+def weekly_error_review(entries, today=None):
+    """Review the past seven days of diary entries (issue #362).
+
+    `today` is a date/datetime (default: today); the window is the
+    seven days ending on it, inclusive, and undated hand-written
+    entries fall outside it. Returns a dict with the window, the
+    entry count, per-category counts, recurring groups (same category
+    and summary seen at least twice, most frequent first) and the
+    lesson candidates to promote: a recurring group's recorded lesson
+    (or a plain-language reminder when none was recorded) and each
+    distinct lesson recorded in the window.
+    """
+    end = (today.strftime("%Y-%m-%d") if hasattr(today, "strftime")
+           else _error_diary_date(today))
+    end_date = datetime.strptime(end, "%Y-%m-%d").date()
+    start_date = end_date - timedelta(days=6)
+    window = []
+    for entry in entries or []:
+        if not entry.get("date"):
+            continue
+        try:
+            day = datetime.strptime(entry["date"], "%Y-%m-%d").date()
+        except (TypeError, ValueError):
+            continue
+        if start_date <= day <= end_date:
+            window.append(entry)
+    by_category = {}
+    groups = {}
+    for entry in window:
+        category = _normalise_error_category(entry.get("category"))
+        by_category[category] = by_category.get(category, 0) + 1
+        key = (category, _diary_clean_text(entry.get("summary")).lower())
+        group = groups.setdefault(key, {
+            "category": category,
+            "summary": _diary_clean_text(entry.get("summary")),
+            "count": 0, "lesson": ""})
+        group["count"] += 1
+        if not group["lesson"] and entry.get("lesson"):
+            group["lesson"] = _diary_clean_text(entry["lesson"])
+    recurring = sorted(
+        (g for g in groups.values() if g["count"] >= 2),
+        key=lambda g: (-g["count"], g["category"], g["summary"].lower()))
+    lessons = []
+    seen_lessons = set()
+    for group in recurring:
+        if group["lesson"]:
+            fact = ("%s (error diary [%s], seen %d times in the past "
+                    "week)" % (group["lesson"], group["category"],
+                               group["count"]))
+        else:
+            fact = ("Avoid repeating this error [%s]: %s (seen %d "
+                    "times in the past week)"
+                    % (group["category"], group["summary"],
+                       group["count"]))
+        fact = " ".join(fact.split())[:AUTO_MEMORY_MAX_FACT_CHARS].rstrip()
+        if fact.lower() not in seen_lessons:
+            seen_lessons.add(fact.lower())
+            lessons.append(fact)
+    recurring_lessons = {g["lesson"].lower() for g in recurring
+                         if g["lesson"]}
+    for entry in window:
+        lesson = _diary_clean_text(entry.get("lesson"))
+        if not lesson or lesson.lower() in recurring_lessons:
+            continue
+        fact = "%s (error diary lesson, [%s], %s)" % (
+            lesson, _normalise_error_category(entry.get("category")),
+            entry.get("date") or "")
+        fact = " ".join(fact.split())[:AUTO_MEMORY_MAX_FACT_CHARS].rstrip()
+        if fact.lower() not in seen_lessons:
+            seen_lessons.add(fact.lower())
+            lessons.append(fact)
+    return {"start": start_date.strftime("%Y-%m-%d"), "end": end,
+            "total": len(window), "by_category": by_category,
+            "recurring": recurring, "lessons": lessons,
+            "entries": window}
+
+
+def format_weekly_review(review):
+    """Plain-text weekly review: window, counts, repeats, lessons."""
+    lines = ["Error diary weekly review (%s to %s): %d entr%s in the "
+             "past seven days."
+             % (review["start"], review["end"], review["total"],
+                "y" if review["total"] == 1 else "ies")]
+    if review["by_category"]:
+        lines.append("By category: %s" % ", ".join(
+            "%s %d" % (cat, n) for cat, n in
+            sorted(review["by_category"].items(),
+                   key=lambda kv: (-kv[1], kv[0]))))
+    if review["recurring"]:
+        lines.append("Recurring errors:")
+        for group in review["recurring"]:
+            lines.append("- [%s] x%d %s" % (
+                group["category"], group["count"], group["summary"]))
+    else:
+        lines.append("No recurring errors this week.")
+    if review["lessons"]:
+        lines.append("Lessons for auto-memory:")
+        for lesson in review["lessons"]:
+            lines.append("- %s" % lesson)
+    return "\n".join(lines)
+
+
+def promote_weekly_lessons(root, today=None, ctx=None):
+    """Run the weekly review and promote its lessons to auto-memory.
+
+    Returns (review, promoted, already): the review dict from
+    weekly_error_review plus the lesson facts newly saved and the ones
+    auto-memory already held. Facts the remember rules refuse (a
+    secret shape, a full store) are skipped, never stored mangled.
+    """
+    review = weekly_error_review(load_error_diary(root), today=today)
+    ctx = ctx if ctx is not None else Context(root)
+    promoted, already = [], []
+    source = "error diary weekly review %s to %s" % (
+        review["start"], review["end"])
+    for fact in review["lessons"]:
+        try:
+            result = tool_remember(ctx, fact, source=source)
+        except ToolError:
+            continue
+        if result.startswith("already remembered"):
+            already.append(fact)
+        elif result.startswith("remembered"):
+            promoted.append(fact)
+    return review, promoted, already
+
+
+def format_error_diary(root):
+    """The full diary listing (bare `hukix diary` and /diary)."""
+    entries = load_error_diary(root)
+    if not entries:
+        return ("No error diary entries yet (%s). Failed tool calls "
+                "are recorded automatically; record a lesson with "
+                "hukix diary add or the log_error tool."
+                % ERROR_DIARY_REL)
+    lines = ["Error diary (%s) — edit or delete lines there; "
+             "`hukix diary weekly` promotes recurring lessons to "
+             "auto-memory:" % ERROR_DIARY_REL]
+    for entry in entries:
+        head = "- [%s] %s" % (entry["category"], entry["summary"])
+        if entry["date"]:
+            head = "- %s [%s] %s" % (entry["date"], entry["category"],
+                                     entry["summary"])
+        if entry["lesson"]:
+            head += " -> %s" % entry["lesson"]
+        if entry["source"]:
+            head += " (source: %s)" % entry["source"]
+        lines.append(head)
+    return "\n".join(lines)
+
+
+def run_diary_command(action, cwd=".", summary=None, category=None,
+                      lesson=None, promote=True, today=None,
+                      print_fn=print):
+    """`hukix diary [list|add|weekly]`; returns an exit code.
+
+    Exit 0 on success (weekly always succeeds, even with an empty
+    diary); 2 for a usage error such as `add` without a summary.
+    """
+    root = Path(cwd)
+    if action == "add":
+        if not summary or not str(summary).strip():
+            print_fn("error: `hukix diary add` needs a summary of what "
+                     "went wrong")
+            return 2
+        try:
+            entry = record_error_entry(
+                root, category or "general", summary, lesson=lesson,
+                source="hukix diary")
+        except ToolError as e:
+            print("error: %s" % e, file=sys.stderr)
+            return 2
+        print_fn("logged in %s: [%s] %s" % (
+            ERROR_DIARY_REL, entry["category"], entry["summary"]))
+        return EXIT_OK
+    if action == "weekly":
+        if promote:
+            review, promoted, already = promote_weekly_lessons(
+                root, today=today)
+        else:
+            review = weekly_error_review(load_error_diary(root),
+                                         today=today)
+            promoted, already = [], []
+        print_fn(format_weekly_review(review))
+        if promote and promoted:
+            print_fn("Promoted to auto-memory (%s):" % AUTO_MEMORY_REL)
+            for fact in promoted:
+                print_fn("- %s" % fact)
+        if promote and already:
+            print_fn("%d lesson(s) already in auto-memory."
+                     % len(already))
+        return EXIT_OK
+    print_fn(format_error_diary(root))
+    return EXIT_OK
+
+
 _SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".next", ".idea"}
 
 _LIST_FILES_CAP = 500
@@ -2420,31 +3984,79 @@ _DIGEST_URL_MAX_BYTES = 200 * 1024 * 1024
 
 
 def _digest_url_parts(url):
-    """(clone_url, branch, subdir) for a github.com or file:// URL."""
+    """(clone_url, branch, subdir, owner, repo) for a remote digest.
+
+    owner/repo are None for file:// URLs (the local fixture form).
+    Every segment is validated before anything is downloaded: a
+    subdir of ``../../etc`` must never digest outside the temp
+    clone, and a branch starting with ``-`` must never reach git
+    as an option.
+    """
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme == "file":
         local = Path(urllib.parse.unquote(parsed.path))
         if not str(local).strip("/"):
             raise ToolError("file:// URL has no path")
-        return str(local), None, None
+        return str(local), None, None, None, None
     host = (parsed.netloc or "").lower()
     if (parsed.scheme not in ("https", "http")
             or host not in ("github.com", "www.github.com")):
         raise ToolError("only github.com URLs are supported, got %s" % url)
-    parts = [p for p in parsed.path.split("/") if p]
+    parts = [urllib.parse.unquote(p)
+             for p in parsed.path.split("/") if p]
     if len(parts) < 2:
         raise ToolError("expected https://github.com/owner/repo, got %s" % url)
     owner, repo = parts[0], parts[1]
     if repo.endswith(".git"):
         repo = repo[:-4]
+    for segment in (owner, repo):
+        if segment in (".", "..") or not re.fullmatch(
+                r"[A-Za-z0-9_.-]+", segment):
+            raise ToolError("invalid owner/repo in URL: %s" % url)
     branch = subdir = None
     if len(parts) >= 3:
         if parts[2] not in ("tree", "blob") or len(parts) < 4:
             raise ToolError("expected /tree/<branch>/<subdir> after the repo, "
                             "got %s" % url)
         branch = parts[3]
+        if branch.startswith("-") or ".." in branch or any(
+                ch.isspace() for ch in branch):
+            raise ToolError("invalid branch in URL: %s" % url)
+        if any(seg in (".", "..") for seg in parts[4:]):
+            raise ToolError("subdir escapes the repository: %s" % url)
         subdir = "/".join(parts[4:]) or None
-    return "https://github.com/%s/%s.git" % (owner, repo), branch, subdir
+    return ("https://github.com/%s/%s.git" % (owner, repo),
+            branch, subdir, owner, repo)
+
+
+def _digest_github_repo_size_kb(owner, repo):
+    """Repo size in KB from the GitHub API, or None when unknown.
+
+    Unauthenticated and token-free: the request goes to
+    api.github.com only and carries no credentials. A 404 means
+    the repo is missing or private, which is refused with a clear
+    message; any other failure (rate limit, offline) returns None
+    and the post-clone byte cap still applies.
+    """
+    request = urllib.request.Request(
+        "https://api.github.com/repos/%s/%s"
+        % (urllib.parse.quote(owner), urllib.parse.quote(repo)),
+        headers={"Accept": "application/vnd.github+json",
+                 "User-Agent": "hukix-repo-digest"})
+    try:
+        with urllib.request.urlopen(request, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            raise ToolError(
+                "repository %s/%s not found or private; remote "
+                "digests only read public github.com repos"
+                % (owner, repo))
+        return None
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+    size = data.get("size") if isinstance(data, dict) else None
+    return size if isinstance(size, int) else None
 
 
 def _tree_bytes(root):
@@ -2460,7 +4072,15 @@ def _tree_bytes(root):
 
 def _digest_remote(ctx, url, pattern, max_chars):
     """Shallow-clone url to a temp dir and digest it with the local path."""
-    clone_url, branch, subdir = _digest_url_parts(url)
+    clone_url, branch, subdir, owner, repo = _digest_url_parts(url)
+    if owner is not None:
+        _require_network(ctx, "repo_digest")
+        size_kb = _digest_github_repo_size_kb(owner, repo)
+        if size_kb is not None and size_kb * 1024 > _DIGEST_URL_MAX_BYTES:
+            raise ToolError(
+                "repository %s/%s is %d KB, over the %d byte cap for "
+                "remote digests; refused before download"
+                % (owner, repo, size_kb, _DIGEST_URL_MAX_BYTES))
     tmpdir = Path(tempfile.mkdtemp(prefix="hukix-digest-"))
     try:
         target = tmpdir / "repo"
@@ -2468,13 +4088,25 @@ def _digest_remote(ctx, url, pattern, max_chars):
         if branch:
             cmd += ["--branch", branch]
         cmd += [clone_url, str(target)]
+        env = _child_env(ctx)
+        env["GIT_TERMINAL_PROMPT"] = "0"
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True,
-                                  timeout=180)
+                                  timeout=180, env=env,
+                                  stdin=subprocess.DEVNULL)
         except (OSError, subprocess.SubprocessError) as exc:
             raise ToolError("clone failed: %s" % exc)
         if proc.returncode != 0:
-            lines = (proc.stderr or proc.stdout or "").strip().splitlines()
+            detail = (proc.stderr or proc.stdout or "").strip()
+            if owner is not None and any(
+                    marker in detail for marker in (
+                        "Repository not found", "Authentication failed",
+                        "could not read Username", "not found")):
+                raise ToolError(
+                    "repository %s/%s not found or private; remote "
+                    "digests only read public github.com repos"
+                    % (owner, repo))
+            lines = detail.splitlines()
             raise ToolError("clone failed: %s"
                             % (lines[-1] if lines
                                else "git exited %d" % proc.returncode))
@@ -2483,6 +4115,8 @@ def _digest_remote(ctx, url, pattern, max_chars):
             raise ToolError("repository is %d bytes, over the %d byte cap for "
                             "remote digests" % (size, _DIGEST_URL_MAX_BYTES))
         base = target / subdir if subdir else target
+        if not _within_root(target.resolve(), base.resolve()):
+            raise ToolError("subdir escapes the repository: %s" % subdir)
         if not base.is_dir():
             raise ToolError("no such directory in the repository: %s" % subdir)
         # A fresh context rooted at the clone: the local digest then runs
@@ -2997,6 +4631,18 @@ def tool_repo_diagram(ctx, path=".", max_components=34):
                  "is compiled deterministically from the import graph — "
                  "paste it into any Mermaid renderer unchanged.")
     return "\n".join(lines)
+
+
+def tool_repo_style(ctx, path="."):
+    """Sample the repo and return a short style summary inferring naming
+    conventions, formatting, and test placement from the existing code.
+
+    Returns a concise summary string, or "" when the repo is empty (no
+    files to analyze). Every fact is verified on disk — never an inference
+    about what the project probably does.
+    """
+    summary = scan_repo_style(ctx.root)
+    return summary
 
 
 # repo_wiki (issue #299): generated module docs with source-cited Q&A.
@@ -3754,8 +5400,8 @@ def tool_search_code(ctx, pattern, glob=None, path="."):
 
 
 # --------------------------------------------------------------------------
-# LSP tool (issue #20): definitions, references and diagnostics from a
-# Python language server (pyright or jedi-language-server) over stdio.
+# LSP tool (issues #20, #276): definitions, references, diagnostics,
+# hover and rename from a Python language server (pyright or jedi-language-server) over stdio.
 #
 # The server is a fallible external dependency, like an MCP server: it
 # is started lazily on the first lsp call for a project (cached on the
@@ -3773,6 +5419,7 @@ def tool_search_code(ctx, pattern, glob=None, path="."):
 LSP_REQUEST_TIMEOUT = 30     # seconds for initialize / definition / references
 LSP_DIAGNOSTICS_TIMEOUT = 10  # seconds to wait for publishDiagnostics
 LSP_MAX_RESULTS = 100        # locations / diagnostics per result
+LSP_HOVER_MAX_CHARS = 4000   # hover text cap, like other tool output
 LSP_INSTALL_HINT = ("install one with 'pip install pyright' or "
                     "'pip install jedi-language-server', or point "
                     "HUKIX_LSP_PYTHON at a language-server command")
@@ -3882,6 +5529,8 @@ class LspClient:
                     "publishDiagnostics": {"relatedInformation": False},
                     "definition": {"linkSupport": False},
                     "references": {},
+                    "hover": {"contentFormat": ["markdown", "plaintext"]},
+                    "rename": {"prepareSupport": False},
                     "synchronization": {"didSave": False},
                 }},
                 "clientInfo": {"name": "hukix", "version": VERSION},
@@ -4039,14 +5688,16 @@ class LspClient:
             "version": version, "text": text}})
         return uri, True
 
-    def request_at(self, method, path, line, character):
-        """definition/references for a 1-based line/character."""
+    def request_at(self, method, path, line, character, extra=None):
+        """definition/references/hover/rename at a 1-based position."""
         uri, _fresh = self._ensure_open(path)
         params = {"textDocument": {"uri": uri},
                   "position": {"line": line - 1,
                                "character": character - 1}}
         if method == "textDocument/references":
             params["context"] = {"includeDeclaration": True}
+        if extra:
+            params.update(extra)
         return self._request(method, params,
                              label=method.rsplit("/", 1)[-1])
 
@@ -4236,10 +5887,206 @@ def _format_lsp_diagnostics(ctx, path, diagnostics):
     return "\n".join(lines)
 
 
-def tool_lsp(ctx, action, path, line=None, character=None):
-    if action not in ("definition", "references", "diagnostics"):
-        raise ToolError("lsp action must be 'definition', 'references' "
-                        "or 'diagnostics', not %r" % (action,))
+def _format_lsp_hover(ctx, result, path, line, character):
+    """Hover contents (MarkupContent, MarkedString, or a list of them)
+    as plain text, capped like other tool output."""
+    where = "%s:%d:%d" % (_lsp_display_path(ctx, path), line, character)
+    contents = (result or {}).get("contents") if isinstance(
+        result, dict) else None
+    parts = []
+
+    def collect(item):
+        if isinstance(item, str):
+            parts.append(item)
+        elif isinstance(item, dict):
+            value = item.get("value")
+            if isinstance(value, str) and value.strip():
+                language = item.get("language")
+                if language:
+                    parts.append("```%s\n%s\n```" % (language, value))
+                else:
+                    parts.append(value)
+        elif isinstance(item, list):
+            for sub in item:
+                collect(sub)
+
+    collect(contents)
+    text = "\n\n".join(part.strip() for part in parts if part.strip())
+    if not text:
+        return "no hover information at %s" % where
+    if len(text) > LSP_HOVER_MAX_CHARS:
+        text = (text[:LSP_HOVER_MAX_CHARS]
+                + "\n... [hover truncated %d chars]"
+                % (len(text) - LSP_HOVER_MAX_CHARS))
+    return "hover for %s:\n%s" % (where, text)
+
+
+def _lsp_position_offset(lines, starts, line, character):
+    """Byte-free character offset of an LSP position in `lines`.
+
+    LSP `character` counts UTF-16 code units, so a character outside
+    the BMP counts twice; convert instead of assuming Python indexes.
+    Raises ToolError for a position outside the file."""
+    if not isinstance(line, int) or isinstance(line, bool) \
+            or not isinstance(character, int) \
+            or isinstance(character, bool) or line < 0 or character < 0 \
+            or line >= len(lines):
+        raise ToolError("language server returned an invalid rename "
+                        "position (line %r, character %r) — nothing "
+                        "was written" % (line, character))
+    text = lines[line].rstrip("\r\n")
+    units = 0
+    for index, char in enumerate(text):
+        if units == character:
+            return starts[line] + index
+        units += 2 if ord(char) > 0xFFFF else 1
+        if units > character:
+            break
+    if units == character:
+        return starts[line] + len(text)
+    raise ToolError("language server returned a rename position past "
+                    "the end of line %d — nothing was written"
+                    % (line + 1))
+
+
+def _apply_lsp_workspace_edit(ctx, edit):
+    """Apply a rename WorkspaceEdit, checkpointing every touched file
+    so /undo reverts the rename. Every edit is validated — inside the
+    project root (symlinks resolved), existing UTF-8 file, sane
+    non-overlapping ranges — before anything is written, so a bad or
+    escaping edit refuses the whole rename with nothing written.
+    Returns (files_touched, edits_applied)."""
+    if not isinstance(edit, dict) or not edit:
+        return 0, 0
+    per_file = {}  # resolved Path -> [TextEdit, ...]
+
+    def add(uri, edits):
+        target = _lsp_path_from_uri(uri)
+        if target is None:
+            raise ToolError("language server returned a rename edit "
+                            "for a non-file URI %r — nothing was "
+                            "written" % (uri,))
+        resolved = target.resolve()
+        if not _within_root(ctx.root, resolved):
+            raise ToolError("refusing rename: the language server "
+                            "returned an edit outside the project "
+                            "root (%s) — nothing was written" % resolved)
+        if not isinstance(edits, list):
+            raise ToolError("language server returned malformed "
+                            "rename edits — nothing was written")
+        per_file.setdefault(resolved, []).extend(edits)
+
+    changes = edit.get("changes")
+    if changes is not None:
+        if not isinstance(changes, dict):
+            raise ToolError("language server returned a malformed "
+                            "WorkspaceEdit — nothing was written")
+        for uri, edits in changes.items():
+            add(uri, edits)
+    for change in edit.get("documentChanges") or []:
+        if not isinstance(change, dict) or "edits" not in change:
+            # CreateFile / RenameFile / DeleteFile resource operations
+            # are not applied: refuse rather than half-apply a rename.
+            raise ToolError("language server returned a rename with "
+                            "file create/rename/delete operations, "
+                            "which are not supported — nothing was "
+                            "written")
+        add((change.get("textDocument") or {}).get("uri"),
+            change.get("edits"))
+    if not per_file:
+        return 0, 0
+
+    planned = []  # (path, original_bytes, new_text, edit_count)
+    total = 0
+    for target in sorted(per_file, key=str):
+        if not target.is_file():
+            raise ToolError("refusing rename: %s does not exist — "
+                            "nothing was written"
+                            % _lsp_display_path(ctx, target))
+        raw = target.read_bytes()
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ToolError("refusing rename: %s is not UTF-8 — "
+                            "nothing was written"
+                            % _lsp_display_path(ctx, target))
+        lines = text.splitlines(keepends=True) or [""]
+        starts = []
+        offset = 0
+        for line_text in lines:
+            starts.append(offset)
+            offset += len(line_text)
+        spans = []
+        for item in per_file[target]:
+            if not isinstance(item, dict) \
+                    or not isinstance(item.get("newText"), str):
+                raise ToolError("language server returned a "
+                                "malformed rename edit — nothing "
+                                "was written")
+            rng = item.get("range") or {}
+            start = rng.get("start") or {}
+            end = rng.get("end") or {}
+            begin = _lsp_position_offset(
+                lines, starts, start.get("line"), start.get("character"))
+            finish = _lsp_position_offset(
+                lines, starts, end.get("line"), end.get("character"))
+            if finish < begin:
+                raise ToolError("language server returned a rename "
+                                "edit with end before start — "
+                                "nothing was written")
+            spans.append((begin, finish, item["newText"]))
+        spans.sort()
+        for previous, current in zip(spans, spans[1:]):
+            if current[0] < previous[1]:
+                raise ToolError("language server returned overlapping "
+                                "rename edits for %s — nothing was "
+                                "written"
+                                % _lsp_display_path(ctx, target))
+        new_text = text
+        for begin, finish, replacement in reversed(spans):
+            new_text = new_text[:begin] + replacement + new_text[finish:]
+        planned.append((target, raw, new_text, len(spans)))
+        total += len(spans)
+
+    checkpoint_mark = len(ctx.checkpoints)
+    written = []
+    try:
+        for target, _raw, new_text, _count in planned:
+            ctx.checkpoint(target)
+            _atomic_write_text(target, new_text)
+            written.append(target)
+    except OSError as e:
+        # Roll back anything already written and drop the checkpoints
+        # recorded for this rename, so /undo is not left pointing at a
+        # rename that never completed.
+        originals = {str(t): raw for t, raw, _n, _c in planned}
+        for target in written:
+            try:
+                target.write_bytes(originals[str(target)])
+            except OSError:
+                pass
+        del ctx.checkpoints[checkpoint_mark:]
+        raise ToolError("rename failed while writing (%s) — files "
+                        "already written were restored" % e)
+    for target, _raw, new_text, _count in planned:
+        written_bytes = new_text.replace("\n", os.linesep).encode("utf-8")
+        ctx.note_read(target, ctx._file_stamp(
+            target, hashlib.sha256(written_bytes).hexdigest()))
+    return len(planned), total
+
+
+def tool_lsp(ctx, action, path, line=None, character=None,
+             new_name=None):
+    if action not in ("definition", "references", "diagnostics",
+                      "hover", "rename"):
+        raise ToolError("lsp action must be 'definition', 'references', "
+                        "'diagnostics', 'hover' or 'rename', not %r"
+                        % (action,))
+    if action == "rename" and (not isinstance(new_name, str)
+                               or not new_name.isidentifier()
+                               or keyword.iskeyword(new_name)):
+        raise ToolError("lsp rename needs new_name to be a valid "
+                        "Python identifier, not %r" % (new_name,))
     target = _resolve(ctx, path)
     if not target.is_file():
         raise ToolError("no such file: %s" % path)
@@ -4257,8 +6104,22 @@ def tool_lsp(ctx, action, path, line=None, character=None):
         if action == "diagnostics":
             return _format_lsp_diagnostics(
                 ctx, target, client.diagnostics(target))
+        extra = {"newName": new_name} if action == "rename" else None
         result = client.request_at("textDocument/" + action, target,
-                                   line, character)
+                                   line, character, extra=extra)
+        if action == "hover":
+            return _format_lsp_hover(ctx, result, target, line,
+                                     character)
+        if action == "rename":
+            files, edits = _apply_lsp_workspace_edit(ctx, result)
+            if not edits:
+                return ("no rename edits returned for %s:%d:%d — "
+                        "nothing was written"
+                        % (_lsp_display_path(ctx, target), line,
+                           character))
+            return ("renamed to %s: %d edit(s) in %d file(s) "
+                    "(checkpointed — /undo reverts)"
+                    % (new_name, edits, files))
         return _format_lsp_locations(ctx, result, action, target,
                                      line, character)
     except ToolError:
@@ -5551,6 +7412,13 @@ def _shell_has_chaining(command):
     i = 0
     while i < len(text):
         ch = text[i]
+        if ch == "\\" and not in_single:
+            # An escaped character is literal: \" does not open a quote
+            # (so the ; after it still chains), and \$(...) does not
+            # substitute. Inside single quotes backslash is literal too,
+            # so it escapes nothing there.
+            i += 2
+            continue
         if ch == "'" and not in_double:
             in_single = not in_single
         elif ch == '"' and not in_single:
@@ -6991,7 +8859,10 @@ def _run_child_agent(ctx, task, steps, index=None, agent=None,
                     # must not re-resolve the parent's small_model (issue
                     # #12): a grandchild is impossible (depth cap), but
                     # compaction inside the child uses this same provider.
-                    small_model=None)
+                    small_model=None,
+                    # Issue #35: the child prices its spend from the
+                    # same table/overrides as the parent.
+                    pricing=getattr(ctx, "pricing", None))
     # A named agent (issue #58) is the child's identity: its tool
     # restrictions are enforced by run_tool on this context. An ad-hoc
     # child keeps agent None and is unrestricted.
@@ -7050,13 +8921,11 @@ def _run_child_agent(ctx, task, steps, index=None, agent=None,
         finally:
             ctx.session_cost_usd = (getattr(ctx, "session_cost_usd", 0.0)
                                     + getattr(child, "session_cost_usd", 0.0))
-            ctx.usage_input = (getattr(ctx, "usage_input", 0)
-                               + getattr(child, "usage_input", 0))
-            ctx.usage_output = (getattr(ctx, "usage_output", 0)
-                                + getattr(child, "usage_output", 0))
-            ctx.usage_cached_input = (
-                getattr(ctx, "usage_cached_input", 0)
-                + getattr(child, "usage_cached_input", 0))
+            # Issue #35: the child's spend (tokens, cached share and
+            # estimated cost) rolls into the parent's session totals
+            # — including when the child's turn raised partway, so
+            # tokens already spent are never silently dropped.
+            ctx.absorb_usage(child)
             # A child's background tasks die with the child, not with the
             # parent session (issue #17).
             finish_background_tasks(child)
@@ -7595,15 +9464,18 @@ TOOL_FUNCS = {
     "read_file": tool_read_file,
     "read_many_files": tool_read_many_files,
     "view_image": tool_view_image,
+    "read_pdf": tool_read_pdf,
     "write_file": tool_write_file,
     "edit_file": tool_edit_file,
     "delete_file": tool_delete_file,
     "move_file": tool_move_file,
     "remember": tool_remember,
+    "log_error": tool_log_error,
     "list_files": tool_list_files,
     "repo_digest": tool_repo_digest,
     "repo_diagram": tool_repo_diagram,
     "repo_wiki": tool_repo_wiki,
+    "repo_style": tool_repo_style,
     "setup_manual": tool_setup_manual,
     "grep": tool_grep,
     "search_code": tool_search_code,
@@ -7634,6 +9506,7 @@ TOOL_FUNCS = {
 }
 
 WRITE_TOOLS = {"write_file", "edit_file", "delete_file", "move_file", "remember",
+               "log_error",
                "run_shell", "shell_session", "write_stdin",
                "scaffold_project", "make_audio", "make_video", "make_automation",
                "remove_automation", "repo_wiki"}
@@ -7646,8 +9519,8 @@ WRITE_TOOLS = {"write_file", "edit_file", "delete_file", "move_file", "remember"
 # built-in explore/plan roles are restricted to exactly this set, and
 # a selftest pins READ_ONLY_TOOLS and WRITE_TOOLS disjoint.
 READ_ONLY_TOOLS = frozenset({
-    "read_file", "read_many_files", "view_image", "list_files", "repo_digest", "repo_diagram",
-    "setup_manual", "grep",
+    "read_file", "read_many_files", "view_image", "read_pdf", "list_files",
+    "repo_digest", "repo_diagram", "setup_manual", "grep",
     "search_code", "lsp", "task_output", "read_url", "web_search", "site_info",
     "site_check", "loophalt_scan", "use_skill", "list_automations",
     "git_info",
@@ -7896,6 +9769,17 @@ def run_tool(ctx, name, args):
         fn = TOOL_FUNCS.get(name)
         if fn is None:
             return "error: unknown tool %s" % name
+        # lsp is read-only except rename, which writes: plan mode and
+        # read-only sub-agent roles (allowed list inside READ_ONLY_TOOLS)
+        # refuse rename while keeping the other actions available.
+        if name == "lsp" and (args or {}).get("action") == "rename" \
+                and (ctx.plan_mode or (agent_def is not None
+                     and agent_def.get("allowed_tools") is not None
+                     and set(agent_def["allowed_tools"])
+                     <= set(READ_ONLY_TOOLS))):
+            return ("error: plan mode / read-only role — lsp rename "
+                    "writes files and is blocked. Present your plan to "
+                    "the user; writes unlock when plan mode is off.")
         if ctx.plan_mode and name in WRITE_TOOLS:
             return ("error: plan mode is ON — %s is blocked. Present your plan to the user; "
                     "writes, edits, shell commands and scaffolding unlock when the user "
@@ -7916,13 +9800,30 @@ def run_tool(ctx, name, args):
             result = "error: %s: %s" % (type(e).__name__, e)
         finally:
             ctx.auto_yes = saved_auto_yes
-        if name in ("write_file", "edit_file") and not result.startswith("error"):
+        if (name in ("write_file", "edit_file")
+                or (name == "lsp"
+                    and (args or {}).get("action") == "rename")) \
+                and not result.startswith("error"):
             result += _run_hook(ctx, "after_write")
+        if name in ("write_file", "edit_file", "delete_file",
+                    "move_file") and not result.startswith("error"):
+            # Intent drift alarm (issue #346): a warning appended to
+            # the result and printed to the user, never a block. A
+            # checker failure must not break a call that succeeded.
+            try:
+                result += _intent_alarm(ctx, name, args or {})
+            except Exception:
+                pass
         if name in UNTRUSTED_TOOLS and not result.startswith("error"):
             result = wrap_untrusted_content(name, result)
+    if isinstance(result, str) and result.startswith("error"):
+        # Self Teacher (issue #362): a failed tool call goes in the
+        # error diary (best-effort; early refusals above - plan mode,
+        # permissions, hooks - are not agent mistakes and stay out).
+        _record_tool_error(ctx, name, result)
     post = run_lifecycle_hook(ctx, "PostToolUse",
-                              {"tool_name": name, "tool_input": args or {},
-                               "tool_response": result})
+                               {"tool_name": name, "tool_input": args or {},
+                                "tool_response": result})
     if post["output"]:
         result += "\n[hook PostToolUse exit 0] %s" % post["output"][:800]
     return result
@@ -10270,9 +12171,165 @@ def _anthropic_cache_messages(messages):
     return messages
 
 
+# --------------------------------------------------------------------------
+# Text-protocol tool calling (issue #31).
+#
+# Some models — many local and smaller ones — cannot emit native
+# tool calls, so a provider whose `supports_native_tool_calls`
+# capability flag is False gets no `tools` payload at all. Instead
+# the system prompt carries the tool catalogue and one documented
+# text format, a fenced block per call:
+#
+#     ```tool_call
+#     {"name": "read_file", "args": {"path": "README.md"}}
+#     ```
+#
+# Responses are parsed back into the internal tool-call format;
+# history is rendered the same way (past calls as blocks, results
+# as "[tool result: <name>]" user text) so the model sees one
+# consistent protocol. A block that cannot be parsed becomes a
+# call with args_error, which the agent loop already handles with
+# its capped re-ask (MAX_REQUERIES) instead of executing anything.
+# Native-tool models are completely unaffected: the flag defaults
+# to True and every payload below is byte-identical for them.
+# --------------------------------------------------------------------------
+
+_TEXT_TOOL_CALL_RE = re.compile(r"```tool_call[ \t]*\n(.*?)```", re.DOTALL)
+
+
+def _native_tool_calls(provider):
+    return getattr(provider, "supports_native_tool_calls", True)
+
+
+def _text_tool_catalogue():
+    """One line per exposed tool: name, parameters, description."""
+    lines = []
+    for t in all_tool_specs():
+        props, required = _spec_schema(t)
+        params = []
+        for name, schema in props.items():
+            kind = (schema or {}).get("type", "value")
+            params.append("%s: %s%s" % (
+                name, kind, " (required)" if name in required else ""))
+        desc = " ".join((t.get("description") or "").split())[:300]
+        lines.append("- %s(%s) — %s" % (t["name"], ", ".join(params), desc))
+    return "\n".join(lines)
+
+
+def _text_protocol_system(system):
+    """System prompt plus the text tool-calling protocol."""
+    return (system + "\n\n"
+            "## Tool calling (text protocol)\n"
+            "This model has no native function calling, so tools are "
+            "called in plain text. To call a tool, emit a fenced block "
+            "exactly like this:\n\n"
+            "```tool_call\n"
+            "{\"name\": \"read_file\", \"args\": {\"path\": \"README.md\"}}\n"
+            "```\n\n"
+            "Rules: one JSON object per block, with \"name\" (a tool "
+            "name from the list below) and \"args\" (an object of its "
+            "parameters). Emit one block per call; several blocks in "
+            "one reply run in order. After the block(s), stop and wait "
+            "— results come back as user messages starting with "
+            "\"[tool result: <name>]\". Never invent a result. When "
+            "the task is done, reply in plain text with no tool_call "
+            "block.\n\nAvailable tools:\n" + _text_tool_catalogue())
+
+
+def _render_text_tool_call(tc):
+    return "```tool_call\n%s\n```" % json.dumps(
+        {"name": tc.get("name", ""), "args": tc.get("args") or {}})
+
+
+def _messages_as_text(messages):
+    """Internal history rendered for a text-protocol model: past
+    calls as tool_call blocks, results as labelled user text."""
+    out = []
+    for m in messages:
+        if m["role"] == "assistant":
+            content = m.get("content") or ""
+            for tc in m.get("tool_calls", []):
+                block = _render_text_tool_call(tc)
+                content = (content + "\n" + block) if content else block
+            out.append({"role": "assistant", "content": content})
+        elif m["role"] == "tool":
+            out.append({"role": "user",
+                        "content": "[tool result: %s]\n%s"
+                                   % (m.get("name", "tool"),
+                                      m.get("content") or "")})
+        else:
+            out.append({"role": m["role"],
+                        "content": m.get("content") or ""})
+    return out
+
+
+def _parse_text_tool_calls(text):
+    """Split a text-protocol reply into (clean_text, tool_calls).
+
+    Unparseable blocks become calls with args_error (never executed;
+    the loop re-asks, capped), keeping the tool name when one can
+    be recovered so the correction message can name it.
+    """
+    calls = []
+
+    def _take(match):
+        raw = match.group(1).strip()
+        call = {"id": "text-%d" % len(calls), "name": "unknown",
+                "args": {}}
+        try:
+            obj = json.loads(raw)
+        except json.JSONDecodeError as e:
+            name = re.search(r'"name"\s*:\s*"([^"]+)"', raw)
+            if name:
+                call["name"] = name.group(1)
+            call["args_error"] = "not valid JSON (%s)" % e.msg
+            call["args_raw"] = raw
+            calls.append(call)
+            return ""
+        if not isinstance(obj, dict) or not isinstance(
+                obj.get("name"), str) or not obj["name"]:
+            call["args_error"] = ("expected a JSON object with a "
+                                  "\"name\" string and an \"args\" object")
+            call["args_raw"] = raw
+            calls.append(call)
+            return ""
+        call["name"] = obj["name"]
+        args = obj.get("args", obj.get("arguments", {}))
+        if isinstance(args, str):
+            args, err = _decode_call_args(args)
+            if err:
+                call["args_error"] = err
+                call["args_raw"] = raw
+                calls.append(call)
+                return ""
+        if not isinstance(args, dict):
+            call["args_error"] = ("expected a JSON object, got %s"
+                                  % type(args).__name__)
+            call["args_raw"] = raw
+            calls.append(call)
+            return ""
+        call["args"] = args
+        calls.append(call)
+        return ""
+
+    clean = _TEXT_TOOL_CALL_RE.sub(_take, text or "")
+    clean = re.sub(r"\n{3,}", "\n\n", clean).strip()
+    return clean, calls
+
+
+def _finish_text_response(resp):
+    """Parse tool_call blocks out of a provider reply's text."""
+    clean, calls = _parse_text_tool_calls(resp.get("text") or "")
+    resp = dict(resp)
+    resp["text"] = clean
+    resp["tool_calls"] = list(resp.get("tool_calls") or []) + calls
+    return resp
+
+
 class AnthropicProvider:
     name = "anthropic"
     supports_vision = True
+    supports_native_tool_calls = True
 
     def __init__(self, api_key, model):
         self.api_key = api_key
@@ -10285,7 +12342,9 @@ class AnthropicProvider:
         configured; the clone keeps the key, so no new credential is
         needed. The original provider is untouched.
         """
-        return AnthropicProvider(self.api_key, model)
+        clone = AnthropicProvider(self.api_key, model)
+        clone.supports_native_tool_calls = _native_tool_calls(self)
+        return clone
 
     def _convert(self, messages):
         out = []
@@ -10325,17 +12384,16 @@ class AnthropicProvider:
         return out
 
     def chat(self, system, messages):
-        tools = [{"name": t["name"], "description": t["description"],
-                  "input_schema": {"type": "object",
-                                   "properties": _spec_schema(t)[0],
-                                   "required": _spec_schema(t)[1]}}
-                 for t in all_tool_specs()]
+        native = _native_tool_calls(self)
+        payload = {"model": self.model, "max_tokens": 8192,
+                   "system": _anthropic_system_payload(
+                       system if native else _text_protocol_system(system)),
+                   "messages": _anthropic_cache_messages(self._convert(
+                       messages if native else _messages_as_text(messages)))}
+        if native:
+            payload["tools"] = self._tools_payload()
         data = _http_json(
-            "https://api.anthropic.com/v1/messages",
-            {"model": self.model, "max_tokens": 8192,
-             "system": _anthropic_system_payload(system),
-             "messages": _anthropic_cache_messages(self._convert(messages)),
-             "tools": _anthropic_cache_tools(tools)},
+            "https://api.anthropic.com/v1/messages", payload,
             {"x-api-key": self.api_key, "anthropic-version": "2023-06-01"})
         text, calls = "", []
         for block in data.get("content", []):
@@ -10355,13 +12413,14 @@ class AnthropicProvider:
                     call["args_raw"] = json.dumps(raw_input)
                 calls.append(call)
         usage = data.get("usage") or {}
-        return {"text": text, "tool_calls": calls,
+        resp = {"text": text, "tool_calls": calls,
                 "usage": _usage(usage.get("input_tokens", 0),
                                 usage.get("output_tokens", 0),
                                 cached_input=usage.get(
                                     "cache_read_input_tokens", 0),
                                 cache_creation_input=usage.get(
                                     "cache_creation_input_tokens", 0))}
+        return resp if native else _finish_text_response(resp)
 
     def _tools_payload(self):
         return _anthropic_cache_tools(
@@ -10440,20 +12499,33 @@ class AnthropicProvider:
         return {"text": text, "tool_calls": calls, "usage": usage}
 
     def chat_stream(self, system, messages, on_text):
+        native = _native_tool_calls(self)
+        payload = {"model": self.model, "max_tokens": 8192,
+                   "system": _anthropic_system_payload(
+                       system if native else _text_protocol_system(system)),
+                   "messages": _anthropic_cache_messages(self._convert(
+                       messages if native else _messages_as_text(messages))),
+                   "stream": True}
+        if native:
+            payload["tools"] = self._tools_payload()
         events = _http_sse(
-            "https://api.anthropic.com/v1/messages",
-            {"model": self.model, "max_tokens": 8192,
-             "system": _anthropic_system_payload(system),
-             "messages": _anthropic_cache_messages(self._convert(messages)),
-             "tools": self._tools_payload(),
-             "stream": True},
+            "https://api.anthropic.com/v1/messages", payload,
             {"x-api-key": self.api_key, "anthropic-version": "2023-06-01"})
-        return self._parse_stream(events, on_text)
+        if native:
+            return self._parse_stream(events, on_text)
+        # Buffer the stream: tool_call blocks are protocol, not prose
+        # for the user's terminal. Show the cleaned text once parsed.
+        resp = _finish_text_response(
+            self._parse_stream(events, lambda chunk: None))
+        if resp["text"]:
+            on_text(resp["text"])
+        return resp
 
 
 class OpenAIProvider:
     name = "openai"
     supports_vision = True
+    supports_native_tool_calls = True
 
     def __init__(self, api_key, model, base_url="https://api.openai.com/v1"):
         self.api_key = api_key
@@ -10470,6 +12542,8 @@ class OpenAIProvider:
         """
         clone = OpenAIProvider(self.api_key, model, self.base_url)
         clone.name = self.name
+        clone.supports_native_tool_calls = _native_tool_calls(self)
+        clone.supports_vision = getattr(self, "supports_vision", True)
         if hasattr(self, "context_budget"):
             clone.context_budget = self.context_budget
         return clone
@@ -10507,16 +12581,15 @@ class OpenAIProvider:
         return out
 
     def chat(self, system, messages):
-        tools = [{"type": "function",
-                  "function": {"name": t["name"], "description": t["description"],
-                               "parameters": {"type": "object",
-                                              "properties": _spec_schema(t)[0],
-                                              "required": _spec_schema(t)[1]}}}
-                 for t in all_tool_specs()]
+        native = _native_tool_calls(self)
+        payload = {"model": self.model,
+                   "messages": self._convert(
+                       system if native else _text_protocol_system(system),
+                       messages if native else _messages_as_text(messages))}
+        if native:
+            payload["tools"] = self._tools_payload()
         data = _http_json(
-            self.base_url + "/chat/completions",
-            {"model": self.model, "messages": self._convert(system, messages),
-             "tools": tools},
+            self.base_url + "/chat/completions", payload,
             {"Authorization": "Bearer " + self.api_key})
         msg = (data.get("choices") or [{}])[0].get("message") or {}
         calls = []
@@ -10529,9 +12602,13 @@ class OpenAIProvider:
                 call["args_raw"] = fn.get("arguments") or ""
             calls.append(call)
         usage = data.get("usage") or {}
-        return {"text": msg.get("content") or "", "tool_calls": calls,
-                "usage": {"input": usage.get("prompt_tokens", 0),
-                          "output": usage.get("completion_tokens", 0)}}
+        resp = {"text": msg.get("content") or "", "tool_calls": calls,
+                "usage": _usage(
+                    usage.get("prompt_tokens", 0),
+                    usage.get("completion_tokens", 0),
+                    cached_input=(usage.get("prompt_tokens_details")
+                                  or {}).get("cached_tokens", 0))}
+        return resp if native else _finish_text_response(resp)
 
     def _tools_payload(self):
         return [{"type": "function",
@@ -10552,8 +12629,12 @@ class OpenAIProvider:
                 raise ToolError("provider error: %s"
                                 % (err.get("message") or err))
             if ev.get("usage"):
-                usage = {"input": ev["usage"].get("prompt_tokens", 0),
-                         "output": ev["usage"].get("completion_tokens", 0)}
+                raw = ev["usage"]
+                usage = _usage(
+                    raw.get("prompt_tokens", 0),
+                    raw.get("completion_tokens", 0),
+                    cached_input=(raw.get("prompt_tokens_details")
+                                  or {}).get("cached_tokens", 0))
             choices = ev.get("choices") or []
             if not choices:
                 continue
@@ -10583,13 +12664,25 @@ class OpenAIProvider:
         return {"text": text, "tool_calls": calls, "usage": usage}
 
     def chat_stream(self, system, messages, on_text):
+        native = _native_tool_calls(self)
+        payload = {"model": self.model,
+                   "messages": self._convert(
+                       system if native else _text_protocol_system(system),
+                       messages if native else _messages_as_text(messages)),
+                   "stream": True,
+                   "stream_options": {"include_usage": True}}
+        if native:
+            payload["tools"] = self._tools_payload()
         events = _http_sse(
-            self.base_url + "/chat/completions",
-            {"model": self.model, "messages": self._convert(system, messages),
-             "tools": self._tools_payload(), "stream": True,
-             "stream_options": {"include_usage": True}},
+            self.base_url + "/chat/completions", payload,
             {"Authorization": "Bearer " + self.api_key})
-        return self._parse_stream(events, on_text)
+        if native:
+            return self._parse_stream(events, on_text)
+        resp = _finish_text_response(
+            self._parse_stream(events, lambda chunk: None))
+        if resp["text"]:
+            on_text(resp["text"])
+        return resp
 
 
 def _model_env():
@@ -10661,6 +12754,7 @@ class GeminiProvider:
     """
     name = "gemini"
     supports_vision = True
+    supports_native_tool_calls = True
 
     def __init__(self, api_key, model):
         self.api_key = api_key
@@ -10726,7 +12820,9 @@ class GeminiProvider:
 
         The original provider is untouched.
         """
-        return GeminiProvider(self.api_key, model)
+        clone = GeminiProvider(self.api_key, model)
+        clone.supports_native_tool_calls = _native_tool_calls(self)
+        return clone
 
     def _convert(self, messages):
         contents = []
@@ -10798,7 +12894,14 @@ class GeminiProvider:
                                 cached_input=usage.get(
                                     "cachedContentTokenCount", 0))}
 
-    def chat(self, system, messages):
+    def _payload(self, system, messages):
+        if not _native_tool_calls(self):
+            # Text protocol: no tools, and no explicit cache either —
+            # the cache holds the tool declarations this mode omits.
+            return {
+                "system_instruction": {"parts": [{
+                    "text": _text_protocol_system(system)}]},
+                "contents": self._convert(_messages_as_text(messages))}
         decls = [{"name": t["name"], "description": t["description"],
                   "parameters": {"type": "object",
                                  "properties": _spec_schema(t)[0],
@@ -10810,18 +12913,20 @@ class GeminiProvider:
             # system_instruction or tools — both live in the cache.
             # The cache holds no contents, so the conversation still
             # goes in full and nothing is duplicated.
-            payload = {"cachedContent": cache,
-                       "contents": self._convert(messages)}
-        else:
-            payload = {"system_instruction": {"parts": [{"text": system}]},
-                       "contents": self._convert(messages),
-                       "tools": [{"function_declarations": decls}]}
+            return {"cachedContent": cache,
+                    "contents": self._convert(messages)}
+        return {"system_instruction": {"parts": [{"text": system}]},
+                "contents": self._convert(messages),
+                "tools": [{"function_declarations": decls}]}
+
+    def chat(self, system, messages):
         data = _http_json(
             "https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent"
             % self.model,
-            payload,
+            self._payload(system, messages),
             {"x-goog-api-key": self.api_key})
-        return self._parse(data)
+        resp = self._parse(data)
+        return resp if _native_tool_calls(self) else _finish_text_response(resp)
 
     def _parse_stream(self, events, on_text):
         text, calls = "", []
@@ -10837,25 +12942,18 @@ class GeminiProvider:
         return {"text": text, "tool_calls": calls, "usage": usage}
 
     def chat_stream(self, system, messages, on_text):
-        decls = [{"name": t["name"], "description": t["description"],
-                  "parameters": {"type": "object",
-                                 "properties": _spec_schema(t)[0],
-                                 "required": _spec_schema(t)[1]}}
-                 for t in all_tool_specs()]
-        cache = self._ensure_cache(system, decls)
-        if cache:
-            payload = {"cachedContent": cache,
-                       "contents": self._convert(messages)}
-        else:
-            payload = {"system_instruction": {"parts": [{"text": system}]},
-                       "contents": self._convert(messages),
-                       "tools": [{"function_declarations": decls}]}
         events = _http_sse(
             "https://generativelanguage.googleapis.com/v1beta/models/%s:streamGenerateContent?alt=sse"
             % self.model,
-            payload,
+            self._payload(system, messages),
             {"x-goog-api-key": self.api_key})
-        return self._parse_stream(events, on_text)
+        if _native_tool_calls(self):
+            return self._parse_stream(events, on_text)
+        resp = _finish_text_response(
+            self._parse_stream(events, lambda chunk: None))
+        if resp["text"]:
+            on_text(resp["text"])
+        return resp
 
 
 def _connector_key(credential_name):
@@ -10970,6 +13068,7 @@ class FakeProvider:
     """
 
     name = "fake"
+    supports_native_tool_calls = True
     supports_vision = False  # issue #19: scripted replies cannot see images
 
     def __init__(self, script, model="fake-model", context_budget=None):
@@ -10990,6 +13089,7 @@ class FakeProvider:
         its own request log. The original provider is untouched.
         """
         clone = FakeProvider(list(self.script), model=model)
+        clone.supports_native_tool_calls = _native_tool_calls(self)
         if hasattr(self, "context_budget"):
             clone.context_budget = self.context_budget
         return clone
@@ -11107,7 +13207,7 @@ class FakeProvider:
         return req
 
 
-def make_provider(provider_name=None, model=None):
+def _make_provider(provider_name=None, model=None):
     provider_name = (provider_name or os.environ.get("HUKIX_PROVIDER")
                      or os.environ.get("LOOPHALT_AGENT_PROVIDER")
                      or "").strip().lower()
@@ -11261,6 +13361,25 @@ def make_provider(provider_name=None, model=None):
         "for a local model with no key")
 
 
+def make_provider(provider_name=None, model=None, text_tool_calls=None):
+    """Build a provider, applying the tool-calling capability flag.
+
+    ``text_tool_calls`` True marks the model as having no native
+    function calling (issue #31): tools go through the text
+    protocol instead. None (the default) reads
+    HUKIX_TEXT_TOOL_CALLS (legacy NEXVORA_TEXT_TOOL_CALLS also
+    honoured); native models are otherwise untouched.
+    """
+    provider = _make_provider(provider_name, model)
+    if text_tool_calls is None:
+        text_tool_calls = (os.environ.get("HUKIX_TEXT_TOOL_CALLS", "")
+                           or os.environ.get(
+                               "NEXVORA_TEXT_TOOL_CALLS", "")
+                           ).strip().lower() in ("1", "true", "yes", "on")
+    provider.supports_native_tool_calls = not text_tool_calls
+    return provider
+
+
 # Failure classes that may fall back to the next configured model
 # (issue #15). Auth errors never fall back or retry: a bad key will not
 # fix itself on another model. Context-overflow is handled separately —
@@ -11323,7 +13442,8 @@ def _provider_label(provider):
 def _describe_call(name, args):
     if name == "run_shell":
         return "$ %s" % args.get("command", "")
-    if name in ("read_file", "write_file", "edit_file", "view_image"):
+    if name in ("read_file", "write_file", "edit_file", "view_image",
+                "read_pdf"):
         return "%s %s" % (name, args.get("path", ""))
     if name == "grep":
         return "grep %r" % args.get("pattern", "")
@@ -11729,6 +13849,13 @@ def _compact_context(provider, system, messages, budget=DEFAULT_CONTEXT_BUDGET,
         summary = (resp.get("text") or "").strip()
         if not summary:
             raise ValueError("empty summary")
+        if ctx is not None:
+            # The summariser call itself spends tokens (issue #35):
+            # count its usage in the session totals, priced at the
+            # summariser model's rates, never silently dropped.
+            ctx.note_usage(getattr(summariser, "name", None),
+                           getattr(summariser, "model", None),
+                           resp.get("usage") or {})
     except Exception:
         summary = ("(structural summary — the summariser was unavailable)\n"
                    + _message_digest(middle, per_msg=200)[:6000])
@@ -11772,6 +13899,68 @@ def _malformed_call_message(tc):
     return ("error: malformed tool call for %s: its arguments were %s. "
             "%s Received: %r. Re-issue the call with valid JSON arguments."
             % (tc["name"], tc["args_error"], expected, raw))
+
+
+def _canonical_value(value, depth=0):
+    """Hashable canonical form of a tool-call argument value.
+
+    Dict key order must not matter ({"a": 1, "b": 2} is the same call as
+    {"b": 2, "a": 1}), and values that are not JSON — tuples, sets, bytes,
+    arbitrary objects a provider or test hands over — must canonicalise
+    safely instead of raising. Types are tagged so 1, "1", True and 1.0
+    stay distinct calls. Nesting is depth-capped so a self-referential
+    structure terminates (as a truncated marker) instead of recursing
+    forever.
+    """
+    if depth > 50:
+        return ("truncated", type(value).__name__)
+    if value is None or isinstance(value, (bool, int, str)):
+        return (type(value).__name__, value)
+    if isinstance(value, float):
+        # repr keeps nan/inf/-0.0 distinct and hashable-stable
+        return ("float", repr(value))
+    if isinstance(value, dict):
+        items = [(_canonical_value(k, depth + 1),
+                  _canonical_value(v, depth + 1))
+                 for k, v in value.items()]
+        return ("dict", tuple(sorted(items, key=repr)))
+    if isinstance(value, (list, tuple)):
+        return ("seq", tuple(_canonical_value(v, depth + 1) for v in value))
+    if isinstance(value, (set, frozenset)):
+        return ("set", tuple(sorted(
+            (_canonical_value(v, depth + 1) for v in value), key=repr)))
+    if isinstance(value, (bytes, bytearray)):
+        return ("bytes", bytes(value))
+    try:
+        rendered = repr(value)
+    except Exception:
+        rendered = "<unrepresentable>"
+    return ("object", type(value).__name__, rendered)
+
+
+def _tool_call_signature(name, args):
+    """Identity of a tool call for loop detection: (tool, canonical args)."""
+    return (name, _canonical_value({} if args is None else args))
+
+
+def _loop_warning_message(name, count):
+    """Corrective observation injected on the LOOP_WARN_AT-th repeat."""
+    return ("[system observation: loop detected — you have now called %s "
+            "with exactly the same arguments %d times in this run. "
+            "Repeating the identical call will not change the result. "
+            "Stop and change approach: use different arguments, a "
+            "different tool, or finish with what you already have. If "
+            "the identical call reaches %d times, this run will be "
+            "stopped.]" % (name, count, LOOP_STOP_AT))
+
+
+def _loop_stop_message(name, count):
+    """Clear stop message when a signature reaches LOOP_STOP_AT."""
+    return ("stopped: loop detected — %s was called with exactly the "
+            "same arguments %d times in this run, so the run was "
+            "stopped instead of repeating the identical call again. "
+            "Change approach or split the task and retry."
+            % (name, count))
 
 
 def _emit_event(ctx, event):
@@ -11837,8 +14026,9 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
     mapped: "completed", "step_cap" (stopped after ``max_steps``),
     "malformed_call" (tool calls still unparseable after
     MAX_REQUERIES requeries; ``ctx.last_turn_requeries`` counts them),
-    "budget_cap", "token_limit", "provider_error" and
-    "interrupted". Provider
+    "budget_cap", "token_limit", "loop_detected" (the same
+    (tool, arguments) call reached LOOP_STOP_AT repeats in this run),
+    "provider_error" and "interrupted". Provider
     failures and KeyboardInterrupt still raise, but only after the
     result (empty text, steps/usage so far) is recorded — except a
     context-overflow (ProviderError kind "context-overflow"), which
@@ -11885,8 +14075,22 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
     turn_mistakes = []
     ctx.last_turn_mistakes = turn_mistakes
     final_text = ""
+    # Loop detection counters for THIS run only (fixes #7). They live in
+    # a local, not on ctx, so a sub-agent — which re-enters agent_turn
+    # through _run_child_agent — gets fresh counters and can neither
+    # inherit the parent's counts nor pollute them.
+    call_counts = {}
     usage_in = usage_out = usage_cached = 0
     turn_cost_usd = 0.0
+    # Turn totals for the printed line are the session counters'
+    # delta over this turn (issue #35): compaction calls and
+    # sub-agent runs inside the turn spend real tokens too, and
+    # they belong to this turn's cost.
+    turn_start = (getattr(ctx, "usage_input", 0),
+                  getattr(ctx, "usage_output", 0),
+                  getattr(ctx, "usage_cached_input", 0),
+                  getattr(ctx, "usage_cost_usd", None),
+                  getattr(ctx, "usage_unpriced", 0))
     steps_used = 0
     warned_token_budget = False
 
@@ -11962,10 +14166,12 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
 
     def _record(stop_reason, text=""):
         """Record the structured result (issue #57) on ctx and stats."""
+        proof = f"proof: stop_reason={stop_reason}, steps={steps_used}"
         result = TurnResult(text, stop_reason=stop_reason,
                             steps=steps_used,
                             usage=_turn_usage(),
-                            cost_usd=round(turn_cost_usd, 4))
+                            cost_usd=round(turn_cost_usd, 4),
+                            proof_receipt=proof)
         ctx.last_turn_outcome = stop_reason
         ctx.last_turn_result = result
         if stats is not None:
@@ -12111,10 +14317,8 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
             usage_in += u.get("input", 0)
             usage_out += u.get("output", 0)
             usage_cached += u.get("cached_input", 0)
-            ctx.usage_input = getattr(ctx, "usage_input", 0) + u.get("input", 0)
-            ctx.usage_output = getattr(ctx, "usage_output", 0) + u.get("output", 0)
-            ctx.usage_cached_input = (getattr(ctx, "usage_cached_input", 0)
-                                      + u.get("cached_input", 0))
+            ctx.note_usage(getattr(provider, "name", None),
+                           getattr(provider, "model", None), u)
             if stats is not None:
                 stats["usage"] = _turn_usage()
             # Issue #41: price this call against the spending cap. The
@@ -12156,6 +14360,7 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
             if not resp["tool_calls"]:
                 break
             malformed = []
+            loop_stop = None
             for tc in resp["tool_calls"]:
                 # Issue #40: stream-json tool_call / tool_result pair for
                 # every call, malformed ones included (their result is
@@ -12165,18 +14370,53 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
                 if tc.get("args_error"):
                     call_event["args_error"] = tc["args_error"]
                 _emit_event(ctx, call_event)
-                if tc.get("args_error"):
+                if loop_stop is not None:
+                    # The run is stopping (loop detected below): this
+                    # call does not execute either, but it still gets a
+                    # paired tool result (and tool_result event) so the
+                    # transcript never carries an orphan tool call into
+                    # the next turn or a resumed session.
+                    result = "error: not executed — %s" % loop_stop
+                elif tc.get("args_error"):
                     # Unparseable call: not a tool execution error. Do not run
                     # it; tell the model exactly what was wrong and requery.
+                    # Malformed calls are not loop-counted: their args are
+                    # a placeholder, and the requery cap bounds them.
                     malformed.append(tc)
                     result = _redact_secrets(
                         _malformed_call_message(tc), _provider_keys)
                     debug_log("malformed call", "%s: %s" % (tc["name"], tc["args_error"]))
                 else:
-                    ctx.print_fn("  → %s" % _describe_call(tc["name"], tc["args"]))
-                    result = run_tool(ctx, tc["name"], tc["args"])
-                    result = _redact_secrets(result, _provider_keys)
-                    result = _bound_tool_output(ctx, tc["name"], result)
+                    signature = _tool_call_signature(tc["name"], tc["args"])
+                    count = call_counts.get(signature, 0) + 1
+                    call_counts[signature] = count
+                    if count >= LOOP_STOP_AT:
+                        loop_stop = _loop_stop_message(tc["name"], count)
+                        debug_log("loop detected",
+                                  "%s x%d" % (tc["name"], count))
+                        result = "error: not executed — %s" % loop_stop
+                    else:
+                        ctx.print_fn("  → %s" % _describe_call(tc["name"], tc["args"]))
+                        result = run_tool(ctx, tc["name"], tc["args"])
+                        result = _redact_secrets(result, _provider_keys)
+                        result = _bound_tool_output(ctx, tc["name"], result)
+                        if count >= LOOP_WARN_AT:
+                            # Corrective observation, delivered inside
+                            # the tool result (appended after redaction
+                            # and output bounding so it always reaches
+                            # the model intact): the neutral transcript
+                            # has no system role (providers convert
+                            # user/assistant/tool only), so this is the
+                            # channel that reaches every provider.
+                            result = "%s\n\n%s" % (
+                                result,
+                                _loop_warning_message(tc["name"], count))
+                            debug_log("loop warning",
+                                      "%s x%d" % (tc["name"], count))
+                            ctx.print_fn(
+                                "  (loop warning: %s called %d times "
+                                "with identical arguments)"
+                                % (tc["name"], count))
                 # Issue #366: admit a failed call (or finding) openly
                 # in the log as it happens; a same-tool success later
                 # resolves it. Malformed calls count too - their
@@ -12200,6 +14440,15 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
                 if image is not None and tc["name"] == "view_image":
                     tool_msg["image"] = image
                 messages.append(tool_msg)
+            # Issue #80: keep the provisional run report current as the
+            # turn progresses (a kill the process cannot observe still
+            # leaves the last known state behind).
+            _refresh_run_report(ctx, user_text)
+            if loop_stop is not None:
+                ctx.last_turn_outcome = TURN_LOOP_DETECTED
+                final_text = loop_stop
+                ctx.print_fn("(%s)" % loop_stop)
+                break
             if malformed:
                 if ctx.last_turn_requeries >= MAX_REQUERIES:
                     ctx.last_turn_outcome = TURN_MALFORMED_CALL
@@ -12242,12 +14491,12 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
         # Issue #366: name whatever is still broken (or that every
         # mistake was fixed) before the usage line closes the turn.
         _report_mistakes()
-        if usage_in or usage_out or session_token_budget is not None:
-            line = "[tokens: %d in" % usage_in
-            if usage_cached:
-                # Issue #28: cached vs uncached input, per turn.
-                line += " (%d cached)" % usage_cached
-            line += " / %d out" % usage_out
+        turn_delta = _turn_usage_delta(ctx, turn_start)
+        if (turn_delta["input"] or turn_delta["output"]
+                or session_token_budget is not None):
+            # Issue #35: tokens and estimated cost side by side,
+            # covering compaction and sub-agent spend in the turn.
+            line = _turn_usage_line(ctx, turn_start)[:-1]
             if session_token_budget is not None:
                 # Issue #56: surface budget pressure in the
                 # per-turn line.
@@ -12287,7 +14536,8 @@ CONFIG_KEYS = {"provider", "model", "small_model", "max_steps", "shell_timeout",
                "allow_shell", "hooks", "mcp_servers", "require_prior_read",
                "max_tool_output_chars", "shell_env_allowlist", "no_network",
                "max_budget_usd", "session_token_budget",
-               "token_budget_warn_threshold", "fallback_models"}
+               "token_budget_warn_threshold", "fallback_models", "pricing",
+               "text_tool_calls"}
 
 MEMORY_FILES = ("HUKIX.md", "AGENTS.md", "CLAUDE.md")
 
@@ -12319,6 +14569,9 @@ def load_memory_files(root, include_project=True):
     once. Each file's @imports are expanded and its text capped at
     12000 chars, as load_memory always did. The loaded set is
     debug-logged so the order is visible with --verbose / --debug-file.
+    The project-root INTENT.md loads after the hierarchical files as
+    well (issue #346), so the intent drift alarm and the model read
+    the same text.
 
     With include_project=False (issue #86, untrusted folder) only the
     user-level file loads — project memory is project-supplied text,
@@ -12361,6 +14614,13 @@ def load_memory_files(root, include_project=True):
         # as ../AGENTS.md and the project file as HUKIX.md.
         label = os.path.relpath(candidate, root_path)
         _add(candidate, label)
+    # INTENT.md (issue #346) loads with the project memory, after the
+    # hierarchical files and before auto-memory: the model reads the
+    # intent every session, and the drift alarm checks each change
+    # against it. Only the root file counts, and (like all project
+    # memory) it is skipped for an untrusted folder, because the
+    # include_project=False return above already happened.
+    _add(root_path / INTENT_FILENAME, INTENT_FILENAME)
     # Auto-memory (issue #50) loads last: facts distilled from earlier
     # sessions, after the user-authored memory files they supplement.
     _add(_auto_memory_file(root_path), ".hukix/memory.md")
@@ -12532,6 +14792,119 @@ def scan_project(root):
                     fact("Commands", "CI runs: `%s` (from `%s`)"
                          % (cmd, wf.name), cmd)
     return facts
+
+
+def scan_repo_style(root):
+    """Scan a project for style conventions: naming, formatting, test placement.
+
+    Returns a (maybe-empty) short summary string describing the repo's
+    conventions, or "" when the repo is empty (no files to analyze).
+    Every fact is verified on disk — never an inference about what the
+    project probably does.
+    """
+    root = Path(root)
+    lines = []
+
+    def has(name):
+        return (root / name).is_file()
+
+    # ---- Layout: what top-level dirs and files exist ----
+    try:
+        entries = sorted(root.iterdir(), key=lambda p: p.name.lower())
+    except OSError:
+        entries = []
+    dirs = [p.name for p in entries
+            if p.is_dir() and p.name not in {".git", ".hukix",
+                                             "__pycache__", "node_modules",
+                                             ".venv", "venv", "dist",
+                                             "build", ".next", ".idea"}
+            and not p.name.startswith(".")]
+    if dirs:
+        lines.append("Top-level dirs: %s" % ", ".join(dirs[:12]))
+    for name in ("README.md", "CHANGELOG.md", "LICENSE",
+                 "CONTRIBUTING.md", "Makefile", "Dockerfile",
+                 "docker-compose.yml", ".gitignore", ".editorconfig"):
+        if has(name):
+            lines.append("Root file: `%s`" % name)
+
+    # ---- Python naming conventions ----
+    py_files = list(root.rglob("*.py"))
+    if py_files:
+        func_names = []
+        const_names = []
+        for f in py_files[:20]:
+            try:
+                text = f.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for m in re.finditer(r"^def\s+([A-Za-z_][A-Za-z0-9_]*)", text, re.M):
+                func_names.append(m.group(1))
+            for m in re.finditer(r"^class\s+([A-Za-z_][A-Za-z0-9_]*)", text, re.M):
+                func_names.append(m.group(1))  # reuse list for class too
+            # Spot UPPER_SNAKE_CASE constants at module level
+            for m in re.finditer(r"^([A-Z][A-Z0-9_]+)\s*=",
+                                 text, re.M):
+                const_names.append(m.group(1))
+        # Deduce dominant naming style
+        style_hints = []
+        if func_names:
+            # Check if functions use snake_case
+            snake_funcs = [n for n in func_names if re.search(r"[a-z]+_[a-z]+", n)]
+            if snake_funcs:
+                style_hints.append("functions use snake_case")
+            # Check if functions use mixedCase
+            mixed_funcs = [n for n in func_names if re.search(r"[A-Z][a-z]+", n)
+                          and not re.search(r"[a-z]+_[a-z]+", n)]
+            if mixed_funcs:
+                style_hints.append("functions use mixedCase")
+        if const_names:
+            # Check if constants are UPPER_SNAKE_CASE
+            upper_constants = [n for n in const_names
+                               if re.search(r"[A-Z]+_[A-Z0-9_]+", n) is not None
+                               or len(n) > 3 and n.isupper()]
+            if upper_constants:
+                style_hints.append("constants are UPPER_SNAKE_CASE")
+        if style_hints:
+            lines.append("Naming: " + "; ".join(style_hints))
+
+    # ---- Formatting conventions ----
+    if has(".editorconfig"):
+        lines.append("Formatting: editorconfig present (.editorconfig)")
+    pyproject = _init_read_text(root / "pyproject.toml")
+    if pyproject:
+        if "[tool.black" in pyproject:
+            lines.append("Formatting: Black configured in `pyproject.toml`")
+        if "[tool.ruff" in pyproject or has("ruff.toml"):
+            lines.append("Lint/format: Ruff configured")
+        if "[tool.mypy" in pyproject or has("mypy.ini"):
+            lines.append("Type checking: mypy configured")
+    if has("setup.cfg"):
+        lines.append("Config: setup.cfg present")
+    if has("tox.ini"):
+        lines.append("Test runner: tox.ini present")
+
+    # ---- Test placement conventions ----
+    tests_dir = root / "tests"
+    if tests_dir.is_dir():
+        test_files = list(tests_dir.rglob("test_*.py"))
+        lines.append("Tests: dedicated %s/ with %d test file(s)"
+                     % (tests_dir.name, len(test_files)))
+    # Check for test_ prefixed files anywhere
+    test_anywhere = list(root.rglob("test_*.py")) + list(root.rglob("*_test.py"))
+    if test_anywhere:
+        lines.append("Test files: `test_*` and `*_test.py` patterns found")
+
+    # ---- CI/workflow conventions ----
+    workflows = root / ".github" / "workflows"
+    if workflows.is_dir():
+        wf_count = len([f for f in workflows.iterdir()
+                        if f.suffix in (".yml", ".yaml")])
+        if wf_count:
+            lines.append("CI: %d workflow file(s) in .github/workflows/" % wf_count)
+
+    if not lines:
+        return ""
+    return "Repo style conventions:\n" + "\n".join(lines)
 
 
 def _init_project_name(root):
@@ -12772,6 +15145,14 @@ def save_session(name, messages, root=None, checkpoints=None,
             # Issue #28: keep the cached share when there is one;
             # sessions saved before this have no such key.
             saved_usage["cached_input"] = int(usage["cached_input"])
+        # Cost (issue #35) is recorded the same way: the accumulated
+        # USD estimate rides in the usage dict when present, and
+        # "cost_unknown" marks a session whose spend was only partly
+        # priced.
+        if usage.get("cost_usd") is not None:
+            saved_usage["cost_usd"] = float(usage["cost_usd"])
+        if usage.get("cost_unknown"):
+            saved_usage["cost_unknown"] = True
     payload = {"version": VERSION,
                "messages": _redact_value(_strip_message_images(messages)),
                "root": str(Path(root).resolve()) if root else None,
@@ -12799,6 +15180,13 @@ def _session_save_kwargs(ctx, provider=None):
              "output": getattr(ctx, "usage_output", 0)}
     if getattr(ctx, "usage_cached_input", 0):
         usage["cached_input"] = getattr(ctx, "usage_cached_input", 0)
+    # cost_usd is saved only once a priced reply has landed (it stays
+    # None for unpriced sessions, so "free" and "never priced" are not
+    # confused); cost_unknown marks partly-priced sessions (#35).
+    if getattr(ctx, "usage_cost_usd", None) is not None:
+        usage["cost_usd"] = ctx.usage_cost_usd
+    if getattr(ctx, "usage_unpriced", 0):
+        usage["cost_unknown"] = True
     return {"provider": getattr(provider, "name", None),
             "model": getattr(provider, "model", None),
             "usage": usage,
@@ -12846,6 +15234,9 @@ def restore_session_checkpoints(ctx, data):
         ctx.usage_input = int(usage.get("input") or 0)
         ctx.usage_output = int(usage.get("output") or 0)
         ctx.usage_cached_input = int(usage.get("cached_input") or 0)
+        ctx.usage_cost_usd = (float(usage["cost_usd"])
+                              if usage.get("cost_usd") is not None else None)
+        ctx.usage_unpriced = 1 if usage.get("cost_unknown") else 0
     if isinstance(data.get("cost_usd"), (int, float)):
         ctx.session_cost_usd = float(data["cost_usd"])
     todos = []
@@ -12917,6 +15308,259 @@ def _current_session_unsaved(ctx, messages):
 
 
 # --------------------------------------------------------------------------
+# Run reports: partial-work preservation (issue #80)
+# --------------------------------------------------------------------------
+# If a run dies fatally (provider outage, crash, step cap mid-edit),
+# the file changes exist but the narrative — what was attempted, what
+# remains — is lost, so the next session starts blind. A run report
+# records the task, the stop reason, the files changed with a diff
+# summary, and the last known todo state; it is saved next to the
+# session and surfaced when that session is resumed. Normal
+# completions write no failure report (and clear a stale one).
+#
+# The report is written twice per turn: a provisional one
+# (stop_reason "in_progress") before the turn runs, refreshed after
+# every tool step, so even a SIGKILL mid-turn — which no handler can
+# observe — leaves a report behind with the last known state;
+# finalise_run_report replaces it with the real outcome when the turn
+# ends, or clears it on a normal completion. Only live one-shot/REPL
+# turns opt in, via ctx.run_report_name (sub-agents and automation
+# runs never set it, so they write no report).
+
+RUN_REPORT_VERSION = 1
+RUN_REPORT_DIFF_MAX_LINES = 60   # unified-diff lines kept per file
+RUN_REPORT_DIFF_MAX_FILES = 20   # files listed; more are counted, not shown
+RUN_REPORT_DIFF_MAX_BYTES = 1_048_576  # files larger than this get no diff
+RUN_REPORT_TASK_MAX_CHARS = 500
+RUN_REPORT_IN_PROGRESS = "in_progress"
+
+
+def _safe_session_name(name):
+    """Session-file stem for a session name (same rule as save_session)."""
+    return re.sub(r"[^A-Za-z0-9_.-]+", "-", name or "last") or "last"
+
+
+def run_report_path(name):
+    """`<session>.run-report.json` next to the session file."""
+    return _session_dir() / (_safe_session_name(name) + ".run-report.json")
+
+
+def _run_report_diff(old_bytes, new_bytes, display):
+    """(change, lines_added, lines_removed, diff_text) for one file.
+
+    ``old_bytes`` is None for a file created this session;
+    ``new_bytes`` is None for one deleted since. Binary files and
+    files over the size cap report no diff text.
+    """
+    if old_bytes is None and new_bytes is not None:
+        change = "created"
+        old_lines, new_lines = [], new_bytes
+    elif new_bytes is None:
+        change = "deleted"
+        old_lines, new_lines = old_bytes, []
+    else:
+        change = "modified"
+        old_lines, new_lines = old_bytes, new_bytes
+    if (old_bytes is not None and b"\x00" in old_bytes) or (
+            new_bytes is not None and b"\x00" in new_bytes):
+        return change, None, None, "(binary file — diff not shown)"
+    old_text = (old_lines or b"").decode("utf-8", errors="replace")
+    new_text = (new_lines or b"").decode("utf-8", errors="replace")
+    diff_lines = list(difflib.unified_diff(
+        old_text.splitlines(), new_text.splitlines(),
+        fromfile="a/" + display, tofile="b/" + display, lineterm=""))
+    added = sum(1 for line in diff_lines
+                if line.startswith("+") and not line.startswith("+++"))
+    removed = sum(1 for line in diff_lines
+                  if line.startswith("-") and not line.startswith("---"))
+    total = len(diff_lines)
+    if total > RUN_REPORT_DIFF_MAX_LINES:
+        diff_lines = diff_lines[:RUN_REPORT_DIFF_MAX_LINES]
+        diff_lines.append("... diff truncated (%d lines total; showing %d)"
+                          % (total, RUN_REPORT_DIFF_MAX_LINES))
+    return change, added, removed, "\n".join(diff_lines)
+
+
+def _run_report_file_entries(ctx):
+    """Files changed this session, earliest pre-edit state vs now.
+
+    The file-checkpoint stack records each touched file's content
+    before its first edit in the session, so the earliest checkpoint
+    per path is the diff base and the current disk content is the
+    other side: the entry is the session's net change to that file.
+    Files changed outside the file tools (e.g. by a shell command)
+    are not checkpointed and do not appear — the report says so.
+    """
+    base = {}
+    order = []
+    for _seq, path, old in ctx.checkpoints or []:
+        if path not in base:
+            base[path] = old
+            order.append(path)
+    entries = []
+    for path in order[:RUN_REPORT_DIFF_MAX_FILES]:
+        old = base[path]
+        display = path
+        try:
+            rel = os.path.relpath(path, str(ctx.root))
+            if not rel.startswith(".."):
+                display = rel
+        except ValueError:
+            pass
+        if isinstance(old, tuple) and len(old) == 2 and old[0] == "__moved_from__":
+            entries.append({"path": display, "change": "moved",
+                            "moved_from": old[1],
+                            "lines_added": None, "lines_removed": None,
+                            "diff": ""})
+            continue
+        p = Path(path)
+        try:
+            now = p.read_bytes() if p.is_file() else None
+            if now is not None and p.stat().st_size > RUN_REPORT_DIFF_MAX_BYTES:
+                entries.append({"path": display, "change": "modified",
+                                "lines_added": None, "lines_removed": None,
+                                "diff": "(file too large — diff not shown)"})
+                continue
+        except OSError:
+            now = None
+        old_bytes = None if old is None else (
+            old if isinstance(old, bytes) else str(old).encode("utf-8"))
+        change, added, removed, diff = _run_report_diff(
+            old_bytes, now, display)
+        entries.append({"path": display, "change": change,
+                        "lines_added": added, "lines_removed": removed,
+                        "diff": diff})
+    if len(order) > RUN_REPORT_DIFF_MAX_FILES:
+        entries.append({"path": "(%d more files changed — not listed)"
+                        % (len(order) - RUN_REPORT_DIFF_MAX_FILES),
+                        "change": "truncated", "lines_added": None,
+                        "lines_removed": None, "diff": ""})
+    return entries
+
+
+def build_run_report(ctx, task, stop_reason, detail=""):
+    """The run-report payload for the current turn's state.
+
+    ``task`` is the user prompt that started the turn; ``stop_reason``
+    is a TURN_* outcome (or "in_progress" for the provisional report
+    written before a turn runs). Files changed outside the file tools
+    are not tracked; the report's file list is the session's net
+    change via its file checkpoints.
+    """
+    todos = []
+    for item in getattr(ctx, "todos", None) or []:
+        if isinstance(item, dict) and "text" in item:
+            todos.append({"text": str(item["text"]),
+                          "status": item.get("status", "pending")})
+    return {"version": RUN_REPORT_VERSION,
+            "session": getattr(ctx, "session_name", None) or "last",
+            "task": _redact_secrets(
+                " ".join(str(task or "").split())[:RUN_REPORT_TASK_MAX_CHARS]),
+            "stop_reason": stop_reason,
+            "detail": _redact_secrets(str(detail or ""))[:500],
+            "saved_at": datetime.now().isoformat(timespec="seconds"),
+            "files_changed": _run_report_file_entries(ctx),
+            "todos": todos,
+            "usage": {"input": int(getattr(ctx, "usage_input", 0) or 0),
+                      "output": int(getattr(ctx, "usage_output", 0) or 0)}}
+
+
+def save_run_report(name, report):
+    """Write a run report next to its session. Best-effort: a report
+    must never crash the run it describes. Returns the path, or None
+    when the write failed."""
+    try:
+        path = run_report_path(name)
+        path.write_text(json.dumps(_redact_value(report), indent=1),
+                        encoding="utf-8")
+        return path
+    except OSError:
+        return None
+
+
+def load_run_report(name):
+    """A saved run report for a session, or None (missing/corrupt)."""
+    path = run_report_path(name)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def clear_run_report(name):
+    """Drop a session's run report (a normal completion leaves none)."""
+    try:
+        run_report_path(name).unlink()
+    except OSError:
+        pass
+
+
+def format_run_report_notice(name, report):
+    """The 'last run ended abnormally' notice shown on resume."""
+    reason = report.get("stop_reason") or "unknown"
+    if reason == RUN_REPORT_IN_PROGRESS:
+        reason = ("in_progress — the run never finished "
+                  "(process may have been killed)")
+    lines = ["Last run ended abnormally (%s) — run report available: %s"
+             % (reason, run_report_path(name))]
+    task = report.get("task")
+    if task:
+        lines.append("Task: %s" % task)
+    files = [f for f in report.get("files_changed") or []
+             if isinstance(f, dict)]
+    if files:
+        lines.append("Files changed: %s" % ", ".join(
+            "%s (%s)" % (f.get("path"), f.get("change")) for f in files))
+    pending = [t for t in report.get("todos") or []
+               if isinstance(t, dict) and t.get("status") != "done"]
+    if pending:
+        lines.append("Still to do: %s" % "; ".join(
+            "%s [%s]" % (t.get("text"), t.get("status")) for t in pending))
+    return "\n".join(lines)
+
+
+def surface_run_report(name, json_mode=False):
+    """Print a session's run report notice on resume, if one exists."""
+    report = load_run_report(name)
+    if report is None:
+        return
+    print(format_run_report_notice(name, report),
+          file=sys.stderr if json_mode else sys.stdout)
+
+
+def _refresh_run_report(ctx, task):
+    """Re-write the provisional report with the latest state (after
+    a tool step), when this context is a live reported turn."""
+    name = getattr(ctx, "run_report_name", None)
+    if not name:
+        return
+    save_run_report(name, build_run_report(ctx, task, RUN_REPORT_IN_PROGRESS,
+                                           "run in progress; replaced "
+                                           "when the turn ends"))
+
+
+def begin_run_report(ctx, name, task):
+    """Provisional report before a turn runs (see module note above)."""
+    return save_run_report(
+        name, build_run_report(ctx, task, RUN_REPORT_IN_PROGRESS,
+                               "run started; replaced when the turn ends"))
+
+
+def finalise_run_report(ctx, name, task, outcome, detail=""):
+    """After a turn ends: a normal completion clears any stale failure
+    report; any other outcome writes the report for this turn.
+    Returns the report path, or None."""
+    if outcome == TURN_COMPLETED:
+        clear_run_report(name)
+        return None
+    return save_run_report(name, build_run_report(ctx, task, outcome,
+                                                  detail))
+
+
+# --------------------------------------------------------------------------
 # Session transcript export (issue #55)
 # --------------------------------------------------------------------------
 
@@ -12932,6 +15576,67 @@ def _export_text(value):
     else:
         text = json.dumps(value, indent=2, default=str)
     return _redact_secrets(strip_untrusted_markers(text))
+
+
+def _image_placeholder(value):
+    """Placeholder for an image payload in an export (issue #395).
+
+    Names the media type when the payload carries one, never the
+    payload itself, so an export stays small and carries no base64
+    blobs. ``value`` is an image content block or a tool message's
+    attached image dict.
+    """
+    media = ""
+    candidates = [value]
+    if isinstance(value, dict):
+        for key in ("source", "inline_data", "image_url"):
+            if isinstance(value.get(key), dict):
+                candidates.append(value[key])
+    for candidate in candidates:
+        if not isinstance(candidate, dict):
+            continue
+        for key in ("media_type", "mime_type", "mediaType"):
+            found = candidate.get(key)
+            if isinstance(found, str) and found.strip():
+                media = " ".join(found.split())[:80]
+                break
+        if media:
+            break
+    return "[image: %s]" % media if media else "[image]"
+
+
+def _export_content_text(value):
+    """Readable export text for one message's content (issue #395).
+
+    Saved messages carry plain-string content, but a live session can
+    hold structured content blocks. Text blocks render as their text;
+    image blocks render as a placeholder (see _image_placeholder);
+    any other block keeps its JSON form. Non-list content passes
+    through unchanged for _export_text to render and redact.
+    """
+    if not isinstance(value, list):
+        return value
+    parts = []
+    for block in value:
+        if isinstance(block, str):
+            parts.append(block)
+        elif isinstance(block, dict):
+            btype = str(block.get("type") or "")
+            source = block.get("source")
+            is_image = ("image" in btype or "image_url" in block
+                        or "inline_data" in block
+                        or (isinstance(source, dict) and "data" in source))
+            if is_image:
+                parts.append(_image_placeholder(block))
+            elif isinstance(block.get("text"), str):
+                parts.append(block["text"])
+            elif isinstance(block.get("content"), str):
+                parts.append(block["content"])
+            else:
+                parts.append(json.dumps(block, indent=2, default=str))
+        else:
+            parts.append(str(block))
+    return "\n".join(parts)
 
 
 def _md_fence(text, info=""):
@@ -12959,6 +15664,9 @@ def render_session_markdown(data, name=None):
     Long tool results and tool-call arguments are truncated with a
     note. Header fields the payload does not carry (sessions saved
     before provider/model/usage were recorded) say so plainly.
+    A payload with todos gets a task-list section; structured
+    content blocks render as text with image payloads replaced by
+    placeholders (issue #395).
     """
     data = data if isinstance(data, dict) else {}
     usage = data.get("usage")
@@ -12969,27 +15677,69 @@ def render_session_markdown(data, name=None):
              "- Model: %s" % _export_text(data.get("model") or "unknown"),
              "- Project: %s" % _export_text(data.get("root") or "unknown")]
     if isinstance(usage, dict):
-        line = ("- Usage: %d input tokens, %d output tokens"
-                % (int(usage.get("input") or 0),
-                   int(usage.get("output") or 0)))
+        line = "- Usage: %d input tokens" % int(usage.get("input") or 0)
         if usage.get("cached_input"):
             line += " (%d cached)" % int(usage["cached_input"])
+        line += ", %d output tokens" % int(usage.get("output") or 0)
         lines.append(line)
     else:
         lines.append("- Usage: not recorded")
-    # Issue #41: the session payload carries the estimated spend priced
-    # by estimate_cost_usd; sessions saved before that have no cost key
-    # and say so instead of inventing a figure.
-    if isinstance(data.get("cost_usd"), (int, float)):
+    # Cost (issue #35): prefer the estimate recorded during the
+    # session; then the budget-priced session spend (#41); otherwise
+    # price the recorded usage from the built-in table when the
+    # provider/model is known. An unpriced model still says so
+    # plainly — no dollar figure is ever invented.
+    recorded = usage.get("cost_usd") if isinstance(usage, dict) else None
+    if recorded is not None:
+        if usage.get("cost_unknown"):
+            lines.append("- Cost: %s+ estimated (recorded during "
+                         "the session; some usage unpriced)"
+                         % _format_usd(float(recorded)))
+        else:
+            lines.append("- Cost: %s estimated (recorded during "
+                         "the session)" % _format_usd(float(recorded)))
+    elif isinstance(usage, dict) and usage.get("cost_unknown"):
+        lines.append("- Cost: not recorded (some usage has no price)")
+    elif isinstance(data.get("cost_usd"), (int, float)):
         lines.append("- Cost: $%.4f estimated" % float(data["cost_usd"]))
+    elif isinstance(usage, dict):
+        estimate = estimate_cost(data.get("provider"),
+                                 data.get("model"), usage)
+        if estimate is not None:
+            lines.append("- Cost: %s estimated (from recorded usage "
+                         "at list prices)" % _format_usd(estimate))
+        else:
+            lines.append("- Cost: not recorded (no price table)")
     else:
         lines.append("- Cost: not recorded")
     lines.append("")
+    # Issue #395: the saved payload records the session's todo plan
+    # (see restore_session_checkpoints); render it as a task list
+    # instead of dropping it. Sessions saved before todos were
+    # persisted have no usable "todos" and get no section.
+    raw_todos = data.get("todos")
+    if isinstance(raw_todos, list):
+        todo_lines = []
+        for item in raw_todos:
+            if not isinstance(item, dict) or "text" not in item:
+                continue
+            status = item.get("status", "pending")
+            if status not in ("pending", "in_progress", "done"):
+                status = "pending"
+            text = " ".join(_export_text(item["text"]).split())
+            if not text:
+                continue
+            suffix = " (in progress)" if status == "in_progress" else ""
+            todo_lines.append("- [%s] %s%s"
+                              % ("x" if status == "done" else " ",
+                                 text, suffix))
+        if todo_lines:
+            lines += ["## Todos", ""] + todo_lines + [""]
     for message in data.get("messages") or []:
         if not isinstance(message, dict):
             continue
         role = message.get("role") or "message"
-        content = _export_text(message.get("content"))
+        content = _export_text(_export_content_text(message.get("content")))
         if role == "user":
             lines += ["## User", "", content, ""]
         elif role == "assistant":
@@ -13012,6 +15762,12 @@ def render_session_markdown(data, name=None):
                       % _export_text(message.get("name") or "tool"), ""]
             shown, note = _truncate_for_export(content)
             lines += [_md_fence(shown) + note, ""]
+            # A live session's view_image result carries the image
+            # payload on the message; saved sessions strip it. Either
+            # way the export names it, never embeds it (issue #395).
+            if isinstance(message.get("image"), dict):
+                lines += [_export_text(_image_placeholder(message["image"])),
+                          ""]
         else:
             lines += ["## %s" % _export_text(str(role).title()), "",
                       content, ""]
@@ -13021,7 +15777,9 @@ def render_session_markdown(data, name=None):
 def export_session(name, output=None):
     """`hukix sessions export <name>`: Markdown to stdout or a file.
 
-    Returns 0 on success, 2 when no such saved session exists.
+    Returns 0 on success, 2 when no such saved session exists or the
+    --output path cannot be written (issue #395: a clean error, not a
+    traceback). Parent directories of --output are created as needed.
     """
     data = load_session_data(name)
     if data is None:
@@ -13030,7 +15788,14 @@ def export_session(name, output=None):
         return 2
     text = render_session_markdown(data, name=name or "last")
     if output:
-        Path(output).write_text(text, encoding="utf-8")
+        try:
+            target = Path(output)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text, encoding="utf-8")
+        except OSError as e:
+            print("error: could not write export to %s: %s" % (output, e),
+                  file=sys.stderr)
+            return 2
         print("Exported to %s" % output)
     else:
         sys.stdout.write(text)
@@ -15029,6 +17794,198 @@ CONFIG_PROVIDERS = {"anthropic", "openai", "openai-compatible", "compatible",
                     "cerebras", "iteracompute"}
 
 
+def _usage_int(value):
+    """A usage count as a non-negative int; unusable values count as 0."""
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+# Built-in price table (issue #35): USD per 1M tokens, from each
+# provider's published list prices. Every figure is an ESTIMATE —
+# providers change prices, and the table is overridable per model in
+# .hukix.json (see "pricing" in CONFIG_KEYS). "*" is a
+# provider-wide rate (local runtimes cost nothing, whatever model is
+# loaded). A provider/model with no entry here has no price: the cost
+# is reported as unknown, never invented.
+DEFAULT_PRICES = {
+    "anthropic": {
+        "claude-opus-4-5": {"input": 5.0, "output": 25.0, "cached_input": 0.50},
+        "claude-opus-4-1": {"input": 15.0, "output": 75.0, "cached_input": 1.50},
+        "claude-sonnet-4-5": {"input": 3.0, "output": 15.0, "cached_input": 0.30},
+        "claude-sonnet-4": {"input": 3.0, "output": 15.0, "cached_input": 0.30},
+        "claude-haiku-4-5": {"input": 1.0, "output": 5.0, "cached_input": 0.10},
+        "claude-haiku-3-5": {"input": 0.80, "output": 4.0, "cached_input": 0.08},
+    },
+    "openai": {
+        "gpt-4.1": {"input": 2.0, "output": 8.0, "cached_input": 0.50},
+        "gpt-4.1-mini": {"input": 0.40, "output": 1.60, "cached_input": 0.10},
+        "gpt-4.1-nano": {"input": 0.10, "output": 0.40, "cached_input": 0.025},
+        "gpt-4o": {"input": 2.50, "output": 10.0, "cached_input": 1.25},
+        "gpt-4o-mini": {"input": 0.15, "output": 0.60, "cached_input": 0.075},
+        "gpt-5": {"input": 1.25, "output": 10.0, "cached_input": 0.125},
+        "gpt-5-mini": {"input": 0.25, "output": 2.0, "cached_input": 0.025},
+        "o3": {"input": 2.0, "output": 8.0, "cached_input": 0.50},
+        "o4-mini": {"input": 1.10, "output": 4.40, "cached_input": 0.275},
+    },
+    "gemini": {
+        "gemini-3-flash-preview": {"input": 0.50, "output": 3.0, "cached_input": 0.05},
+        "gemini-2.5-pro": {"input": 1.25, "output": 10.0, "cached_input": 0.125},
+        "gemini-2.5-flash": {"input": 0.30, "output": 2.50, "cached_input": 0.03},
+        "gemini-2.0-flash": {"input": 0.10, "output": 0.40, "cached_input": 0.025},
+    },
+    "groq": {
+        "openai/gpt-oss-120b": {"input": 0.15, "output": 0.75, "cached_input": 0.15},
+        "llama-3.3-70b-versatile": {"input": 0.59, "output": 0.79, "cached_input": 0.59},
+        "qwen-qwq-32b": {"input": 0.29, "output": 0.39, "cached_input": 0.29},
+    },
+    "moonshot": {
+        "kimi-k3": {"input": 0.60, "output": 2.50, "cached_input": 0.15},
+        "kimi-k2-0711-preview": {"input": 0.60, "output": 2.50, "cached_input": 0.15},
+    },
+    "mistral": {
+        "codestral-latest": {"input": 0.20, "output": 0.60, "cached_input": 0.20},
+        "mistral-large-latest": {"input": 2.0, "output": 6.0, "cached_input": 2.0},
+        "mistral-medium-latest": {"input": 0.40, "output": 2.0, "cached_input": 0.40},
+        "mistral-small-latest": {"input": 0.10, "output": 0.30, "cached_input": 0.10},
+    },
+    "ollama": {"*": {"input": 0.0, "output": 0.0, "cached_input": 0.0}},
+    "lmstudio": {"*": {"input": 0.0, "output": 0.0, "cached_input": 0.0}},
+    "llamacpp": {"*": {"input": 0.0, "output": 0.0, "cached_input": 0.0}},
+    "vllm": {"*": {"input": 0.0, "output": 0.0, "cached_input": 0.0}},
+}
+
+
+def _parse_rates(rates):
+    """(input, output, cached_input) USD per 1M tokens, or None when
+    the rates object is malformed. A missing cached_input rate bills
+    cached tokens at the full input rate (the conservative reading)."""
+    if not isinstance(rates, dict):
+        return None
+    try:
+        in_rate = float(rates.get("input"))
+        out_rate = float(rates.get("output"))
+        cached_rate = float(rates.get("cached_input", in_rate))
+    except (TypeError, ValueError):
+        return None
+    if min(in_rate, out_rate, cached_rate) < 0:
+        return None
+    return (in_rate, out_rate, cached_rate)
+
+
+def _price_for(provider_name, model, pricing=None):
+    """(input, output, cached_input) USD per 1M tokens for a
+    provider/model, or None when no price is known. Config overrides
+    ("pricing" in .hukix.json) win over the built-in table; their
+    keys are "provider/model" for one model or "provider" for every
+    model of a provider. A dated model id prices as its undated form
+    ("claude-sonnet-4-5-20250929" as "claude-sonnet-4-5"); OpenRouter
+    ":free" models cost nothing. Anything else unknown stays unknown
+    — never priced by guessing."""
+    provider_name = (provider_name or "").strip().lower()
+    model = (model or "").strip()
+    overrides = pricing if isinstance(pricing, dict) else {}
+    for key in ("%s/%s" % (provider_name, model), provider_name):
+        parsed = _parse_rates(overrides.get(key))
+        if parsed is not None:
+            return parsed
+    table = DEFAULT_PRICES.get(provider_name) or {}
+    for candidate in (model, re.sub(r"-\d{8}$", "", model)):
+        parsed = _parse_rates(table.get(candidate))
+        if parsed is not None:
+            return parsed
+    parsed = _parse_rates(table.get("*"))
+    if parsed is not None:
+        return parsed
+    if provider_name == "openrouter" and model.endswith(":free"):
+        return (0.0, 0.0, 0.0)
+    return None
+
+
+def estimate_cost(provider_name, model, usage, pricing=None):
+    """Estimated USD cost of one usage dict, or None when the
+    provider/model has no price. Cached input tokens are billed at
+    the cached rate, not the full input rate — they arrive inside
+    `input` for every provider, so they are subtracted from the
+    full-price count first (and clamped to it, in case a provider
+    ever reports more cached than input tokens)."""
+    rates = _price_for(provider_name, model, pricing)
+    if rates is None or not isinstance(usage, dict):
+        return None
+    in_rate, out_rate, cached_rate = rates
+    input_n = _usage_int(usage.get("input"))
+    output_n = _usage_int(usage.get("output"))
+    cached_n = min(_usage_int(usage.get("cached_input")), input_n)
+    return ((input_n - cached_n) * in_rate + cached_n * cached_rate
+            + output_n * out_rate) / 1_000_000
+
+
+def _format_usd(cost):
+    """$X with 4 decimals under $1 (fractions of a cent matter at
+    these volumes), 2 decimals at $1 and above."""
+    if cost is None:
+        return "unknown"
+    if abs(cost) >= 1:
+        return "$%.2f" % cost
+    return "$%.4f" % cost
+
+
+def _cost_suffix(cost, unpriced):
+    """The cost half of a usage line: always labelled an estimate,
+    and honest about unpriced usage instead of inventing a figure."""
+    if unpriced:
+        if cost:
+            return " · est. cost %s+ (some usage unpriced)" % _format_usd(cost)
+        return " · est. cost unknown (some usage unpriced)"
+    return " · est. cost %s" % _format_usd(cost or 0.0)
+
+
+def _turn_usage_delta(ctx, start):
+    """This turn's usage as a dict, from session-counter deltas over
+    ``start`` (a snapshot taken at the turn's start). The
+    "cached_input" key appears only when cached tokens were spent,
+    matching the provider usage shape."""
+    usage = {"input": getattr(ctx, "usage_input", 0) - start[0],
+             "output": getattr(ctx, "usage_output", 0) - start[1]}
+    cached = getattr(ctx, "usage_cached_input", 0) - start[2]
+    if cached:
+        usage["cached_input"] = cached
+    return usage
+
+
+def _turn_usage_line(ctx, start):
+    """Per-turn line (issue #35): tokens and estimated cost side by
+    side, the dollars always labelled an estimate. The delta covers
+    the turn's own calls plus compaction calls and sub-agent spend
+    inside the turn, so the line prices the whole turn."""
+    turn = _turn_usage_delta(ctx, start)
+    inside = "tokens: %d in" % turn["input"]
+    if turn.get("cached_input"):
+        inside += " (%d cached)" % turn["cached_input"]
+    inside += " / %d out" % turn["output"]
+    cost = (getattr(ctx, "usage_cost_usd", None) or 0.0) - (start[3] or 0.0)
+    unpriced = getattr(ctx, "usage_unpriced", 0) - start[4]
+    return "[%s%s]" % (inside, _cost_suffix(cost, unpriced > 0))
+
+
+def session_usage_line(ctx):
+    """Session totals line (issue #35): tokens and estimated cost
+    side by side, or None when nothing was spent yet."""
+    in_n = getattr(ctx, "usage_input", 0)
+    out_n = getattr(ctx, "usage_output", 0)
+    if not in_n and not out_n:
+        return None
+    inside = "Session: %d in" % in_n
+    cached_n = getattr(ctx, "usage_cached_input", 0)
+    if cached_n:
+        inside += " (%d cached)" % cached_n
+    inside += " / %d out" % out_n
+    return inside + _cost_suffix(getattr(ctx, "usage_cost_usd", None),
+                                getattr(ctx, "usage_unpriced", 0) > 0)
+
+
+
 def _config_value_summary(value):
     if isinstance(value, bool):
         return "boolean %r" % value
@@ -15262,6 +18219,51 @@ def validate_config_data(data, path=".hukix.json"):
                   "an array of environment variable names", value)
     if "no_network" in data and not isinstance(data["no_network"], bool):
         error("no_network", "a boolean", data["no_network"])
+    if "pricing" in data:
+        # Issue #35: per-model price overrides, USD per 1M tokens.
+        # Keys are "provider/model" for one model or "provider" for
+        # every model of a provider; rates are non-negative numbers.
+        value = data["pricing"]
+        if not isinstance(value, dict):
+            error("pricing",
+                  "an object mapping \"provider/model\" or \"provider\" to "
+                  "per-1M-token USD rates", value)
+        else:
+            for key, rates in value.items():
+                if not isinstance(key, str) or not key.strip():
+                    error("pricing", "string keys", key)
+                    continue
+                provider_part = key.split("/", 1)[0].strip().lower()
+                if provider_part not in CONFIG_PROVIDERS:
+                    warnings.append(
+                        "%s: pricing.%s: unknown provider %r"
+                        % (path, key, provider_part))
+                if not isinstance(rates, dict):
+                    error("pricing.%s" % key,
+                          "an object with input/output/cached_input USD "
+                          "rates per 1M tokens", rates)
+                    continue
+                unknown_rates = sorted(set(rates)
+                                       - {"input", "output", "cached_input"})
+                if unknown_rates:
+                    warnings.append(
+                        "%s: pricing.%s: unknown rate(s): %s"
+                        % (path, key, ", ".join(unknown_rates)))
+                for rate_key in ("input", "output", "cached_input"):
+                    if rate_key not in rates:
+                        if rate_key != "cached_input":
+                            error("pricing.%s.%s" % (key, rate_key),
+                                  "a non-negative number", rates.get(rate_key))
+                        continue
+                    rate = rates[rate_key]
+                    if (isinstance(rate, bool)
+                            or not isinstance(rate, (int, float))
+                            or rate < 0):
+                        error("pricing.%s.%s" % (key, rate_key),
+                              "a non-negative number", rate)
+    if "text_tool_calls" in data and not isinstance(
+            data["text_tool_calls"], bool):
+        error("text_tool_calls", "a boolean", data["text_tool_calls"])
     if "hooks" in data:
         value = data["hooks"]
         if not isinstance(value, dict):
@@ -15930,6 +18932,29 @@ def run_doctor_checks(ctx, provider=None, check_endpoint=True,
                        "fix": "pip install loophalt, or set "
                               "LOOPHALT_SCANNER to the path of loophalt.py"})
 
+    # Intent drift (issue #346): only reported when INTENT.md exists,
+    # so a project without one keeps its previous checkup. This is
+    # the whole-project half of the alarm: each change is checked as
+    # it lands, and here the "must keep" rules are re-checked against
+    # the files on disk (a "do not touch" glob needs a change to
+    # conflict with, so it only counts rules).
+    intent = load_intent(ctx.root)
+    if intent is not None:
+        violations = intent_warnings(ctx.root)
+        rule_count = len(intent["forbidden"]) + len(intent["required"])
+        if violations:
+            checks.append({"name": "Intent (INTENT.md)",
+                           "status": "warn",
+                           "detail": "; ".join(violations),
+                           "fix": "fix the drift, or update "
+                                  "INTENT.md if the intent has changed"})
+        else:
+            checks.append({"name": "Intent (INTENT.md)",
+                           "status": "pass",
+                           "detail": "%d rule(s) in INTENT.md, no "
+                                     "drift" % rule_count,
+                           "fix": None})
+
     return checks
 
 
@@ -16005,15 +19030,20 @@ REPL_COMMANDS = [
                       "discovered models), or switch to a named model"),
     ("/plan", "toggle plan mode (read-only until a plan is approved)"),
     ("/undo", "revert the last file change"),
+    ("/undo-task", "revert every file change from the last task (conversation kept; repeat to step back further)"),
     ("/diff", "show everything this session has changed"),
     ("/commit [hint]", "draft a commit message from the session diff and commit the session-changed files after confirmation"),
     ("/copy [code]", "copy the last response to the clipboard via OSC 52 "
                      "(with `code`, copy the last fenced code block)"),
     ("/rewind [id]", "list conversation checkpoints, or rewind messages and files to one"),
     ("/compact [focus]", "summarise old context, keeping a structured state block (task, files, decisions, errors, todos)"),
+    ("/cost", "show session token usage and estimated cost"),
     ("/skills", "list skills and their source"),
     ("/agents", "list sub-agent definitions and their source"),
     ("/memory", "list auto-memory facts and their origin"),
+    ("/diary [weekly|add <category> <summary>]", "list the error diary, "
+     "run its weekly review (promoting recurring lessons to auto-memory), "
+     "or record an error"),
     ("/init", "scan the project and draft a starter memory file (HUKIX.md)"),
     ("/scan [path]", "run the Loophalt security scan on a path"),
     ("/save [name]", "save the session (default name: last)"),
@@ -16101,6 +19131,9 @@ def build_system_prompt(ctx):
         ctx.root, include_project=getattr(ctx, "trusted", True))
     if mem_text:
         system += "\n\nProject memory (%s):\n%s" % (mem_name, mem_text)
+    sys_style = tool_repo_style(ctx)
+    if sys_style:
+        system += "\n\nRepo style conventions:\n%s" % sys_style
     system += skills_catalogue(getattr(ctx, "skills", {}) or {})
     system += agents_catalogue(getattr(ctx, "agents", {}) or {})
     append = getattr(ctx, "append_system_prompt", None)
@@ -16298,6 +19331,45 @@ def handle_repl_command(line, session, input_fn=None):
     if line == "/memory":
         print(format_auto_memory(ctx.root))
         return True
+    if line == "/diary" or line.startswith("/diary "):
+        arg = line[len("/diary"):].strip()
+        if arg == "weekly":
+            review, promoted, already = promote_weekly_lessons(
+                ctx.root, ctx=ctx)
+            print(format_weekly_review(review))
+            if promoted:
+                print("Promoted to auto-memory (%s):" % AUTO_MEMORY_REL)
+                for fact in promoted:
+                    print("- %s" % fact)
+            if already:
+                print("%d lesson(s) already in auto-memory."
+                      % len(already))
+            return True
+        if arg == "add" or arg.startswith("add "):
+            parts = arg[3:].strip().split(None, 1)
+            if len(parts) < 2:
+                print("error: /diary add <category> <summary>")
+                return True
+            try:
+                record_error_entry(
+                    ctx.root, parts[0], parts[1],
+                    source=("session %s" % ctx.session_name
+                            if getattr(ctx, "session_name", None)
+                            else "current session"),
+                    checkpoint_fn=ctx.checkpoint)
+            except ToolError as e:
+                print("error: %s" % e)
+                return True
+            print("logged in %s: [%s] %s" % (
+                ERROR_DIARY_REL, _normalise_error_category(parts[0]),
+                _diary_clean_text(parts[1])))
+            return True
+        if arg:
+            print("error: /diary takes no argument, `weekly`, or "
+                  "`add <category> <summary>`")
+            return True
+        print(format_error_diary(ctx.root))
+        return True
     if line == "/plan":
         ctx.plan_mode = not ctx.plan_mode
         print("Plan mode %s." % ("ON — I can only look, not touch" if ctx.plan_mode
@@ -16305,6 +19377,21 @@ def handle_repl_command(line, session, input_fn=None):
         return True
     if line == "/undo":
         print(ctx.undo_last())
+        return True
+    if line == "/undo-task":
+        result = ctx.undo_last_task()
+        checkpoint = result["checkpoint"]
+        if checkpoint is None:
+            print("Nothing to undo — no task has run yet.")
+        elif not result["undone"]:
+            print("Last task made no file changes — nothing to undo.")
+        else:
+            for note in result["undone"]:
+                print(note)
+            label = checkpoint.get("label") or "last task"
+            print("Undid %r: %d file change(s) reverted. Conversation "
+                  "kept; /undo-task again steps back one more task."
+                  % (label, len(result["undone"])))
         return True
     if line == "/diff":
         print(format_session_diff(ctx))
@@ -16357,6 +19444,16 @@ def handle_repl_command(line, session, input_fn=None):
                   % (len(session.messages), saved_messages, saved_tokens))
         else:
             print("Nothing to compact yet.")
+        return True
+    if line == "/cost":
+        # Issue #35: session totals so far — tokens and estimated
+        # cost side by side, including sub-agent and compaction spend
+        # already rolled into the session totals.
+        summary = session_usage_line(ctx)
+        if summary is None:
+            print("No usage recorded yet this session.")
+        else:
+            print(summary)
         return True
     if line == "/copy" or line.startswith("/copy "):
         arg = line[len("/copy"):].strip()
@@ -16458,6 +19555,9 @@ def handle_repl_command(line, session, input_fn=None):
             # unsaved-change checks compare against its saved copy.
             ctx.session_name = name
             print("Resumed (%d messages)." % len(session.messages))
+            # Issue #80: surface a run report from a run that died
+            # mid-task, so the next session does not start blind.
+            surface_run_report(name)
         return True
     if line == "/export" or line.startswith("/export "):
         name = line[len("/export"):].strip()
@@ -16471,11 +19571,16 @@ def handle_repl_command(line, session, input_fn=None):
             data = {"messages": session.messages,
                     "root": str(ctx.root),
                     "saved_at": datetime.now().isoformat(timespec="seconds"),
+                    "todos": copy.deepcopy(ctx.todos or []),
                     **_session_save_kwargs(ctx, session.provider)}
         out_path = ctx.root / (re.sub(r"[^A-Za-z0-9_.-]+", "-", name)
                                + ".md")
-        out_path.write_text(render_session_markdown(data, name=name),
-                            encoding="utf-8")
+        try:
+            out_path.write_text(render_session_markdown(data, name=name),
+                                encoding="utf-8")
+        except OSError as e:
+            print("Could not write export to %s: %s" % (out_path, e))
+            return True
         print("Exported to %s" % out_path)
         return True
     if line == "/sessions" or line.startswith("/sessions "):
@@ -16778,6 +19883,45 @@ def _build_wiki_parser():
     return wiki_ap
 
 
+def _build_diary_parser():
+    diary_ap = argparse.ArgumentParser(
+        prog="hukix diary",
+        description="The Self Teacher error diary (issue #362): mistakes "
+                    "kept in .hukix/error-diary.md. Failed tool calls are "
+                    "recorded automatically; `add` records one by hand, "
+                    "and `weekly` reviews the past seven days and "
+                    "promotes recurring lessons into auto-memory.")
+    diary_ap.add_argument("--cwd", default=".",
+                          help="project root (default: current directory)")
+    sub = diary_ap.add_subparsers(dest="action", metavar="COMMAND")
+    list_ap = sub.add_parser(
+        "list", help="list the error diary (the default with no action)")
+    # Subparser --cwd defaults are SUPPRESS so a --cwd given before the
+    # subcommand is not overwritten by the subparser's own default.
+    list_ap.add_argument("--cwd", default=argparse.SUPPRESS,
+                         help="project root (default: current directory)")
+    add_ap = sub.add_parser(
+        "add", help="record one error and its lesson (flags before the "
+                    "summary words)")
+    add_ap.add_argument("--category", default="general", metavar="NAME",
+                        help="tool or area (default: general)")
+    add_ap.add_argument("--lesson", default=None, metavar="LESSON",
+                        help="what to do instead next time")
+    add_ap.add_argument("--cwd", default=argparse.SUPPRESS,
+                        help="project root (default: current directory)")
+    add_ap.add_argument("summary", nargs=argparse.REMAINDER,
+                        help="what went wrong, in one line")
+    weekly_ap = sub.add_parser(
+        "weekly", help="review the past seven days and promote recurring "
+                       "lessons to auto-memory")
+    weekly_ap.add_argument("--no-promote", action="store_true",
+                           help="show the review without saving lessons "
+                                "to auto-memory")
+    weekly_ap.add_argument("--cwd", default=argparse.SUPPRESS,
+                           help="project root (default: current directory)")
+    return diary_ap
+
+
 def _add_mcp_add_options(parser):
     """Options shared by `hukix mcp add` in both its parsers."""
     parser.add_argument("name", help="MCP server name")
@@ -16979,7 +20123,7 @@ def _build_main_parser():
         prog="hukix",
         description="Hukix — terminal coding agent with the Loophalt security scanner built in.",
         epilog=("Exit codes (one-shot mode): 0 completed, 1 provider error, "
-                "2 usage or config error, 3 step/budget/token cap reached, "
+                "2 usage or config error, 3 step/budget/token/loop cap reached, "
                 "130 interrupted (Ctrl-C). "
                 "With --output-format json (or its --json alias) the same "
                 "outcome is printed as a JSON object; stream-json emits "
@@ -17029,6 +20173,8 @@ def _build_main_parser():
     ap.add_argument("--token-budget-warn-threshold", type=float, default=None, metavar="F",
                     help="fraction of the session token budget (greater than 0, less than 1; default 0.8) at which to warn; same effect as token_budget_warn_threshold in .hukix.json")
     ap.add_argument("--shell-timeout", type=int, default=None, help="shell command timeout in seconds (default 300)")
+    ap.add_argument("--text-tool-calls", action="store_true",
+                    help="the model has no native function calling: present tools as a documented text protocol (fenced tool_call JSON blocks) and parse calls back from its replies; same effect as text_tool_calls: true in .hukix.json or HUKIX_TEXT_TOOL_CALLS=1")
     ap.add_argument("--scanner", default=None, help="path to loophalt.py (or set LOOPHALT_SCANNER)")
     sp_group = ap.add_mutually_exclusive_group()
     sp_group.add_argument("--system-prompt", default=None, metavar="TEXT",
@@ -17136,7 +20282,7 @@ _hukix_complete() {
         return 0
     fi
     if [[ $COMP_CWORD -eq 1 ]]; then
-        COMPREPLY=( $(compgen -W "completions config doctor mcp plugins run runs sessions skills trust" -- "$cur") )
+        COMPREPLY=( $(compgen -W "completions config diary doctor mcp plugins run runs sessions skills trust" -- "$cur") )
         return 0
     fi
     case "${COMP_WORDS[1]}" in
@@ -17192,6 +20338,12 @@ _hukix_complete() {
             fi
             return 0
             ;;
+        diary)
+            if [[ $COMP_CWORD -eq 2 ]]; then
+                COMPREPLY=( $(compgen -W "list add weekly" -- "$cur") )
+            fi
+            return 0
+            ;;
     esac
     COMPREPLY=( $(compgen -W "%(flags)s" -- "$cur") )
     return 0
@@ -17235,6 +20387,7 @@ _hukix() {
             'sessions:saved session commands' \\
             'config:configuration commands' \\
             'doctor:run the setup checkup' \\
+            'diary:review the error diary and promote weekly lessons' \\
             'run:run one task (foreground or detached)' \
             'runs:manage detached background runs' \
             'completions:print shell completion scripts' \
@@ -17309,6 +20462,16 @@ _hukix() {
                 '1:plugin folder:_files -/'
             return
             ;;
+        diary)
+            if (( CURRENT == 3 )); then
+                _describe -t commands 'diary subcommand' \\
+                    'list:list the error diary' \\
+                    'add:record an error and its lesson' \\
+                    'weekly:weekly review, promoting recurring lessons'
+                return
+            fi
+            return
+            ;;
         run)
             _arguments \\
                 '--detach[start the task in the background]' \\
@@ -17374,7 +20537,8 @@ def _fish_completions_script():
     for cmd in ("hukix", "hukix"):
         lines += [
             "complete -c %s -f" % cmd,
-            "complete -c %s -n 'not __fish_seen_subcommand_from completions config doctor mcp plugins run runs sessions skills trust' -a 'completions config doctor mcp plugins run runs sessions skills trust'" % cmd,
+            "complete -c %s -n 'not __fish_seen_subcommand_from completions config diary doctor mcp plugins run runs sessions skills trust' -a 'completions config diary doctor mcp plugins run runs sessions skills trust'" % cmd,
+            "complete -c %s -n '__fish_seen_subcommand_from diary' -a 'list add weekly'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from sessions' -a 'export'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from config' -a 'validate'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from runs' -a 'list logs attach stop'" % cmd,
@@ -17648,6 +20812,10 @@ def execute_detached_run(ctx, provider, record):
             status, exit_code = "completed", EXIT_OK
         elif outcome == TURN_STEP_CAP:
             status, exit_code = "step_cap", EXIT_STEP_CAP
+        elif outcome == TURN_LOOP_DETECTED:
+            # Issue #7: like step_cap, a budget-style stop (exit 3)
+            # with its own status; stop_reason carries it verbatim.
+            status, exit_code = "loop_detected", EXIT_STEP_CAP
         else:
             # Malformed-call / budget-cap stop: ended without finishing.
             status, exit_code = "error", EXIT_PROVIDER_ERROR
@@ -17908,6 +21076,21 @@ def main(argv=None):
             return 2
         return run_wiki_command(wiki_ns.action, wiki_ns.question,
                                 wiki_ns.cwd)
+    if args[:1] == ["diary"]:
+        diary_ns = _build_diary_parser().parse_args(args[1:])
+        _summary = getattr(diary_ns, "summary", None) or []
+        if _summary[:1] in (["-h"], ["--help"]):
+            # REMAINDER would swallow the flag as summary text.
+            print("usage: hukix diary add [--category NAME] "
+                  "[--lesson LESSON] [--cwd PATH] <summary...>")
+            return 0
+        return run_diary_command(
+            diary_ns.action or "list", cwd=diary_ns.cwd,
+            summary=" ".join(getattr(diary_ns, "summary", None) or "")
+            or None,
+            category=getattr(diary_ns, "category", None),
+            lesson=getattr(diary_ns, "lesson", None),
+            promote=not getattr(diary_ns, "no_promote", False))
     if args[:1] == ["plugins"]:
         if len(args) < 2:
             _build_plugins_parser().print_help()
@@ -18081,6 +21264,7 @@ def main(argv=None):
                       cfg.get("shell_env_allowlist") or [])
                   + list(ns.allow_shell_env),
                   no_network=bool(ns.no_network or cfg.get("no_network")),
+                  pricing=cfg.get("pricing") or {},
                   # Cheap model for compaction and sub-agents (issue #12):
                   # --small-model beats HUKIX_SMALL_MODEL, which beats
                   # the small_model config key; unset means the main
@@ -18165,8 +21349,11 @@ def main(argv=None):
                 session_name = found[0]
         return run_rewind(ctx, session_name, ns.rewind)
     try:
-        provider = make_provider(ns.provider or cfg.get("provider"),
-                                 ns.model or cfg.get("model"))
+        provider = make_provider(
+            ns.provider or cfg.get("provider"),
+            ns.model or cfg.get("model"),
+            text_tool_calls=True if (ns.text_tool_calls
+                                     or cfg.get("text_tool_calls")) else None)
     except ToolError as e:
         print("error: %s" % e, file=sys.stderr)
         return 2
@@ -18261,6 +21448,9 @@ def main(argv=None):
         restore_session_checkpoints(ctx, data)
         print("Resumed session %r (%d messages)." % (ns.resume or "last", len(messages)),
               file=sys.stderr if machine_mode else sys.stdout)
+        # Issue #80: a previous run may have died mid-task — say so
+        # before the new turn starts, with the report to pick up from.
+        surface_run_report(ns.resume or "last", json_mode=machine_mode)
     if ns.continue_session:
         found = latest_session_for_root(ctx.root)
         if found is None:
@@ -18271,9 +21461,10 @@ def main(argv=None):
             restore_session_checkpoints(ctx, load_session_data(name))
             print("Resumed session %r (%d messages)." % (name, len(messages)),
                   file=sys.stderr if machine_mode else sys.stdout)
+            surface_run_report(name, json_mode=machine_mode)
     if ns.prompt:
         # One-shot mode: the exit code is part of the CLI contract.
-        # 0 = completed, 1 = provider error, 3 = step/budget cap,
+        # 0 = completed, 1 = provider error, 3 = step/budget/token/loop cap,
         # 130 = interrupted. The json / stream-json formats report
         # the same outcome verbatim as both "outcome" and
         # "stop_reason" (issues #40/#57), with steps and usage from
@@ -18286,9 +21477,16 @@ def main(argv=None):
         # error or interruption still reports what was spent.
         turn_stats = {"steps": 0, "usage": {"input": 0, "output": 0},
                       "cost_usd": 0.0}
+        task_text = " ".join(ns.prompt)
+        report_path = None
+        # Issue #80: a provisional report goes down before the turn
+        # runs, so a kill mid-turn still leaves one behind; it is
+        # replaced (or cleared) once the turn ends.
+        ctx.run_report_name = "last"
+        begin_run_report(ctx, "last", task_text)
         try:
             final_text = agent_turn(
-                provider, ctx, messages, " ".join(ns.prompt),
+                provider, ctx, messages, task_text,
                 max_steps=max_steps, system=system,
                 stats=turn_stats,
                 max_budget_usd=max_budget_usd,
@@ -18307,6 +21505,10 @@ def main(argv=None):
                 # Issue #56: the token limit likewise shares exit 3
                 # with its own distinct outcome.
                 exit_code = EXIT_STEP_CAP
+            elif outcome == TURN_LOOP_DETECTED:
+                # Issue #7: loop detection is likewise a budget-style
+                # stop sharing exit 3, with its own distinct outcome.
+                exit_code = EXIT_STEP_CAP
             elif outcome == TURN_MALFORMED_CALL:
                 exit_code = EXIT_PROVIDER_ERROR
             finish_background_tasks(ctx, messages)
@@ -18315,21 +21517,55 @@ def main(argv=None):
                          file_checkpoints=ctx.checkpoints,
                          todos=ctx.todos,
                          **_session_save_kwargs(ctx, provider))
+            report_path = finalise_run_report(
+                ctx, "last", task_text, outcome,
+                "stopped after %d steps without finishing" % max_steps
+                if outcome == TURN_STEP_CAP else
+                "stopped: %s" % outcome
+                if outcome != TURN_COMPLETED else "")
         except KeyboardInterrupt:
             outcome = TURN_INTERRUPTED
             exit_code = EXIT_INTERRUPTED
             finish_background_tasks(ctx, messages)
+            # The transcript so far is part of the run's work: save it
+            # with the session instead of dropping it (issue #80).
+            save_session("last", messages, root=ctx.root,
+                         checkpoints=ctx.conversation_checkpoints,
+                         file_checkpoints=ctx.checkpoints,
+                         todos=ctx.todos,
+                         **_session_save_kwargs(ctx, provider))
+            report_path = finalise_run_report(
+                ctx, "last", task_text, outcome, "interrupted (Ctrl-C)")
             print("\n(interrupted)", file=sys.stderr)
         except ToolError as e:
             outcome = TURN_PROVIDER_ERROR
             exit_code = EXIT_PROVIDER_ERROR
+            finish_background_tasks(ctx, messages)
+            save_session("last", messages, root=ctx.root,
+                         checkpoints=ctx.conversation_checkpoints,
+                         file_checkpoints=ctx.checkpoints,
+                         todos=ctx.todos,
+                         **_session_save_kwargs(ctx, provider))
+            report_path = finalise_run_report(
+                ctx, "last", task_text, outcome, str(e))
             print("error: %s (stop_reason: %s)" % (e, outcome),
                   file=sys.stderr)
         except Exception as e:  # provider/network failure surfacing raw
             outcome = TURN_PROVIDER_ERROR
             exit_code = EXIT_PROVIDER_ERROR
+            finish_background_tasks(ctx, messages)
+            save_session("last", messages, root=ctx.root,
+                         checkpoints=ctx.conversation_checkpoints,
+                         file_checkpoints=ctx.checkpoints,
+                         todos=ctx.todos,
+                         **_session_save_kwargs(ctx, provider))
+            report_path = finalise_run_report(
+                ctx, "last", task_text, outcome,
+                "crash: %s: %s" % (type(e).__name__, e))
             print("error: %s (stop_reason: %s)" % (e, outcome),
                   file=sys.stderr)
+        finally:
+            ctx.run_report_name = None
         if machine_mode:
             # Issue #40 result object, shared by both machine
             # formats and emitted on every path — completed, cap,
@@ -18358,6 +21594,8 @@ def main(argv=None):
                       "steps": getattr(turn_result, "steps", None)
                       if getattr(turn_result, "steps", None) is not None
                       else turn_stats.get("steps", 0),
+                      "run_report": (str(report_path)
+                                     if report_path else None),
                       "requeries": getattr(ctx, "last_turn_requeries", 0)}
             if output_format == "stream-json":
                 _emit_stream_event(dict({"type": "result"}, **result))
@@ -18376,6 +21614,10 @@ def main(argv=None):
                      getattr(ctx, "usage_input", 0)
                      + getattr(ctx, "usage_output", 0), outcome),
                   file=sys.stderr)
+        elif outcome == TURN_LOOP_DETECTED:
+            print("error: stopped — loop detected (identical tool call "
+                  "repeated %d times) (stop_reason: %s)"
+                  % (LOOP_STOP_AT, outcome), file=sys.stderr)
         elif exit_code == EXIT_STEP_CAP:
             print("error: stopped after %d steps without finishing "
                   "(stop_reason: %s)" % (max_steps, outcome),
@@ -18403,11 +21645,17 @@ def main(argv=None):
         except (EOFError, KeyboardInterrupt):
             print()
             finish_background_tasks(ctx)
+            summary = session_usage_line(ctx)
+            if summary is not None:
+                print(summary)
             return 0
         if not line:
             continue
         result = handle_repl_command(line, session)
         if result == "exit":
+            summary = session_usage_line(ctx)
+            if summary is not None:
+                print(summary)
             return 0
         if result is True:
             continue
@@ -18421,6 +21669,10 @@ def main(argv=None):
             print(mention_error)
             continue
         ctx.agent = forced_agent
+        # Issue #80: provisional report before the turn, finalised
+        # after it — a kill mid-turn still leaves a report behind.
+        ctx.run_report_name = "last"
+        begin_run_report(ctx, "last", line)
         try:
             agent_turn(
                 session.provider, ctx, session.messages, line,
@@ -18434,11 +21686,31 @@ def main(argv=None):
                          file_checkpoints=ctx.checkpoints,
                          todos=ctx.todos,
                          **_session_save_kwargs(ctx, session.provider))
+            finalise_run_report(ctx, "last", line,
+                                getattr(ctx, "last_turn_outcome",
+                                        TURN_COMPLETED))
         except ToolError as e:
             print("error: %s" % e)
+            finish_background_tasks(ctx, session.messages)
+            save_session("last", session.messages, root=ctx.root,
+                         checkpoints=ctx.conversation_checkpoints,
+                         file_checkpoints=ctx.checkpoints,
+                         todos=ctx.todos,
+                         **_session_save_kwargs(ctx, session.provider))
+            finalise_run_report(ctx, "last", line, TURN_PROVIDER_ERROR,
+                                str(e))
         except KeyboardInterrupt:
             print("\n(interrupted)")
+            finish_background_tasks(ctx, session.messages)
+            save_session("last", session.messages, root=ctx.root,
+                         checkpoints=ctx.conversation_checkpoints,
+                         file_checkpoints=ctx.checkpoints,
+                         todos=ctx.todos,
+                         **_session_save_kwargs(ctx, session.provider))
+            finalise_run_report(ctx, "last", line, TURN_INTERRUPTED,
+                                "interrupted (Ctrl-C)")
         finally:
+            ctx.run_report_name = None
             ctx.agent = None
 
 
