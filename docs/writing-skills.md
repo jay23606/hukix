@@ -30,6 +30,12 @@ Six complete examples ship in this repo, under `.hukix/skills/`:
   before ARIA, visible focus, labelled controls, announced errors and
   contrast checks, verified with a keyboard-only pass and
   `loophalt_scan`.
+- `agent-security-hardening` — build or review an agent that runs
+  tools, shell commands or untrusted input. Adapted for Hukix from the
+  ECC `agent-security-hardening` skill (affaan-m/ECC): untrusted tool
+  results, least-privilege tool lists, approval gates for irreversible
+  actions and secret redaction, verified with scripted-provider
+  selftests and `loophalt_scan`.
 - `change-impact` — perform evidence-based impact analysis for a
   Hukix change before and after it: blast radius, rollback and
   post-change alignment.
