@@ -41,6 +41,7 @@ Usage:
   hukix skills install <git-url>   # install a skill pack (list / update / remove manage it)
   hukix wiki [build|ask|status]   # generate the repo wiki under .hukix/wiki/ (overview + module pages)
   hukix diary [list|add|weekly]   # error diary: list it, record an error, or run the weekly review
+  hukix map [path] [--depth N]    # code map: repo structure in one view (also /map in the REPL)
 
 Part of the Loophalt family: https://github.com/loophalt
 Scanner: https://github.com/loophalt/loophalt
@@ -491,11 +492,28 @@ TOOL_SPECS = [
     {
         "name": "repo_style",
         "description": ("Sample the repo and return a short style summary "
-                       "inferring naming conventions, formatting, and test "
-                       "placement from the existing code. No summary when "
-                       "the repo is empty."),
+                        "inferring naming conventions, formatting, and test "
+                        "placement from the existing code. No summary when "
+                        "the repo is empty."),
         "properties": {
             "path": {"type": "string", "description": "Directory relative to the project root (default: .)"},
+        },
+        "required": [],
+    },
+    {
+        "name": "code_map",
+        "description": ("Show the code map of a project directory (issue #393): the repo "
+                        "structure in one view — a summary (file and directory counts, "
+                        "total bytes), the language breakdown by file extension, entry "
+                        "points and manifests, the top-level layout with per-directory "
+                        "file counts, and a directory tree capped at max_depth levels "
+                        "(deeper directories are collapsed with a file count). Respects "
+                        ".gitignore, skips noise directories and secret-looking files, "
+                        "and reads no file contents. Read-only; also available as the "
+                        "/map REPL command and `hukix map`."),
+        "properties": {
+            "path": {"type": "string", "description": "Directory relative to the project root"},
+            "max_depth": {"type": "integer", "description": "Tree depth to expand (default 3, max 6)"},
         },
         "required": [],
     }, {
@@ -4220,6 +4238,169 @@ def tool_repo_digest(ctx, path=".", pattern=None, max_chars=None, url=None):
         lines.append("FILE: %s" % rel)
         lines.append("=" * 60)
         lines.append(text.rstrip("\n"))
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------
+# Code map (issue #393): repo structure in one view.
+#
+# A read-only, contents-free overview like list_files plus the summary
+# a newcomer needs first: totals, language breakdown, entry points and
+# manifests, per-top-level-directory counts, and a depth-capped tree.
+# Deeper levels collapse to a file count so the map stays one screen
+# on large repos. Respects .gitignore via tool_list_files.
+# --------------------------------------------------------------------------
+
+# Defined locally (not via the _WIKI_* constants) because this section
+# sits before the repo_wiki constants in the module.
+_CODE_MAP_ENTRY_NAMES = frozenset({
+    "main.py", "cli.py", "app.py", "run.py", "__main__.py", "index.js",
+    "index.ts", "main.go", "main.rs", "readme.md", "index.html",
+    "makefile", "dockerfile"})
+_CODE_MAP_MANIFESTS = frozenset({
+    "pyproject.toml", "package.json", "requirements.txt", "Cargo.toml",
+    "go.mod", "package-lock.json", "Cargo.lock", "go.sum", "Gemfile",
+    "composer.json", "Dockerfile", "docker-compose.yml",
+    "docker-compose.yaml"})
+_CODE_MAP_DEFAULT_DEPTH = 3
+_CODE_MAP_MAX_DEPTH = 6
+
+
+def _code_map_depth(max_depth):
+    if max_depth is None or max_depth == "":
+        return _CODE_MAP_DEFAULT_DEPTH
+    try:
+        depth = int(max_depth)
+    except (TypeError, ValueError):
+        raise ToolError("max_depth must be an integer")
+    if depth < 1 or depth > _CODE_MAP_MAX_DEPTH:
+        raise ToolError("max_depth must be between 1 and %d"
+                        % _CODE_MAP_MAX_DEPTH)
+    return depth
+
+
+def _code_map_tree(rels, max_depth):
+    """Nested tree lines for paths relative to the mapped directory.
+
+    Directories sort before files at each level (both alphabetical).
+    A directory deeper than max_depth is shown once with the number
+    of files below it instead of expanding the whole subtree.
+    """
+    # Synthetic dir node: {"dirs": {name: node}, "files": [name],
+    #                      "below": n files collapsed at this node}
+    root = {"dirs": {}, "files": [], "below": 0}
+    for rel in rels:
+        parts = rel.split("/")
+        node = root
+        collapsed = False
+        for depth, part in enumerate(parts[:-1], start=1):
+            child = node["dirs"].get(part)
+            if child is None:
+                child = {"dirs": {}, "files": [], "below": 0}
+                node["dirs"][part] = child
+            node = child
+            if depth >= max_depth:
+                node["below"] += 1
+                collapsed = True
+                break
+        if not collapsed:
+            node["files"].append(parts[-1])
+    lines = []
+
+    def render(node, prefix):
+        entries = ([(name, True) for name in sorted(node["dirs"])]
+                   + [(name, False) for name in sorted(node["files"])])
+        for i, (name, is_dir) in enumerate(entries):
+            last = i == len(entries) - 1
+            branch = "`-- " if last else "|-- "
+            child_prefix = prefix + ("    " if last else "|   ")
+            if is_dir:
+                child = node["dirs"][name]
+                label = name + "/"
+                if child["below"]:
+                    label += " (%d file(s) below)" % child["below"]
+                lines.append(prefix + branch + label)
+                render(child, child_prefix)
+            else:
+                lines.append(prefix + branch + name)
+
+    render(root, "")
+    return lines
+
+
+def tool_code_map(ctx, path=".", max_depth=None):
+    """Repo structure in one view (issue #393): summary, languages,
+    entry points, top-level layout and a depth-capped tree, all from
+    the gitignore-aware file listing. Secret-looking files are
+    counted as skipped, never listed."""
+    base = _resolve(ctx, path)
+    if not base.is_dir():
+        raise ToolError("not a directory: %s" % path)
+    depth = _code_map_depth(max_depth)
+    listing = tool_list_files(ctx, path=path)
+    capped = "... [listing capped" in listing
+    rels = [ln for ln in listing.splitlines()
+            if ln and not ln.startswith("... [listing capped")]
+    # Display paths relative to the mapped directory, not the root.
+    base_rel = base.relative_to(ctx.root).as_posix()
+    if base_rel != ".":
+        prefix = base_rel + "/"
+        rels = [r[len(prefix):] if r.startswith(prefix) else r for r in rels]
+    files, skipped = [], 0
+    for rel in rels:
+        name = rel.rsplit("/", 1)[-1].lower()
+        if (name in _DIGEST_SECRET_NAMES or name.startswith(".env.")
+                or name.endswith(_DIGEST_SECRET_SUFFIXES)):
+            skipped += 1
+            continue
+        files.append(rel)
+    dirs = set()
+    extensions = {}
+    top_level = {}
+    total_bytes = 0
+    entries = []
+    for rel in files:
+        parts = rel.split("/")
+        for i in range(1, len(parts)):
+            dirs.add("/".join(parts[:i]))
+        top_level[parts[0] if len(parts) > 1 else "(root files)"] = \
+            top_level.get(parts[0] if len(parts) > 1 else "(root files)", 0) + 1
+        ext = Path(rel).suffix.lower() or "(no extension)"
+        extensions[ext] = extensions.get(ext, 0) + 1
+        try:
+            total_bytes += os.path.getsize(base / rel)
+        except OSError:
+            pass
+        base_name = parts[-1]
+        if (base_name.lower() in _CODE_MAP_ENTRY_NAMES
+                or base_name in _CODE_MAP_MANIFESTS):
+            entries.append(rel)
+    lines = [
+        "Code map: %s" % (path or "."),
+        "Files: %d in %d directorie(s), %d bytes total"
+        % (len(files), len(dirs), total_bytes),
+    ]
+    if capped:
+        lines.append("Note: file listing hit its cap; narrow path for "
+                     "the rest.")
+    if skipped:
+        lines.append("Skipped: %d secret-looking file(s) not listed." % skipped)
+    if extensions:
+        lines.append("Languages (by extension): %s" % ", ".join(
+            "%s (%d)" % (ext, n) for ext, n in sorted(
+                extensions.items(), key=lambda item: (-item[1], item[0]))))
+    lines.append("Entry points / manifests: %s"
+                 % (", ".join(sorted(entries)) if entries else "(none found)"))
+    lines.append("")
+    lines.append("Top-level layout:")
+    for name in sorted(top_level):
+        lines.append("  %s: %d file(s)" % (name, top_level[name]))
+    lines.append("")
+    lines.append("Tree (depth %d):" % depth)
+    lines.append(".")
+    lines.extend(_code_map_tree(files, depth))
+    if not files:
+        lines.append("  (no files)")
     return "\n".join(lines)
 
 # --------------------------------------------------------------------------
@@ -9660,6 +9841,7 @@ TOOL_FUNCS = {
     "repo_digest": tool_repo_digest,
     "repo_diagram": tool_repo_diagram,
     "ownership_map": tool_ownership_map,
+    "code_map": tool_code_map,
     "repo_wiki": tool_repo_wiki,
     "repo_style": tool_repo_style,
     "setup_manual": tool_setup_manual,
@@ -9706,7 +9888,7 @@ WRITE_TOOLS = {"write_file", "edit_file", "delete_file", "move_file", "remember"
 # a selftest pins READ_ONLY_TOOLS and WRITE_TOOLS disjoint.
 READ_ONLY_TOOLS = frozenset({
     "read_file", "read_many_files", "view_image", "read_pdf", "list_files",
-    "repo_digest", "repo_diagram", "ownership_map", "setup_manual", "grep",
+    "repo_digest", "repo_diagram", "ownership_map", "code_map", "setup_manual", "grep",
     "search_code", "lsp", "task_output", "read_url", "web_search", "site_info",
     "site_check", "loophalt_scan", "use_skill", "list_automations",
     "git_info",
@@ -19204,6 +19386,21 @@ def run_doctor_command(cwd, print_fn=print):
     return EXIT_DOCTOR_FAILED if doctor_failed(checks) else EXIT_OK
 
 
+def run_code_map_command(path, max_depth, cwd, print_fn=print):
+    """`hukix map`: the code_map tool without starting a session.
+
+    Exit 0 when the map renders; 2 for a usage error.
+    """
+    ctx = Context(cwd, print_fn=lambda *a: None)
+    try:
+        out = tool_code_map(ctx, path=path or ".", max_depth=max_depth)
+    except ToolError as e:
+        print("error: %s" % e, file=sys.stderr)
+        return 2
+    print_fn(out)
+    return EXIT_OK
+
+
 def run_wiki_command(action, question, cwd, print_fn=print):
     """`hukix wiki`: the repo_wiki tool without starting a session.
 
@@ -19249,6 +19446,7 @@ REPL_COMMANDS = [
      "or record an error"),
     ("/init", "scan the project and draft a starter memory file (HUKIX.md)"),
     ("/scan [path]", "run the Loophalt security scan on a path"),
+    ("/map [path]", "show the code map: repo structure in one view"),
     ("/save [name]", "save the session (default name: last)"),
     ("/resume [name]", "resume a saved session (default name: last)"),
     ("/export [name]", "export a session transcript to Markdown (default: current session)"),
@@ -19821,6 +20019,14 @@ def handle_repl_command(line, session, input_fn=None):
         target = line[5:].strip() or "."
         print(run_tool(ctx, "loophalt_scan", {"path": target}))
         return True
+    if (line in ("/map", "/codemap") or line.startswith("/map ")
+            or line.startswith("/codemap ")):
+        target = line.partition(" ")[2].strip() or "."
+        try:
+            print(tool_code_map(ctx, path=target))
+        except ToolError as e:
+            print("error: %s" % e)
+        return True
     if line.startswith("/"):
         result = _handle_mcp_prompt_command(line, session)
         if result is not False:
@@ -20066,6 +20272,25 @@ def _build_doctor_parser():
     doctor_ap.add_argument("--cwd", default=".",
                            help="project root (default: current directory)")
     return doctor_ap
+
+
+def _build_map_parser():
+    map_ap = argparse.ArgumentParser(
+        prog="hukix map",
+        description="Show the code map (issue #393): the repo structure "
+                    "in one view -- totals, language breakdown, entry "
+                    "points and manifests, top-level layout and a "
+                    "depth-capped directory tree. Respects .gitignore; "
+                    "read-only. Also available as /map in the REPL and "
+                    "as the code_map tool.")
+    map_ap.add_argument("path", nargs="?", default=".",
+                        help="directory to map, relative to --cwd "
+                             "(default: current directory)")
+    map_ap.add_argument("--depth", type=int, default=None, metavar="N",
+                        help="tree depth to expand (default 3, max 6)")
+    map_ap.add_argument("--cwd", default=".",
+                        help="project root (default: current directory)")
+    return map_ap
 
 
 def _build_wiki_parser():
@@ -21272,6 +21497,9 @@ def main(argv=None):
     if args[:1] == ["doctor"]:
         doctor_ns = _build_doctor_parser().parse_args(args[1:])
         return run_doctor_command(doctor_ns.cwd)
+    if args[:1] == ["map"]:
+        map_ns = _build_map_parser().parse_args(args[1:])
+        return run_code_map_command(map_ns.path, map_ns.depth, map_ns.cwd)
     if args[:1] == ["wiki"]:
         wiki_ns = _build_wiki_parser().parse_args(args[1:])
         if wiki_ns.action == "ask" and not wiki_ns.question:
