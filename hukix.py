@@ -7910,7 +7910,7 @@ def _parse_ddg_lite_results(html_text):
     /l/?uddg=<url-encoded target>, which is unwrapped here.
     """
     from html.parser import HTMLParser
-    from urllib.parse import unquote, urlparse, parse_qs
+    from urllib.parse import urlparse, parse_qs
 
     class LiteParser(HTMLParser):
         def __init__(self):
@@ -7927,7 +7927,12 @@ def _parse_ddg_lite_results(html_text):
                 href = attrs.get("href") or ""
                 target = parse_qs(urlparse(href).query).get("uddg")
                 if target:
-                    href = unquote(target[0])
+                    # parse_qs has already percent-decoded the value
+                    # once; decoding again would corrupt a target that
+                    # legitimately contains %20 / %2F / %26 (turning
+                    # them into a space, a path separator and a query
+                    # separator), so take the value as it stands.
+                    href = target[0]
                 self.current = {"title": "", "url": href, "snippet": ""}
                 self.results.append(self.current)
                 self.in_link = True
