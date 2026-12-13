@@ -41,12 +41,14 @@ Usage:
   hukix skills install <git-url>   # install a skill pack (list / update / remove manage it)
   hukix wiki [build|ask|status]   # generate the repo wiki under .hukix/wiki/ (overview + module pages)
   hukix diary [list|add|weekly]   # error diary: list it, record an error, or run the weekly review
+  hukix knowledge-debt [path]    # measure unexplained code (docstring coverage)
 
 Part of the Loophalt family: https://github.com/loophalt
 Scanner: https://github.com/loophalt/loophalt
 """
 
 import argparse
+import ast
 import base64
 import codecs
 import copy
@@ -526,6 +528,22 @@ TOOL_SPECS = [
                        "description": "What to do (default build)"},
             "question": {"type": "string", "description": "Question for action 'ask'"},
             "path": {"type": "string", "description": "Directory relative to the project root"},
+        },
+        "required": [],
+    },
+    {
+        "name": "knowledge_debt",
+        "description": ("Measure knowledge debt (issue #373): the share of "
+                        "public code that no docstring explains. Scans the "
+                        "Python files under a directory, counts public "
+                        "modules, classes, functions and methods, and reports "
+                        "the unexplained percentage overall and per file plus "
+                        "the worst offenders. Pass threshold for a "
+                        "within-budget / over-budget verdict. Read-only."),
+        "properties": {
+            "path": {"type": "string", "description": "Directory relative to the project root"},
+            "threshold": {"type": "integer", "description": "Optional maximum acceptable debt percentage (0-100)"},
+            "limit": {"type": "integer", "description": "How many worst files and unexplained units to list (default 15)"},
         },
         "required": [],
     },
@@ -5346,6 +5364,184 @@ def tool_repo_wiki(ctx, action="build", question=None, path="."):
                len(index["modules"]), "\n".join("  " + w for w in written)))
 
 
+# knowledge_debt (issue #373): measure unexplained code. Every public
+# unit (module, class, function, method) is explained when it carries a
+# docstring; the meter reports the unexplained share per project and per
+# file plus the worst offenders, so the gap is actionable instead of a
+# single number.
+_KNOWLEDGE_DEBT_FILE_CAP = 2000
+
+
+def _knowledge_debt_python_units(rel, text):
+    """[(kind, name, line, explained)] for one Python module, plus an
+    error message when the file does not parse.
+
+    The module itself (when it has any statement), every public class and
+    every public function or method is a unit. Private names (leading
+    underscore, dunders included) are not public surface and are skipped.
+    """
+    try:
+        tree = ast.parse(text)
+    except SyntaxError as e:
+        return [], "syntax error at line %s: %s" % (e.lineno or "?", e.msg)
+    units = []
+    if tree.body:
+        units.append(("module", rel, 1, bool(ast.get_docstring(tree))))
+    stack = [(tree, False)]
+    while stack:
+        node, in_class = stack.pop()
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.ClassDef):
+                if not child.name.startswith("_"):
+                    units.append(("class", child.name, child.lineno,
+                                  bool(ast.get_docstring(child))))
+                stack.append((child, True))
+            elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if not child.name.startswith("_"):
+                    units.append(("method" if in_class else "function",
+                                  child.name, child.lineno,
+                                  bool(ast.get_docstring(child))))
+                stack.append((child, False))
+            else:
+                stack.append((child, in_class))
+    return units, None
+
+
+def _knowledge_debt_scan(root, base):
+    """Scan the Python files under `base` for public units.
+
+    Returns (files, unexplained, errors):
+      files: [(rel_path, unit_count, unexplained_count)]
+      unexplained: [(rel_path, line, kind, name)]
+      errors: [(rel_path or None, message)] for unreadable/broken files
+    """
+    rules = _gitignore_rules(root)
+    files = []
+    unexplained = []
+    errors = []
+    scanned = 0
+    for dirpath, dirnames, filenames in os.walk(base):
+        rel_dir = Path(dirpath).relative_to(root)
+        keep = []
+        for d in sorted(dirnames):
+            if d in _SKIP_DIRS or d == ".hukix":
+                continue
+            rel = (rel_dir / d).as_posix() if str(rel_dir) != "." else d
+            if _is_ignored(rel, True, rules):
+                continue
+            keep.append(d)
+        dirnames[:] = keep
+        for fn in sorted(filenames):
+            if not fn.endswith(".py"):
+                continue
+            f = Path(dirpath) / fn
+            if not _within_root(root, f.resolve()):
+                continue
+            rel = (rel_dir / fn).as_posix() if str(rel_dir) != "." else fn
+            if _is_ignored(rel, False, rules):
+                continue
+            if scanned >= _KNOWLEDGE_DEBT_FILE_CAP:
+                errors.append((None, "file cap reached (%d); remaining "
+                               "files were skipped" % _KNOWLEDGE_DEBT_FILE_CAP))
+                return files, unexplained, errors
+            scanned += 1
+            try:
+                text = f.read_text(encoding="utf-8", errors="replace")
+            except OSError as e:
+                errors.append((rel, "unreadable: %s" % e))
+                continue
+            units, error = _knowledge_debt_python_units(rel, text)
+            if error:
+                errors.append((rel, error))
+                continue
+            files.append((rel, len(units),
+                          sum(1 for u in units if not u[3])))
+            for kind, name, line, explained in units:
+                if not explained:
+                    unexplained.append((rel, line, kind, name))
+    return files, unexplained, errors
+
+
+def knowledge_debt_report(ctx, path=".", threshold=None, limit=15):
+    """Build the knowledge debt report. Returns (text, score_percent).
+
+    `threshold` is an optional maximum acceptable percentage; it only
+    adds a within-budget / over-budget line to the text (the CLI turns
+    it into an exit code). `limit` caps the worst-file and unit lists.
+    """
+    base = _resolve(ctx, path)
+    if not base.is_dir():
+        raise ToolError("not a directory: %s" % path)
+    try:
+        shown = int(limit) if limit is not None else 15
+    except (TypeError, ValueError):
+        raise ToolError("limit must be an integer")
+    if shown < 0:
+        raise ToolError("limit must be 0 or more")
+    max_debt = None
+    if threshold is not None:
+        try:
+            max_debt = int(threshold)
+        except (TypeError, ValueError):
+            raise ToolError("threshold must be an integer percentage")
+        if not 0 <= max_debt <= 100:
+            raise ToolError("threshold must be between 0 and 100")
+    files, unexplained, errors = _knowledge_debt_scan(ctx.root, base)
+    total = sum(n for _, n, _ in files)
+    missing = sum(u for _, _, u in files)
+    score = int(round(100.0 * missing / total)) if total else 0
+    lines = ["Knowledge debt: %d%% (%d of %d public units unexplained)"
+             % (score, missing, total)]
+    if files:
+        lines.append("%d Python file(s): %d explained, %d unexplained"
+                     % (len(files), total - missing, missing))
+    else:
+        lines.append("no Python files with public units found")
+    if max_debt is not None:
+        if score > max_debt:
+            lines.append("threshold %d%%: over by %d point(s)"
+                         % (max_debt, score - max_debt))
+        else:
+            lines.append("threshold %d%%: within budget" % max_debt)
+    worst = sorted((f for f in files if f[2]),
+                   key=lambda f: (-(100.0 * f[2] / f[1]), -f[2], f[0]))
+    if worst and shown:
+        lines.append("")
+        lines.append("Worst files:")
+        for rel, n, u in worst[:shown]:
+            lines.append("  %3d%%  %-40s %d/%d unexplained"
+                         % (int(round(100.0 * u / n)), rel, u, n))
+    if unexplained and shown:
+        lines.append("")
+        lines.append("Unexplained units%s:"
+                     % ("" if len(unexplained) <= shown
+                        else " (first %d of %d)" % (shown, len(unexplained))))
+        for rel, line, kind, name in sorted(unexplained)[:shown]:
+            label = kind if kind == "module" else "%s %s" % (kind, name)
+            lines.append("  %s:%d %s" % (rel, line, label))
+    if errors:
+        lines.append("")
+        lines.append("Skipped:")
+        for rel, message in errors:
+            lines.append("  %s%s" % (("%s: " % rel) if rel else "", message))
+    return "\n".join(lines), score
+
+
+def tool_knowledge_debt(ctx, path=".", threshold=None, limit=15):
+    """Measure knowledge debt (issue #373): the share of public code
+    units that no docstring explains.
+
+    Every public module, class, function and method in the Python files
+    under `path` is a unit; it is explained when it carries a docstring.
+    Reports the overall percentage, the worst files and the unexplained
+    units themselves. `threshold` (an optional percentage) adds a
+    within-budget / over-budget line; `limit` caps each list. Read-only:
+    it analyses the tree and writes nothing.
+    """
+    return knowledge_debt_report(ctx, path=path, threshold=threshold,
+                                 limit=limit)[0]
+
+
 def _check_grep_pattern(pattern):
     """Reject a grep pattern whose quantifier is applied to a group that
     itself contains a quantifier — the classic catastrophic-backtracking
@@ -9779,6 +9975,7 @@ TOOL_FUNCS = {
     "ownership_map": tool_ownership_map,
     "repo_wiki": tool_repo_wiki,
     "repo_style": tool_repo_style,
+    "knowledge_debt": tool_knowledge_debt,
     "setup_manual": tool_setup_manual,
     "grep": tool_grep,
     "search_code": tool_search_code,
@@ -9824,6 +10021,7 @@ WRITE_TOOLS = {"write_file", "edit_file", "delete_file", "move_file", "remember"
 READ_ONLY_TOOLS = frozenset({
     "read_file", "read_many_files", "view_image", "read_pdf", "list_files",
     "repo_digest", "repo_diagram", "ownership_map", "setup_manual", "grep",
+    "knowledge_debt",
     "search_code", "lsp", "task_output", "read_url", "web_search", "site_info",
     "site_check", "loophalt_scan", "use_skill", "list_automations",
     "git_info",
@@ -19441,6 +19639,25 @@ def run_wiki_command(action, question, cwd, print_fn=print):
     return EXIT_OK
 
 
+def run_knowledge_debt_command(path, threshold, limit, cwd, print_fn=print):
+    """`hukix knowledge-debt`: the knowledge_debt tool without a session.
+
+    Exit 0 when the debt is within the threshold (or none is given),
+    1 when it exceeds it, 2 for a usage error.
+    """
+    ctx = Context(cwd, print_fn=lambda *a: None)
+    try:
+        report, score = knowledge_debt_report(
+            ctx, path=path, threshold=threshold, limit=limit)
+    except ToolError as e:
+        print("error: %s" % e, file=sys.stderr)
+        return 2
+    print_fn(report)
+    if threshold is not None and score > int(threshold):
+        return 1
+    return EXIT_OK
+
+
 # --------------------------------------------------------------------------
 # Interactive REPL commands
 # --------------------------------------------------------------------------
@@ -20367,6 +20584,26 @@ def _build_diary_parser():
     weekly_ap.add_argument("--cwd", default=argparse.SUPPRESS,
                            help="project root (default: current directory)")
     return diary_ap
+
+
+def _build_knowledge_debt_parser():
+    debt_ap = argparse.ArgumentParser(
+        prog="hukix knowledge-debt",
+        description="Measure knowledge debt (issue #373): the share of "
+                    "public Python modules, classes, functions and methods "
+                    "that no docstring explains, per file and worst "
+                    "offenders. Exit 1 when --threshold is exceeded.")
+    debt_ap.add_argument("path", nargs="?", default=".",
+                         help="directory to scan (default: the project root)")
+    debt_ap.add_argument("--threshold", type=int, default=None,
+                         help="maximum acceptable debt percentage; "
+                              "exit 1 when exceeded")
+    debt_ap.add_argument("--limit", type=int, default=15,
+                         help="how many worst files and unexplained units "
+                              "to list (default 15)")
+    debt_ap.add_argument("--cwd", default=".",
+                         help="project root (default: current directory)")
+    return debt_ap
 
 
 def _add_mcp_add_options(parser):
@@ -21538,6 +21775,10 @@ def main(argv=None):
             category=getattr(diary_ns, "category", None),
             lesson=getattr(diary_ns, "lesson", None),
             promote=not getattr(diary_ns, "no_promote", False))
+    if args[:1] == ["knowledge-debt"]:
+        debt_ns = _build_knowledge_debt_parser().parse_args(args[1:])
+        return run_knowledge_debt_command(
+            debt_ns.path, debt_ns.threshold, debt_ns.limit, debt_ns.cwd)
     if args[:1] == ["plugins"]:
         if len(args) < 2:
             _build_plugins_parser().print_help()

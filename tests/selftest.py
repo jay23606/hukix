@@ -1007,6 +1007,130 @@ class TestRepoWiki(unittest.TestCase):
                       la.run_tool(self.ctx, "repo_wiki", {"action": "status"}))
 
 
+class TestKnowledgeDebt(unittest.TestCase):
+    """knowledge_debt (issue #373): measures unexplained public code."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ctx = la.Context(self.root, auto_yes=True,
+                             print_fn=lambda s: None)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _write(self, rel, text):
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+
+    def _fixture(self):
+        self._write("pkg/__init__.py", '"""Package docs."""\n')
+        self._write(
+            "pkg/good.py",
+            '"""Good module."""\n\n\n'
+            "def documented(x):\n"
+            '    """Explain."""\n'
+            "    return x\n\n\n"
+            "def _private():\n"
+            "    return 1\n\n\n"
+            "class Widget:\n"
+            '    """A widget."""\n\n'
+            "    def render(self):\n"
+            '        """Draw it."""\n'
+            "        return 1\n")
+        self._write(
+            "pkg/bad.py",
+            "def parse(raw):\n"
+            "    return raw\n\n\n"
+            "class Thing:\n"
+            "    def run(self):\n"
+            "        return 1\n\n"
+            "    def stop(self):\n"
+            '        """Stop."""\n'
+            "        return 2\n")
+
+    def test_registered_as_read_only_tool(self):
+        self.assertIn("knowledge_debt", la.TOOL_FUNCS)
+        self.assertIn("knowledge_debt", la.READ_ONLY_TOOLS)
+        self.assertNotIn("knowledge_debt", la.WRITE_TOOLS)
+        self.assertIn("knowledge_debt",
+                      [t["name"] for t in la.TOOL_SPECS])
+
+    def test_measures_unexplained_units(self):
+        self._fixture()
+        out = la.run_tool(self.ctx, "knowledge_debt", {})
+        # 10 public units: 1 module in __init__, 4 in good.py, 5 in bad.py.
+        # bad.py leaves its module, parse, Thing and run unexplained.
+        self.assertIn("Knowledge debt: 40% (4 of 10 public units "
+                      "unexplained)", out)
+        self.assertIn("3 Python file(s): 6 explained, 4 unexplained", out)
+        self.assertIn("80%", out)
+        self.assertIn("4/5 unexplained", out)
+        self.assertIn("pkg/bad.py:1 function parse", out)
+        self.assertIn("pkg/bad.py:1 module", out)
+        self.assertIn("pkg/bad.py:5 class Thing", out)
+        self.assertIn("pkg/bad.py:6 method run", out)
+        self.assertNotIn("_private", out)
+        self.assertNotIn("pkg/good.py:", out)
+
+    def test_threshold_verdict_and_limit(self):
+        self._fixture()
+        within = la.run_tool(self.ctx, "knowledge_debt", {"threshold": 40})
+        self.assertIn("threshold 40%: within budget", within)
+        over = la.run_tool(self.ctx, "knowledge_debt", {"threshold": 39})
+        self.assertIn("threshold 39%: over by 1 point(s)", over)
+        capped = la.run_tool(self.ctx, "knowledge_debt", {"limit": 1})
+        self.assertIn("Unexplained units (first 1 of 4):", capped)
+        self.assertIn("pkg/bad.py:1 function parse", capped)
+        self.assertNotIn("pkg/bad.py:5 class Thing", capped)
+
+    def test_clean_project_scores_zero(self):
+        self._write("clean.py",
+                    '"""Clean module."""\n\n\n'
+                    "def explained():\n"
+                    '    """Explained."""\n'
+                    "    return 1\n")
+        out = la.run_tool(self.ctx, "knowledge_debt", {})
+        self.assertIn("Knowledge debt: 0% (0 of 2 public units "
+                      "unexplained)", out)
+
+    def test_skips_ignored_and_broken_files(self):
+        self._fixture()
+        self._write(".gitignore", "ignored.py\n")
+        self._write("pkg/ignored.py", "def hidden():\n    return 1\n")
+        self._write("pkg/broken.py", "def broken(:\n")
+        out = la.run_tool(self.ctx, "knowledge_debt", {})
+        self.assertNotIn("ignored.py", out)
+        self.assertIn("Skipped:", out)
+        self.assertIn("pkg/broken.py: syntax error at line 1", out)
+        self.assertIn("Knowledge debt: 40% (4 of 10 public units "
+                      "unexplained)", out)
+
+    def test_refuses_missing_directory_and_escapes(self):
+        out = la.run_tool(self.ctx, "knowledge_debt", {"path": "nope"})
+        self.assertIn("not a directory", out)
+        out = la.run_tool(self.ctx, "knowledge_debt", {"path": ".."})
+        self.assertIn("escapes the project root", out)
+        out = la.run_tool(self.ctx, "knowledge_debt", {"threshold": 101})
+        self.assertIn("between 0 and 100", out)
+
+    def test_cli_exit_codes(self):
+        self._fixture()
+        printed = []
+        self.assertEqual(
+            la.run_knowledge_debt_command(".", 50, 15, self.root,
+                                          print_fn=printed.append), 0)
+        self.assertIn("Knowledge debt: 40%", printed[0])
+        self.assertEqual(
+            la.run_knowledge_debt_command(".", 10, 15, self.root,
+                                          print_fn=printed.append), 1)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(
+                la.run_knowledge_debt_command("nope", None, 15, self.root,
+                                              print_fn=printed.append), 2)
+
+
 class TestPermissionRules(unittest.TestCase):
     """Fine-grained approval rules from .hukix/permissions.json (#6)."""
 
