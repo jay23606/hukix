@@ -9593,7 +9593,7 @@ WRITE_TOOLS = {"write_file", "edit_file", "delete_file", "move_file", "remember"
 # a selftest pins READ_ONLY_TOOLS and WRITE_TOOLS disjoint.
 READ_ONLY_TOOLS = frozenset({
     "read_file", "read_many_files", "view_image", "read_pdf", "list_files",
-    "repo_digest", "repo_diagram", "setup_manual", "grep",
+    "repo_digest", "repo_diagram", "ownership_map", "setup_manual", "grep",
     "search_code", "lsp", "task_output", "read_url", "web_search", "site_info",
     "site_check", "loophalt_scan", "use_skill", "list_automations",
     "git_info",
