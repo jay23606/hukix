@@ -18711,8 +18711,10 @@ def validate_config_data(data, path=".hukix.json"):
     return warnings, errors
 
 
-def _read_config_file(root):
-    p = Path(root) / ".hukix.json"
+def _read_config_path(path):
+    """Read and validate one config file; returns (path, data, warnings,
+    errors). A missing file is not an error — it contributes nothing."""
+    p = Path(path)
     if not p.is_file():
         return p, {}, [], []
     try:
@@ -18725,29 +18727,126 @@ def _read_config_file(root):
     return p, data if isinstance(data, dict) else {}, warnings, errors
 
 
-def load_config(root):
-    """Read and validate <root>/.hukix.json if present.
+def _read_config_file(root):
+    """Read <root>/.hukix.json (the project layer)."""
+    return _read_config_path(Path(root) / ".hukix.json")
 
-    Unknown keys warn. Malformed values raise ToolError before any
-    provider or MCP startup can begin. MCP servers from a project
-    .mcp.json are merged in (issue #66; see load_merged_mcp_servers)
-    with environment variables expanded, so the returned config is
-    the effective server list.
+
+# --------------------------------------------------------------------------
+# Config hierarchy (issue #84)
+#
+# Three layers, lowest precedence first:
+#   user          ~/.hukix/config.json — personal defaults (provider,
+#                 model, ...) that apply to every project
+#   project       <root>/.hukix.json — checked-in project settings
+#   project-local <root>/.hukix.local.json — personal per-project
+#                 overrides; gitignored, never committed
+# Later layers override scalars; lists concatenate (duplicates removed,
+# first occurrence kept) and dicts merge key-wise. CLI flags override
+# all layers for that run (main() applies them after load_config).
+# --------------------------------------------------------------------------
+
+CONFIG_LAYER_NAMES = ("user", "project", "project-local")
+
+
+def _user_config_path():
+    """Personal defaults live in the config home (~/.hukix)."""
+    return Path.home() / ".hukix" / "config.json"
+
+
+def _config_layer_paths(root):
+    """(layer, path) pairs in precedence order, lowest first."""
+    return (("user", _user_config_path()),
+            ("project", Path(root) / ".hukix.json"),
+            ("project-local", Path(root) / ".hukix.local.json"))
+
+
+def _read_all_config_layers(root):
+    """Read every layer; returns (layers, warnings, errors).
+
+    layers is [(name, path, data)] in precedence order. Warnings and
+    errors name the file they came from. Nothing raises here — callers
+    decide what an error means (load_config raises, doctor reports,
+    `config validate` exits 2).
     """
-    _, data, warnings, errors = _read_config_file(root)
+    layers = []
+    warnings = []
+    errors = []
+    for name, path in _config_layer_paths(root):
+        _p, data, warns, errs = _read_config_path(path)
+        warnings.extend(warns)
+        errors.extend(errs)
+        layers.append((name, path, data))
+    return layers, warnings, errors
+
+
+def _merge_config_layers(layers):
+    """Merge [(name, data)] lowest precedence first.
+
+    Returns (config, sources): config holds only known keys; sources
+    maps each key to the layer it came from (comma-joined when a list
+    or dict was merged from several layers).
+    """
+    config = {}
+    sources = {}
+    for name, data in layers:
+        for key, value in data.items():
+            if key not in CONFIG_KEYS:
+                continue
+            if key in config and isinstance(config[key], list) \
+                    and isinstance(value, list):
+                merged = list(config[key])
+                for item in value:
+                    if item not in merged:
+                        merged.append(item)
+                config[key] = merged
+                if name not in sources[key].split(", "):
+                    sources[key] += ", " + name
+            elif key in config and isinstance(config[key], dict) \
+                    and isinstance(value, dict):
+                config[key] = {**config[key], **value}
+                if name not in sources[key].split(", "):
+                    sources[key] += ", " + name
+            else:
+                config[key] = value
+                sources[key] = name
+    return config, sources
+
+
+def load_config_with_sources(root):
+    """Read all three config layers and merge them (issue #84).
+
+    Returns (config, sources). Unknown keys warn; malformed values
+    raise ToolError before any provider or MCP startup can begin.
+    """
+    layers, warnings, errors = _read_all_config_layers(root)
     for warning in warnings:
         print("warning: %s" % warning, file=sys.stderr)
     if errors:
         raise ToolError("invalid config:\n" + "\n".join(errors))
-    config = {k: v for k, v in data.items() if k in CONFIG_KEYS}
-    servers, _sources, mcp_warnings, mcp_errors = \
-        load_merged_mcp_servers(root)
+    return _merge_config_layers([(name, data) for name, _p, data in layers])
+
+
+def load_config(root):
+    """Read the effective config for <root> (all three layers merged).
+
+    Unknown keys warn. Malformed values raise ToolError before any
+    provider or MCP startup can begin. MCP servers from a project
+    .mcp.json are merged in under the layers (issue #66) with
+    environment variables expanded, so the returned config is the
+    effective server list.
+    """
+    config, _sources = load_config_with_sources(root)
+    _mcp_path, file_servers, mcp_warnings, mcp_errors = \
+        _read_mcp_project_file(root)
     for warning in mcp_warnings:
         print("warning: %s" % warning, file=sys.stderr)
     for error in mcp_errors:
         # A broken shared file must not brick the session; it is
         # ignored here and reported by `hukix config validate`.
         print("warning: .mcp.json ignored: %s" % error, file=sys.stderr)
+    servers = dict(file_servers)
+    servers.update(config.get("mcp_servers") or {})
     if servers:
         config["mcp_servers"] = {
             name: _expand_mcp_server_config(cfg)
@@ -19212,7 +19311,9 @@ def run_doctor_checks(ctx, provider=None, check_endpoint=True,
     connected here and shut down again (the `hukix doctor` path).
     """
     checks = []
-    path, config, warnings, errors = _read_config_file(ctx.root)
+    layers, warnings, errors = _read_all_config_layers(ctx.root)
+    config, _sources = _merge_config_layers(
+        [(name, data) for name, _p, data in layers])
     _mcp_path, _mcp_servers, mcp_warnings, mcp_errors = \
         _read_mcp_project_file(ctx.root)
     if mcp_errors or errors:
@@ -19223,10 +19324,13 @@ def run_doctor_checks(ctx, provider=None, check_endpoint=True,
     elif warnings or mcp_warnings:
         checks.append({"name": "Config", "status": "warn",
                        "detail": "; ".join(warnings + mcp_warnings),
-                       "fix": "remove the unknown keys from .hukix.json"})
-    elif path.is_file():
+                       "fix": "remove the unknown keys — `hukix config "
+                              "validate` shows which file"})
+    elif any(path.is_file() for _n, path, _d in layers):
+        found = ", ".join(str(path) for _n, path, _d in layers
+                          if path.is_file())
         checks.append({"name": "Config", "status": "pass",
-                       "detail": "valid (%s)" % path, "fix": None})
+                       "detail": "valid (%s)" % found, "fix": None})
     else:
         checks.append({"name": "Config", "status": "pass",
                        "detail": "no .hukix.json — defaults are valid",
@@ -20148,9 +20252,9 @@ def run_rewind(ctx, session_name, checkpoint_arg, input_fn=None,
 
 
 def validate_config(root):
-    """Validate .hukix.json (and a project .mcp.json, when present)
-    without starting a session."""
-    p, _, warnings, errors = _read_config_file(root)
+    """Validate every config layer (and a project .mcp.json, when
+    present) without starting a session."""
+    layers, warnings, errors = _read_all_config_layers(root)
     mcp_path, _servers, mcp_warnings, mcp_errors = \
         _read_mcp_project_file(root)
     warnings = warnings + mcp_warnings
@@ -20161,13 +20265,38 @@ def validate_config(root):
         for error in errors:
             print("error: %s" % error, file=sys.stderr)
         return 2
-    if not p.is_file() and not mcp_path.is_file():
-        print("No config file found at %s; defaults are valid." % p)
+    found = [(name, path) for name, path, _data in layers
+             if path.is_file()]
+    if not found and not mcp_path.is_file():
+        print("No config file found; defaults are valid.")
     else:
-        if p.is_file():
-            print("Config is valid: %s" % p)
+        for name, path in found:
+            print("Config is valid: %s (%s layer)" % (path, name))
         if mcp_path.is_file():
             print("Project MCP file is valid: %s" % mcp_path)
+    return 0
+
+
+def show_config(root):
+    """Print the effective config with each value's source layer."""
+    try:
+        config, sources = load_config_with_sources(root)
+    except ToolError as e:
+        print("error: %s" % e, file=sys.stderr)
+        return 2
+    print("# Effective config for %s" % root)
+    print("# Precedence: user < project < project-local; CLI flags "
+          "override all layers for the run.")
+    for name, path in _config_layer_paths(root):
+        if path.is_file():
+            print("# %s: %s" % (name, path))
+        else:
+            print("# %s: (not found)" % name)
+    if not config:
+        print("(no config values set — defaults apply)")
+        return 0
+    for key in sorted(config):
+        print("%s: %s (%s)" % (key, json.dumps(config[key]), sources[key]))
     return 0
 
 
@@ -20225,10 +20354,21 @@ def _build_rename_parser():
 def _build_validate_parser():
     validate_ap = argparse.ArgumentParser(
         prog="hukix config validate",
-        description="Validate .hukix.json without starting a session.")
+        description="Validate every config layer without starting a "
+                    "session.")
     validate_ap.add_argument("--cwd", default=".",
                              help="project root (default: current directory)")
     return validate_ap
+
+
+def _build_show_parser():
+    show_ap = argparse.ArgumentParser(
+        prog="hukix config show",
+        description="Print the effective config with each value's source "
+                    "layer (user < project < project-local).")
+    show_ap.add_argument("--cwd", default=".",
+                         help="project root (default: current directory)")
+    return show_ap
 
 
 def _build_plugins_parser():
@@ -20745,7 +20885,7 @@ _hukix_complete() {
             ;;
         config)
             if [[ $COMP_CWORD -eq 2 ]]; then
-                COMPREPLY=( $(compgen -W "validate" -- "$cur") )
+                COMPREPLY=( $(compgen -W "validate show" -- "$cur") )
             else
                 COMPREPLY=( $(compgen -W "%(validate_flags)s" -- "$cur") )
             fi
@@ -20860,7 +21000,8 @@ _hukix() {
         config)
             if (( CURRENT == 3 )); then
                 _describe -t commands 'config subcommand' \\
-                    'validate:validate .hukix.json'
+                    'validate:validate every config layer' \
+                    'show:show the effective config and its source layer'
                 return
             fi
             _arguments \\
@@ -20987,7 +21128,7 @@ def _fish_completions_script():
             "complete -c %s -n 'not __fish_seen_subcommand_from completions config diary doctor mcp plugins run runs sessions skills trust' -a 'completions config diary doctor mcp plugins run runs sessions skills trust'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from diary' -a 'list add weekly'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from sessions' -a 'export'" % cmd,
-            "complete -c %s -n '__fish_seen_subcommand_from config' -a 'validate'" % cmd,
+            "complete -c %s -n '__fish_seen_subcommand_from config' -a 'validate show'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from runs' -a 'list logs attach stop'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from skills' -a 'install list update remove'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from plugins' -a 'list validate'" % cmd,
@@ -21481,6 +21622,9 @@ def main(argv=None):
     if args[:2] == ["config", "validate"]:
         validate_ns = _build_validate_parser().parse_args(args[2:])
         return validate_config(validate_ns.cwd)
+    if args[:2] == ["config", "show"]:
+        show_ns = _build_show_parser().parse_args(args[2:])
+        return show_config(show_ns.cwd)
     if args[:1] == ["mcp"]:
         rest = args[1:]
         if rest[:1] == ["add"]:
