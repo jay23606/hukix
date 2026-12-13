@@ -38,6 +38,14 @@
   alongside `release-notes` and `test-writing`, and the shipped-
   examples selftests load it and run it through `use_skill`.
 
+- User language (fixes #365). When a turn's user text is written in
+  a language other than English, Hukix detects the language
+  (German, French, Spanish, Italian, Dutch and Portuguese via
+  everyday signature words; Cyrillic, Chinese, Japanese and Korean
+  by script) and appends a system-prompt instruction for the turn
+  so the model answers in that language. English and unmatched
+  text is unchanged. 16 new selftests.
+
 - `.gitignore` leading-slash patterns now work: `/generated/` and
   `/root-only.txt` anchor to the project root (and `!/important.log`
   re-includes only the root file), as git specifies and the
