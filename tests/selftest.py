@@ -1846,6 +1846,91 @@ class TestSetupManual(unittest.TestCase):
         self.assertIn("escapes the project root", out)
 
 
+class TestBugProphecy(unittest.TestCase):
+    """bug_prophecy names the likely next bug with file and line (#374)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=lambda s: None)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _write(self, name, text):
+        (self.root / name).write_text(text, encoding="utf-8")
+
+    def test_registered_read_only(self):
+        self.assertIn("bug_prophecy", la.TOOL_FUNCS)
+        names = [s["name"] for s in la.all_tool_specs()]
+        self.assertIn("bug_prophecy", names)
+        self.assertIn("bug_prophecy", la.READ_ONLY_TOOLS)
+        self.assertNotIn("bug_prophecy", la.WRITE_TOOLS)
+
+    def test_bare_except_is_the_top_prophecy(self):
+        self._write("a.py",
+                    "# TODO tidy this later\n"
+                    "def f():\n"
+                    "    try:\n"
+                    "        risky()\n"
+                    "    except:\n"
+                    "        pass\n")
+        out = la.tool_bug_prophecy(self.ctx)
+        self.assertIn("Likely next bug: a.py:5", out)
+        self.assertIn("bare except", out)
+        self.assertIn("a.py:1 [score 3]", out)
+        capped = la.tool_bug_prophecy(self.ctx, limit=1)
+        self.assertIn("Likely next bug: a.py:5", capped)
+        self.assertIn("and 1 more signal(s) not shown (cap 1)", capped)
+        self.assertNotIn("a.py:1 [score 3]", capped)
+
+    def test_python_signals_are_named_with_lines(self):
+        self._write("signals.py",
+                    "def f(items=[]):\n"
+                    "    return eval('items')\n"
+                    "value = 1  # type: ignore\n")
+        self._write("long.py",
+                    "def big():\n" + "    x = 1\n" * 85 + "    return x\n")
+        out = la.tool_bug_prophecy(self.ctx)
+        self.assertIn("signals.py:1", out)
+        self.assertIn("mutable default", out)
+        self.assertIn("signals.py:2", out)
+        self.assertIn("eval() runs a string as code", out)
+        self.assertIn("signals.py:3", out)
+        self.assertIn("type-ignore suppresses", out)
+        self.assertIn("long.py:1", out)
+        self.assertIn("is 87 lines long", out)
+
+    def test_unparseable_file_is_named(self):
+        self._write("bad.py", "def broken(:\n")
+        out = la.tool_bug_prophecy(self.ctx)
+        self.assertIn("Likely next bug: bad.py:1", out)
+        self.assertIn("no longer parses", out)
+
+    def test_js_empty_catch_and_fixme_are_named(self):
+        self._write("app.js",
+                    "try { go(); } catch (e) {}\n"
+                    "// FIXME handle this case\n")
+        out = la.tool_bug_prophecy(self.ctx)
+        self.assertIn("app.js:1", out)
+        self.assertIn("empty catch block", out)
+        self.assertIn("app.js:2", out)
+        self.assertIn("FIXME marker", out)
+
+    def test_clean_tree_invents_no_prophecy(self):
+        self._write("clean.py", "def g(x):\n    return x + 1\n")
+        out = la.tool_bug_prophecy(self.ctx)
+        self.assertIn("no likely next bug found", out)
+        self.assertNotIn("Likely next bug:", out)
+
+    def test_refuses_missing_directory_and_escapes(self):
+        out = la.run_tool(self.ctx, "bug_prophecy", {"path": "nope"})
+        self.assertIn("needs a directory", out)
+        out = la.run_tool(self.ctx, "bug_prophecy", {"path": ".."})
+        self.assertIn("escapes the project root", out)
+
+
 class TestReadManyFiles(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
