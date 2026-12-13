@@ -78,6 +78,7 @@ interactive session.
 | `--post` | — | off | With `--review <PR number\|URL>`, publish the review as a PR comment after showing it locally. Without a PR target it is a usage error; without this flag nothing is written to GitHub. Posting needs `GITHUB_TOKEN` (or `GH_TOKEN`). |
 | `--automate` | `INSTRUCTION` | — | Design one automation from a plain instruction using the model, save it, print the spec and exit. |
 | `--run-automations` | — | off | Run every due automation once (meant for cron / Task Scheduler) and exit. |
+| `--webhook-url` | `URL` | — | POST a JSON notification to `URL` when a task completes (repeatable; notifies on the `completed` stop reason only). Adds to the `webhooks` config key and `HUKIX_WEBHOOK_URL`. Skipped under `--no-network`. See Webhook notifications below. |
 | `--debug-file` | `PATH` | — | Append timestamped debug logs (provider requests/responses, retries, tool calls, compaction) to `PATH`; secrets are redacted. |
 | `--verbose` | — | off | Write debug events to stderr (see `--debug-file`). |
 | `--version` | — | — | Print `hukix <version>` and exit 0. |
@@ -268,6 +269,7 @@ file with `hukix config validate`.
 | `shell_env_allowlist` | array of environment variable names | `[]` | Exact variable names child processes may see even though they look secret (see `--allow-shell-env`). Everything secret-looking that is not listed is scrubbed. |
 | `no_network` | boolean | `false` | Block outbound network access for shell commands, hooks and web tools (see `--no-network` for exactly what is and is not blocked). |
 | `hooks` | object mapping hook names to non-empty command strings | `{}` | Commands run at agent lifecycle hook points. |
+| `webhooks` | array of webhook URLs or objects (`url`, optional `events`, `headers`, `secret`, `timeout`) | `[]` | JSON notifications POSTed when a task completes (see Webhook notifications below). Project-supplied entries load only in a trusted folder. |
 | `mcp_servers` | object mapping server names to server objects (`command`: non-empty array of strings, `env`: object of string values, `timeout`: positive number; remote servers use `url`, `transport`, `headers` and an optional `oauth` block — see `hukix mcp login`) | `{}` | MCP servers to connect to at startup. A project `.mcp.json` declares more servers in the same shape (see Project `.mcp.json` below); when both files declare the same name, this file wins. |
 
 ## Project `.mcp.json`
@@ -317,6 +319,7 @@ also listed per provider in docs/providers.md.
 | `YEP_API_KEY` | — | API key for the web-search tool (free key: platform.yep.com). Without it (and without a connected Yep account) `web_search` falls back to keyless DuckDuckGo Lite. |
 | `HUKIX_DDG_LITE_URL` | `https://lite.duckduckgo.com/lite/` | Override the DuckDuckGo Lite endpoint used by the `web_search` fallback (test hook for a local fake endpoint). |
 | `HUKIX_LSP_PYTHON` | auto-detected (`pyright-langserver --stdio`, then `jedi-language-server`) | Command line for the Python language server the `lsp` tool talks to, e.g. `pyright-langserver --stdio`. When neither server is installed the tool returns an error naming what to install (`pip install pyright` or `pip install jedi-language-server`). |
+| `HUKIX_WEBHOOK_URL` | — | Webhook URL notified (completed stop reason only) when a task completes. Added to any `webhooks` config entries and `--webhook-url` values. See Webhook notifications below. |
 | `ANTHROPIC_API_KEY` | — | API key for the `anthropic` provider. |
 | `OPENAI_API_KEY` | — | API key for the `openai`, `openai-compatible` and `compatible` providers. |
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Base URL for OpenAI-compatible endpoints (OpenRouter, NVIDIA NIM, LM Studio, …). With a local preset it overrides the preset's default base URL (the per-preset variable below overrides it). |
@@ -690,6 +693,58 @@ change via its file checkpoints. Secrets are redacted from the
 report the same way they are from saved sessions. In the machine-readable
 formats the report path is reported as the `run_report` field
 (`null` when no report was written).
+## Webhook notifications
+
+When a task finishes, Hukix can POST one JSON notification per
+configured webhook, at the same point the `Stop` lifecycle hook fires
+(completed, step-cap, budget-cap, token-limit and malformed-call
+stops; provider-error and interrupted turns raise before that point
+and do not notify). Configure endpoints in any combination, merged in
+this order: the `webhooks` key in `.hukix.json`, the
+`HUKIX_WEBHOOK_URL` environment variable, and repeatable
+`--webhook-url URL` flags.
+
+```json
+{"webhooks": [
+  "https://example.test/hooks/hukix",
+  {"url": "https://example.test/hooks/alerts",
+   "events": ["completed", "budget_cap"],
+   "headers": {"X-Team": "bakery"},
+   "secret": "$HOOK_SIGNING_SECRET",
+   "timeout": 10}
+]}
+```
+
+An entry is a bare URL string (notifies on the `completed` stop
+reason only) or an object with `url` (required, http or https),
+`events` (stop reasons such as `completed`, `step_cap`,
+`provider_error`, `budget_cap`, `token_limit`, `malformed_call`, or
+`all`; default `["completed"]`), `headers` (extra request headers),
+`secret` (signs the body: sent as `X-Hukix-Signature: sha256=<hex
+HMAC-SHA256 of the raw body>`), and `timeout` in seconds (default
+10). `$VAR` and `${VAR}` in URLs, header values and secrets expand
+from the environment, as for MCP servers, so a shared config never
+has to commit a secret.
+
+The body is one JSON object: `event` (`task.completed` or
+`task.stopped`), `stop_reason`, `completed`, `exit_code` (the exit
+code the same stop maps to in one-shot mode), `timestamp` (UTC),
+`cwd`, `session`, `provider`, `model`, `prompt` and `result` (secret-
+redacted and truncated to 4000 characters each), `steps`, `usage`
+(`input`/`output` tokens, plus `cached_input` when reported) and
+`cost_usd` (estimated). Requests are `POST` with
+`Content-Type: application/json` and an `X-Hukix-Event` header naming
+the event. Delivery is a single best-effort attempt with no retries:
+a slow, failing or unreachable endpoint warns once per URL and the
+finished task still succeeds.
+
+Notifications are skipped under `--no-network`, and sub-agent turns
+never notify (only the main task does; automation and detached runs
+notify as main tasks). Because the payload carries the prompt and
+result text, project-supplied `webhooks` entries load only in a
+trusted folder, like hooks; entries from `HUKIX_WEBHOOK_URL` and
+`--webhook-url` are yours and always apply. `hukix config validate`
+checks the `webhooks` key without starting a session.
 
 ## Exit codes (one-shot mode)
 
