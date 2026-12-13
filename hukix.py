@@ -132,6 +132,17 @@ TURN_LOOP_DETECTED = "loop_detected"
 # Default fraction of the session token budget at which the user is
 # warned (issue #56); override with token_budget_warn_threshold.
 DEFAULT_TOKEN_BUDGET_WARN_THRESHOLD = 0.8
+# Nested sub-agents (issue #59): depth counts sub-agent levels below
+# the main agent, which runs at depth 0. The default cap of 2 lets a
+# sub-agent (depth 1) spawn its own sub-agent (depth 2) — a
+# three-level delegation counting the main agent — and no deeper.
+# Configure with --max-sub-agent-depth or the max_sub_agent_depth
+# config key: 1 restores the old single level, 0 disables spawning.
+# The hard ceiling keeps a misconfiguration from turning delegation
+# into unbounded recursion; the cap itself is what prevents cycles,
+# since every spawn strictly increases depth.
+DEFAULT_MAX_SUB_AGENT_DEPTH = 2
+MAX_SUB_AGENT_DEPTH_LIMIT = 10
 STOP_REASONS = frozenset({
     TURN_COMPLETED, TURN_STEP_CAP, TURN_PROVIDER_ERROR,
     TURN_INTERRUPTED, TURN_MALFORMED_CALL, TURN_BUDGET_CAP,
@@ -928,7 +939,10 @@ TOOL_SPECS = [
                         "context (same project, same tools). Use it for parallelisable research, "
                         "a large search, or an independent piece of work whose intermediate steps "
                         "would clutter your own context. The sub-agent returns only its final "
-                        "summary. Sub-agents cannot spawn further sub-agents. For several "
+                        "summary. Sub-agents may spawn their own sub-agents up to the "
+                        "configured depth cap (max_sub_agent_depth, default 2 levels "
+                        "below the main agent); at the cap spawn_agent returns a clear "
+                        "depth-cap error instead of recursing. For several "
                         "independent sub-tasks at once, use spawn_agents instead. Pass agent to "
                         "run the task as a named sub-agent: a built-in role (explore and plan "
                         "are read-only, general has full tools) or a definition from "
@@ -960,8 +974,9 @@ TOOL_SPECS = [
                         "the work fans out — check these five modules, review these three files — "
                         "instead of spawning one child at a time. Each child has its own isolated "
                         "context and returns only its final summary; a child that fails reports "
-                        "its error in its own slot without failing the others. Sub-agents cannot "
-                        "spawn further sub-agents. Pass isolation 'worktree' to run each child "
+                        "its error in its own slot without failing the others. Sub-agents may "
+                        "spawn their own sub-agents up to the configured depth cap "
+                        "(max_sub_agent_depth, default 2). Pass isolation 'worktree' to run each child "
                         "in its own temporary git worktree on a scratch branch, so parallel "
                         "children editing the same file cannot corrupt each other; each result "
                         "block carries that child's diff stat and patch (on_complete 'patch', "
@@ -1215,6 +1230,25 @@ def _shell_invocation(ctx, command, windows_shell=True):
     return prefix + [shell, "-c", command], False
 
 
+def _normalize_max_sub_agent_depth(value):
+    """A usable sub-agent depth cap (issue #59) from any source.
+
+    None means the default. Booleans and non-integers fall back to the
+    default rather than crashing a session (config/CLI validation
+    rejects them earlier with a clear message); integers are clamped
+    to [0, MAX_SUB_AGENT_DEPTH_LIMIT], where 0 disables spawning.
+    """
+    if value is None or isinstance(value, bool):
+        return DEFAULT_MAX_SUB_AGENT_DEPTH
+    try:
+        depth = int(value)
+    except (TypeError, ValueError):
+        return DEFAULT_MAX_SUB_AGENT_DEPTH
+    if isinstance(value, float) and value != depth:
+        return DEFAULT_MAX_SUB_AGENT_DEPTH
+    return max(0, min(depth, MAX_SUB_AGENT_DEPTH_LIMIT))
+
+
 class Context:
     def __init__(self, root, auto_yes=False, scanner=None, input_fn=None, print_fn=None,
                  shell_timeout=300, plan_mode=False, allow_shell=None, hooks=None,
@@ -1225,7 +1259,7 @@ class Context:
                  interactive=False, trusted=True, small_model=None,
                  fallback_providers=None,
                  shell_session_idle_timeout=900, pricing=None,
-                 dry_run=False):
+                 dry_run=False, max_sub_agent_depth=None):
         self.root = Path(root).resolve()
         self.auto_yes = auto_yes
         self.scanner = scanner  # explicit path to loophalt.py, or None
@@ -1278,6 +1312,11 @@ class Context:
         # and automation runs). Set by main() around live turns only.
         self.run_report_name = None
         self.depth = depth      # 0 = main agent; sub-agents run at depth+1
+        # Nested sub-agents (issue #59): the deepest depth any
+        # descendant of this session may run at. Children inherit the
+        # same cap, so the whole tree shares one limit.
+        self.max_sub_agent_depth = _normalize_max_sub_agent_depth(
+            max_sub_agent_depth)
         self.provider = provider  # set by agent_turn; spawn_agent needs it
         # Image payload for the next tool message (issue #19):
         # tool_view_image stashes the loaded image here and agent_turn
@@ -1345,6 +1384,13 @@ class Context:
         # usage_input the providers served from a cache, for the
         # per-turn line and session exports.
         self.usage_cached_input = 0
+        # Hierarchical accounting (issue #59): provider steps this
+        # context has made plus every descendant's steps, folded back
+        # by _run_child_agent exactly like token usage and spend, so a
+        # parent's totals always include its whole sub-agent tree.
+        # Parallel children fold back concurrently, hence the lock.
+        self.total_steps = 0
+        self._usage_lock = threading.Lock()
         # Estimated session spend in USD (issue #41): same accumulation
         # as the token usage above, priced by estimate_cost_usd. The
         # --max-budget-usd cap is checked against this total.
@@ -10078,6 +10124,102 @@ def _finish_worktree(root, worktree, on_complete):
     return "\n".join(lines)
 
 
+def _sub_agent_depth_cap(ctx):
+    """The depth cap in force for ctx (issue #59)."""
+    return _normalize_max_sub_agent_depth(
+        getattr(ctx, "max_sub_agent_depth", None))
+
+
+def _depth_cap_error(ctx):
+    """The depth-cap tool error for ctx, or None when it may spawn.
+
+    Depth strictly increases on every spawn, so the cap is also the
+    cycle prevention: a sub-agent that tries to delegate to itself
+    (directly or through a chain) hits this error at the cap instead
+    of recursing forever. The error goes back to the parent as the
+    tool result, so the parent can finish the work itself.
+    """
+    cap = _sub_agent_depth_cap(ctx)
+    if ctx.depth < cap:
+        return None
+    return ("error: cannot spawn sub-agent: depth cap reached "
+            "(this agent is at depth %d, max_sub_agent_depth is %d; "
+            "raise max_sub_agent_depth in .hukix.json or pass "
+            "--max-sub-agent-depth to allow deeper nesting, or do "
+            "this part of the work yourself)" % (ctx.depth, cap))
+
+
+def _effective_agent_def(parent_agent, agent):
+    """The tool restrictions a child actually runs under (issue #59).
+
+    Nesting must never widen what a restricted agent may do: when the
+    parent runs as a named definition (issue #58), its restrictions
+    carry into every descendant — intersected with the child's own
+    definition when it has one, inherited as-is for an ad-hoc child.
+    Without this, a read-only agent could spawn an unrestricted
+    grandchild and write through it.
+    """
+    if parent_agent is None:
+        return agent
+    parent_allowed = parent_agent.get("allowed_tools")
+    parent_disallowed = frozenset(parent_agent.get("disallowed_tools")
+                                  or ())
+    if agent is None:
+        if parent_allowed is None and not parent_disallowed:
+            return None
+        return {"name": parent_agent.get("name"),
+                "description": parent_agent.get("description", ""),
+                "body": "",
+                "allowed_tools": parent_allowed,
+                "disallowed_tools": parent_disallowed,
+                "model": None, "source": "inherited",
+                "invalid_tools": []}
+    allowed = agent.get("allowed_tools")
+    if parent_allowed is not None:
+        allowed = (parent_allowed if allowed is None
+                   else frozenset(allowed) & parent_allowed)
+    merged = dict(agent)
+    merged["allowed_tools"] = allowed
+    merged["disallowed_tools"] = (
+        frozenset(agent.get("disallowed_tools") or ()) | parent_disallowed)
+    return merged
+
+
+def _fold_child_totals(ctx, child):
+    """Fold a finished child's totals into its parent (issue #59).
+
+    Token usage, estimated spend and steps all roll up, and because
+    the child already folded its own descendants into itself, the
+    parent's totals cover the whole tree. Parallel children
+    (spawn_agents) fold back from several threads at once, so the
+    update happens under the parent's lock.
+    """
+    lock = getattr(ctx, "_usage_lock", None)
+    if lock is None:
+        lock = ctx._usage_lock = threading.Lock()
+    with lock:
+        ctx.session_cost_usd = (getattr(ctx, "session_cost_usd", 0.0)
+                                + getattr(child, "session_cost_usd", 0.0))
+        ctx.usage_input = (getattr(ctx, "usage_input", 0)
+                           + getattr(child, "usage_input", 0))
+        ctx.usage_output = (getattr(ctx, "usage_output", 0)
+                            + getattr(child, "usage_output", 0))
+        ctx.usage_cached_input = (
+            getattr(ctx, "usage_cached_input", 0)
+            + getattr(child, "usage_cached_input", 0))
+        ctx.total_steps = (getattr(ctx, "total_steps", 0)
+                           + getattr(child, "total_steps", 0))
+        # Issue #35: the child's estimated cost (and unpriced count)
+        # rolls up too, so the parent's per-turn line prices the
+        # whole sub-agent tree.
+        child_cost = getattr(child, "usage_cost_usd", None)
+        if child_cost is not None:
+            ctx.usage_cost_usd = ((getattr(ctx, "usage_cost_usd", None)
+                                   or 0.0) + child_cost)
+        ctx.usage_unpriced = (getattr(ctx, "usage_unpriced", 0)
+                              + getattr(child, "usage_unpriced", 0))
+
+
 def _run_child_agent(ctx, task, steps, index=None, agent=None,
                      isolation=None, on_complete="patch", model=None):
     """Run one sub-agent turn in a fresh context (own messages, todos and
@@ -10090,6 +10232,13 @@ def _run_child_agent(ctx, task, steps, index=None, agent=None,
     prompt and its tool restrictions are enforced by run_tool via
     ``child.agent`` — a disallowed tool call is refused by the
     dispatcher, not merely discouraged in prose.
+
+    The child runs at ``ctx.depth + 1`` and may itself spawn (issue
+    #59) while that depth is below the session's
+    ``max_sub_agent_depth`` cap; its depth is shown in every log line
+    it produces. Its steps, token usage and spend — including its own
+    descendants', already folded into it — roll up into the parent
+    when it finishes, on failure and interruption too.
 
     When ``isolation`` is "worktree" (issue #62), the child runs in a
     temporary git worktree on a scratch branch instead of the shared
@@ -10111,7 +10260,13 @@ def _run_child_agent(ctx, task, steps, index=None, agent=None,
     # exactly like the parent except for the model id.
     child_provider = _provider_for_model(
         provider, _resolve_small_model(ctx, model))
-    tag = "sub-agent" if index is None else "sub-agent %d" % (index + 1)
+    cap = _sub_agent_depth_cap(ctx)
+    child_depth = ctx.depth + 1
+    # Depth is visible in the logs (issue #59): every line a child
+    # prints is tagged with the depth it runs at, so a nested tree
+    # reads as depth 1, depth 2, ... in the transcript.
+    tag = ("sub-agent depth=%d/%d" % (child_depth, cap) if index is None
+           else "sub-agent %d depth=%d/%d" % (index + 1, child_depth, cap))
 
     def child_print(text):
         ctx.print_fn("  [%s] %s" % (tag, text))
@@ -10125,7 +10280,9 @@ def _run_child_agent(ctx, task, steps, index=None, agent=None,
                     shell_timeout=ctx.shell_timeout, plan_mode=ctx.plan_mode,
                     dry_run=getattr(ctx, "dry_run", False),
                     allow_shell=list(ctx.allow_shell), hooks=dict(ctx.hooks),
-                    depth=ctx.depth + 1, provider=child_provider,
+                    depth=child_depth, provider=child_provider,
+                    max_sub_agent_depth=cap,
+                    max_tool_output_chars=ctx.max_tool_output_chars,
                     require_prior_read=ctx.require_prior_read,
                     shell_env_allowlist=list(ctx.shell_env_allowlist),
                     no_network=ctx.no_network,
@@ -10139,16 +10296,24 @@ def _run_child_agent(ctx, task, steps, index=None, agent=None,
                     interactive=False,
                     # The child already runs on the resolved model, so it
                     # must not re-resolve the parent's small_model (issue
-                    # #12): a grandchild is impossible (depth cap), but
+                    # #12): a grandchild inherits this provider (already
+                    # the small model) unless it names its own model, and
                     # compaction inside the child uses this same provider.
                     small_model=None,
                     # Issue #35: the child prices its spend from the
                     # same table/overrides as the parent.
                     pricing=getattr(ctx, "pricing", None))
     # A named agent (issue #58) is the child's identity: its tool
-    # restrictions are enforced by run_tool on this context. An ad-hoc
-    # child keeps agent None and is unrestricted.
-    child.agent = agent
+    # restrictions are enforced by run_tool on this context. Nesting
+    # never widens them (issue #59): a restricted parent's limits are
+    # merged into the child's, so an ad-hoc grandchild of a read-only
+    # agent is still read-only.
+    child.agent = _effective_agent_def(getattr(ctx, "agent", None), agent)
+    # A nested child can only delegate by name if it can see the same
+    # definitions catalogue as its parent (issue #59); skills likewise.
+    child.agents = getattr(ctx, "agents", None) or {}
+    child.skills = getattr(ctx, "skills", None) or {}
+    child.session_name = getattr(ctx, "session_name", None)
     # Issue #137: children inherit the parent's --system-prompt /
     # --append-system-prompt overrides. Without overrides the child keeps
     # the built-in prompt, so default behaviour is unchanged.
@@ -10160,17 +10325,31 @@ def _run_child_agent(ctx, task, steps, index=None, agent=None,
     system = (base + "\n\nYou are a SUB-AGENT handling one delegated "
               "sub-task. Work only on that sub-task, use tools as needed, and "
               "finish with a concise summary of what you found or did — that "
-              "summary is all the main agent will see.")
+              "summary is all the agent that spawned you will see.")
+    if child_depth < cap:
+        system += ("\n\nYou run at sub-agent depth %d of at most %d. You "
+                   "may delegate a self-contained part of your sub-task "
+                   "with spawn_agent / spawn_agents; the child's steps "
+                   "and tokens count against your budgets."
+                   % (child_depth, cap))
+    else:
+        system += ("\n\nYou run at sub-agent depth %d, the configured "
+                   "maximum (max_sub_agent_depth=%d), so you cannot "
+                   "spawn further sub-agents — spawn_agent would return "
+                   "a depth-cap error. Do the work yourself."
+                   % (child_depth, cap))
     if agent is not None:
         system += ("\n\nYou are running as the named sub-agent %r: %s\n%s"
                    % (agent.get("name"),
                       agent.get("description") or "(no description)",
                       agent.get("body") or ""))
-        allowed = agent.get("allowed_tools")
-        if allowed is not None:
-            system += ("\n\nYou may only use these tools: %s. Any other "
-                       "tool call will be refused by the dispatcher."
-                       % ", ".join(sorted(allowed)))
+    allowed = (child.agent or {}).get("allowed_tools")
+    if allowed is not None:
+        # The effective list, after any restriction inherited from a
+        # named parent agent was merged in (issue #59).
+        system += ("\n\nYou may only use these tools: %s. Any other "
+                   "tool call will be refused by the dispatcher."
+                   % ", ".join(sorted(allowed)))
     child_messages = []
     # Issue #41: a child shares the parent's spending cap. It gets the
     # budget that is left, and whatever it spends counts against the
@@ -10190,6 +10369,8 @@ def _run_child_agent(ctx, task, steps, index=None, agent=None,
             0, parent_token_budget
             - (getattr(ctx, "usage_input", 0)
                + getattr(ctx, "usage_output", 0)))
+    ctx.print_fn("  [%s] starting: %s"
+                 % (tag, " ".join(str(task).split())[:120]))
     try:
         try:
             final = agent_turn(
@@ -10201,13 +10382,17 @@ def _run_child_agent(ctx, task, steps, index=None, agent=None,
                     ctx, "token_budget_warn_threshold",
                     DEFAULT_TOKEN_BUDGET_WARN_THRESHOLD))
         finally:
-            ctx.session_cost_usd = (getattr(ctx, "session_cost_usd", 0.0)
-                                    + getattr(child, "session_cost_usd", 0.0))
-            # Issue #35: the child's spend (tokens, cached share and
-            # estimated cost) rolls into the parent's session totals
-            # — including when the child's turn raised partway, so
-            # tokens already spent are never silently dropped.
-            ctx.absorb_usage(child)
+            # Hierarchical accounting (issue #59): the child's steps,
+            # tokens and spend (cached input and estimated cost,
+            # issue #35) — its descendants included — count against
+            # the parent, even when the child failed.
+            _fold_child_totals(ctx, child)
+            ctx.print_fn(
+                "  [%s] finished: %d step(s), %d token(s) including "
+                "descendants"
+                % (tag, getattr(child, "total_steps", 0),
+                   getattr(child, "usage_input", 0)
+                   + getattr(child, "usage_output", 0)))
             # A child's background tasks die with the child, not with the
             # parent session (issue #17).
             finish_background_tasks(child)
@@ -10235,8 +10420,13 @@ def tool_spawn_agent(ctx, task, max_steps=20, agent=None,
                      isolation=None, on_complete="patch", model=None):
     """Delegate a sub-task to a fresh sub-agent (own context, same project).
 
-    Depth is capped at 1: a sub-agent cannot spawn its own sub-agents.
-    The child inherits the parent's locks (plan mode, shell allowlist,
+    Nesting is capped by max_sub_agent_depth (issue #59, default 2
+    levels below the main agent): a sub-agent below the cap may spawn
+    its own sub-agents, and at the cap this returns a clear depth-cap
+    error to the parent instead of recursing. The child's steps,
+    tokens and spend — descendants included — count against the
+    parent's budgets. The child inherits the parent's locks (plan
+    mode, shell allowlist,
     approval mode) and gets its own checkpoint stack. Only its final
     summary comes back — the intermediate steps stay out of the parent's
     context, which is the point.
@@ -10257,8 +10447,9 @@ def tool_spawn_agent(ctx, task, max_steps=20, agent=None,
     or are reported and discarded (``on_complete="discard"``), and the
     worktree is removed on success, failure and interruption.
     """
-    if ctx.depth >= 1:
-        return "error: sub-agents cannot spawn sub-agents (depth cap reached)"
+    cap_error = _depth_cap_error(ctx)
+    if cap_error is not None:
+        return cap_error
     provider = ctx.provider
     if provider is None:
         return "error: no provider is attached to this session"
@@ -10291,7 +10482,8 @@ def tool_spawn_agents(ctx, tasks, max_concurrent=3, max_steps=20,
 
     Each child gets its own isolated context (own messages, todos and
     checkpoint stack), exactly like spawn_agent, and the same depth cap
-    applies. A child whose turn raises reports its error in its own
+    applies (issue #59): children below the cap may nest further, and
+    every descendant's steps and tokens roll up into this session. A child whose turn raises reports its error in its own
     slot — the other children still run and their results still come
     back. Use this for parallelisable work (check these five modules,
     review these three files); use spawn_agent for a single sub-task.
@@ -10307,8 +10499,9 @@ def tool_spawn_agents(ctx, tasks, max_concurrent=3, max_steps=20,
     "discard"``), and every worktree is removed on success, failure
     and interruption.
     """
-    if ctx.depth >= 1:
-        return "error: sub-agents cannot spawn sub-agents (depth cap reached)"
+    cap_error = _depth_cap_error(ctx)
+    if cap_error is not None:
+        return cap_error
     provider = ctx.provider
     if provider is None:
         return "error: no provider is attached to this session"
@@ -15501,6 +15694,13 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
     a failure the model quietly retries or leaves behind is still
     visible. The entries ({"tool", "message", "resolved"}) are kept
     live on ``ctx.last_turn_mistakes`` for callers and tests.
+
+    Accounting is hierarchical (issue #59): the steps, usage and cost
+    reported for this turn include every sub-agent spawned during it
+    (and their descendants, folded back level by level), and
+    ``max_steps`` caps that combined total — a turn whose children
+    spent the step budget stops with "step_cap" instead of making
+    another provider call of its own.
     """
     ctx.provider = provider
     ctx.max_budget_usd = max_budget_usd
@@ -15531,6 +15731,39 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
                   getattr(ctx, "usage_unpriced", 0))
     steps_used = 0
     warned_token_budget = False
+    # Hierarchical accounting (issue #59): snapshot the cumulative
+    # totals at turn start; this turn's figures are the delta, which
+    # automatically includes descendants folded back during the turn.
+    _start_usage_in = getattr(ctx, "usage_input", 0)
+    _start_usage_out = getattr(ctx, "usage_output", 0)
+    _start_usage_cached = getattr(ctx, "usage_cached_input", 0)
+    _start_cost_usd = getattr(ctx, "session_cost_usd", 0.0)
+    _start_total_steps = getattr(ctx, "total_steps", 0)
+
+    def _turn_steps():
+        return getattr(ctx, "total_steps", 0) - _start_total_steps
+
+    def _turn_usage():
+        # Hierarchical turn usage dict (issues #59 + #28): own calls
+        # plus descendants folded back, cached share included when
+        # any provider reported it.
+        usage = {"input": getattr(ctx, "usage_input", 0) - _start_usage_in,
+                 "output": getattr(ctx, "usage_output", 0)
+                 - _start_usage_out}
+        cached = (getattr(ctx, "usage_cached_input", 0)
+                  - _start_usage_cached)
+        if cached:
+            usage["cached_input"] = cached
+        return usage
+
+    def _turn_cost():
+        return getattr(ctx, "session_cost_usd", 0.0) - _start_cost_usd
+
+    def _sync_stats():
+        if stats is not None:
+            stats["steps"] = _turn_steps()
+            stats["usage"] = _turn_usage()
+            stats["cost_usd"] = round(_turn_cost(), 4)
 
     def _cumulative_tokens():
         return (getattr(ctx, "usage_input", 0)
@@ -15595,28 +15828,25 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
             ctx.print_fn("(mistakes this turn: %d fixed)"
                          % len(turn_mistakes))
 
-    def _turn_usage():
-        """This turn's usage totals, cached share included (issue #28)."""
-        usage = {"input": usage_in, "output": usage_out}
-        if usage_cached:
-            usage["cached_input"] = usage_cached
-        return usage
 
     def _record(stop_reason, text=""):
-        """Record the structured result (issue #57) on ctx and stats."""
-        proof = f"proof: stop_reason={stop_reason}, steps={steps_used}"
+        """Record the structured result (issue #57) on ctx and stats.
+
+        Steps/usage/cost are the hierarchical turn totals (issue
+        #59): this agent's own provider calls plus every descendant
+        spawned during the turn.
+        """
+        proof = f"proof: stop_reason={stop_reason}, steps={_turn_steps()}"
         result = TurnResult(text, stop_reason=stop_reason,
-                            steps=steps_used,
+                            steps=_turn_steps(),
                             usage=_turn_usage(),
-                            cost_usd=round(turn_cost_usd, 4),
+                            cost_usd=round(_turn_cost(), 4),
                             proof_receipt=proof)
         ctx.last_turn_outcome = stop_reason
         ctx.last_turn_result = result
         if stats is not None:
             stats["stop_reason"] = stop_reason
-            stats["steps"] = steps_used
-            stats["usage"] = _turn_usage()
-            stats["cost_usd"] = round(turn_cost_usd, 4)
+            _sync_stats()
         return result
 
     try:
@@ -15652,6 +15882,16 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
                           "provider": getattr(provider, "name", None),
                           "model": getattr(provider, "model", None)})
         for step in range(max_steps):
+            # Issue #59: max_steps caps the hierarchical total. If
+            # sub-agents spawned earlier in this turn already spent
+            # the step budget, stop here instead of making another
+            # provider call of our own. (On the first iteration the
+            # delta is 0, so this never blocks a fresh turn.)
+            if _turn_steps() >= max_steps:
+                ctx.last_turn_outcome = TURN_STEP_CAP
+                ctx.print_fn("(stopped after %d steps including "
+                             "sub-agents)" % _turn_steps())
+                break
             # Issue #41: stop before another provider call when the cap is
             # already reached (e.g. a resumed session) — no call is made.
             if (max_budget_usd is not None
@@ -15696,8 +15936,8 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
                     # The compaction summariser call is auxiliary and
                     # is not a turn step.
                     steps_used += 1
-                    if stats is not None:
-                        stats["steps"] = steps_used
+                    ctx.total_steps = getattr(ctx, "total_steps", 0) + 1
+                    _sync_stats()
                     try:
                         resp = chat_stream(system or SYSTEM_PROMPT, messages, _on_text)
                         if streamed["shown"]:
@@ -15712,8 +15952,8 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
                         resp = None  # nothing shown yet — fall back to a plain call
                 if resp is None:
                     steps_used += 1
-                    if stats is not None:
-                        stats["steps"] = steps_used
+                    ctx.total_steps = getattr(ctx, "total_steps", 0) + 1
+                    _sync_stats()
                     resp = provider.chat(system or SYSTEM_PROMPT, messages)
             except ProviderError as e:
                 if (e.kind == "context-overflow" and not overflow_retried
@@ -15755,10 +15995,12 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
             usage_in += u.get("input", 0)
             usage_out += u.get("output", 0)
             usage_cached += u.get("cached_input", 0)
+            # note_usage (issue #35) accumulates the session counters
+            # and prices the reply; _sync_stats (issue #59) then
+            # publishes the hierarchical turn totals.
             ctx.note_usage(getattr(provider, "name", None),
                            getattr(provider, "model", None), u)
-            if stats is not None:
-                stats["usage"] = _turn_usage()
+            _sync_stats()
             # Issue #41: price this call against the spending cap. The
             # warning fires here; the stop itself happens at the end of
             # the step (below), so the tool calls in the response that
@@ -15772,8 +16014,7 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
             turn_cost_usd += call_cost
             ctx.session_cost_usd = (getattr(ctx, "session_cost_usd", 0.0)
                                     + call_cost)
-            if stats is not None:
-                stats["cost_usd"] = round(turn_cost_usd, 4)
+            _sync_stats()
             if (max_budget_usd is not None and not warned_80
                     and ctx.session_cost_usd >= 0.8 * max_budget_usd
                     and ctx.session_cost_usd < max_budget_usd):
@@ -15878,6 +16119,7 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
                 if image is not None and tc["name"] == "view_image":
                     tool_msg["image"] = image
                 messages.append(tool_msg)
+            _sync_stats()  # descendants folded their totals in (#59)
             # Issue #80: keep the provisional run report current as the
             # turn progresses (a kill the process cannot observe still
             # leaves the last known state behind).
@@ -15933,7 +16175,8 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
         if (turn_delta["input"] or turn_delta["output"]
                 or session_token_budget is not None):
             # Issue #35: tokens and estimated cost side by side,
-            # covering compaction and sub-agent spend in the turn.
+            # covering compaction and sub-agent spend in the turn
+            # (descendants folded in, issue #59).
             line = _turn_usage_line(ctx, turn_start)[:-1]
             if session_token_budget is not None:
                 # Issue #56: surface budget pressure in the
@@ -15948,7 +16191,8 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
         if max_budget_usd is not None:
             ctx.print_fn("[estimated spend: $%.4f this turn / $%.4f this "
                          "session — cap $%.2f]"
-                         % (turn_cost_usd, ctx.session_cost_usd, max_budget_usd))
+                         % (_turn_cost(), ctx.session_cost_usd,
+                            max_budget_usd))
         # Lifecycle hook (issue #71): the turn is over — completed, step
         # cap, or malformed-call stop. Provider errors raise out of here
         # before this point, so Stop fires only for a finished turn.
@@ -15975,7 +16219,7 @@ CONFIG_KEYS = {"provider", "model", "small_model", "max_steps", "shell_timeout",
                "max_tool_output_chars", "shell_env_allowlist", "no_network",
                "max_budget_usd", "session_token_budget",
                "token_budget_warn_threshold", "fallback_models", "pricing",
-               "text_tool_calls"}
+               "text_tool_calls", "max_sub_agent_depth"}
 
 MEMORY_FILES = ("HUKIX.md", "AGENTS.md", "CLAUDE.md")
 
@@ -20147,6 +20391,15 @@ def validate_config_data(data, path=".hukix.json"):
                 or not 0 < value < 1):
             error("token_budget_warn_threshold",
                   "a number greater than 0 and less than 1", value)
+    if "max_sub_agent_depth" in data:
+        # Nested sub-agents (issue #59): 0 disables spawning, the
+        # default is DEFAULT_MAX_SUB_AGENT_DEPTH.
+        value = data["max_sub_agent_depth"]
+        if (isinstance(value, bool) or not isinstance(value, int)
+                or not 0 <= value <= MAX_SUB_AGENT_DEPTH_LIMIT):
+            error("max_sub_agent_depth",
+                  "an integer between 0 and %d"
+                  % MAX_SUB_AGENT_DEPTH_LIMIT, value)
     if "auto_yes" in data and not isinstance(data["auto_yes"], bool):
         error("auto_yes", "a boolean", data["auto_yes"])
     if ("require_prior_read" in data
@@ -22368,6 +22621,11 @@ def _build_main_parser():
     ap.add_argument("--disallowed-tools", default=None, metavar="NAMES",
                     help="comma-separated tool names to remove from the full set (MCP tools by full name, e.g. mcp__docs__search)")
     ap.add_argument("--max-steps", type=int, default=None, help="max model/tool steps per turn (default 40)")
+    ap.add_argument("--max-sub-agent-depth", type=int, default=None, metavar="N",
+                    help="how deep sub-agents may nest below the main agent "
+                         "(default 2: a sub-agent may spawn its own sub-agent; "
+                         "1 = single level, 0 = no spawning); same effect as "
+                         "max_sub_agent_depth in .hukix.json")
     ap.add_argument("--max-budget-usd", type=float, default=None, metavar="USD",
                     help="hard spending cap in USD for the session: the run stops cleanly with outcome budget_cap (exit 3) when estimated spend reaches it; same effect as max_budget_usd in .hukix.json")
     ap.add_argument("--session-token-budget", type=int, default=None, metavar="N",
@@ -22998,6 +23256,8 @@ def execute_detached_run(ctx, provider, record):
         if hasattr(ctx, "_base_hooks"):
             del ctx._base_hooks
         apply_plugin_hooks(ctx)
+        ctx.max_sub_agent_depth = _normalize_max_sub_agent_depth(
+            cfg.get("max_sub_agent_depth"))
         system = build_system_prompt(ctx)
         mcp_servers = connect_mcp_servers(
             cfg, no_network=ctx.no_network,
@@ -23325,7 +23585,9 @@ def main(argv=None):
             except ToolError as e:
                 print("error: %s" % e, file=sys.stderr)
                 return 2
-            ctx = Context(run_ns.cwd, print_fn=lambda *a: None)
+            ctx = Context(run_ns.cwd, print_fn=lambda *a: None,
+                          max_sub_agent_depth=cfg.get(
+                              "max_sub_agent_depth"))
             try:
                 record = start_detached_run(
                     ctx, " ".join(run_ns.task),
@@ -23419,6 +23681,13 @@ def main(argv=None):
                   file=sys.stderr)
         return 2
 
+    if (ns.max_sub_agent_depth is not None
+            and not 0 <= ns.max_sub_agent_depth
+            <= MAX_SUB_AGENT_DEPTH_LIMIT):
+        print("error: --max-sub-agent-depth must be an integer "
+              "between 0 and %d" % MAX_SUB_AGENT_DEPTH_LIMIT,
+              file=sys.stderr)
+        return 2
     bad_env_names = [name for name in ns.allow_shell_env
                      if not _ENV_NAME_RE.match(name)]
     if bad_env_names:
@@ -23486,6 +23755,12 @@ def main(argv=None):
                   # model does that work too.
                   small_model=(ns.small_model or _small_model_env()
                                or cfg.get("small_model")),
+                  # Nested sub-agents (issue #59):
+                  # --max-sub-agent-depth beats the config key.
+                  max_sub_agent_depth=(
+                      ns.max_sub_agent_depth
+                      if ns.max_sub_agent_depth is not None
+                      else cfg.get("max_sub_agent_depth")),
                   # ask_user (issue #21) may prompt only in the REPL:
                   # a one-shot prompt, --review, --automate,
                   # --run-automations and --rewind are headless, so
