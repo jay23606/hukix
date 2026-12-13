@@ -47,6 +47,7 @@ Scanner: https://github.com/loophalt/loophalt
 """
 
 import argparse
+import ast
 import base64
 import codecs
 import copy
@@ -542,6 +543,28 @@ TOOL_SPECS = [
                         "runs nothing. Use it before running an unfamiliar project."),
         "properties": {
             "path": {"type": "string", "description": "Directory relative to the project root (default: the root)"},
+        },
+        "required": [],
+    },
+    {
+        "name": "code_diet",
+        "description": ("Find dead-code candidates in Python files with the proof a "
+                        "safe deletion needs, without deleting anything: unused imports, "
+                        "top-level functions/classes/variables with zero references in the "
+                        "scanned files, and unreachable statements after return/raise/break/"
+                        "continue. Every candidate carries its location and reference count "
+                        "over the files scanned (name loads, attribute uses, exact string "
+                        "literals and cross-file imports all count as references, so dynamic "
+                        "dispatch suppresses a candidate instead of risking a false hit); "
+                        "decorated definitions, main, test_* functions, TestCase "
+                        "subclasses and dunder names are never flagged, and __init__.py "
+                        "imports are treated as re-exports. "
+                        "Read-only: to remove a candidate safely, re-check it outside the "
+                        "scan, delete one at a time, run the project tests/build, then "
+                        "re-run code_diet to prove it is gone."),
+        "properties": {
+            "path": {"type": "string", "description": "Directory relative to the project root (default: the root)"},
+            "pattern": {"type": "string", "description": "Glob pattern matched against project-relative paths, e.g. src/**/*.py"},
         },
         "required": [],
     },
@@ -4708,6 +4731,281 @@ def tool_setup_manual(ctx, path=".", os_name=None):
     return "\n".join(lines)
 
 
+# code_diet (issue #372): dead-code candidates with deletion proof.
+# Read-only by design -- it never removes anything. A candidate is only
+# reported when the proof is strong: zero references across every
+# scanned file, where name loads, attribute uses, exact string literals
+# and cross-file imports all count as references (dynamic dispatch and
+# getattr-style lookup therefore suppress a candidate instead of
+# risking a false deletion), decorated definitions are never flagged
+# because a framework may call them, and __init__.py imports are
+# treated as a re-export surface. Deletion stays with edit_file /
+# delete_file (checkpointed, so /undo restores), and the safe-removal
+# proof is the project tests plus a clean re-scan.
+_CODE_DIET_MAX_FINDINGS = 200
+_CODE_DIET_SKIP_DIRS = _SKIP_DIRS | {".hukix"}
+_CODE_DIET_TERMINATORS = (ast.Return, ast.Raise, ast.Break, ast.Continue)
+
+
+def _code_diet_file_refs(tree):
+    """Reference evidence collected from one parsed file.
+
+    loads: (name, lineno) for every Name load; attrs: (attr, lineno)
+    for every attribute use (``mod.helper`` proves ``helper`` live);
+    strings: every exact string literal (``getattr(x, "helper")`` and
+    ``__all__`` entries prove a name live); imports: (bound, original,
+    lineno) per import alias.
+    """
+    loads, attrs, strings, imports = [], [], set(), []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            loads.append((node.id, node.lineno))
+        elif isinstance(node, ast.Attribute):
+            attrs.append((node.attr, node.lineno))
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            strings.add(node.value)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                bound = alias.asname or alias.name.split(".")[0]
+                imports.append((bound, alias.name.split(".")[-1],
+                                node.lineno))
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                imports.append((alias.asname or alias.name, alias.name,
+                                node.lineno))
+    return {"loads": loads, "attrs": attrs, "strings": strings,
+            "imports": imports}
+
+
+def _code_diet_ref_count(name, def_rel, start, end, scanned):
+    """References to `name` outside its own definition span.
+
+    A recursive use inside the definition itself does not count, so a
+    self-recursive helper nobody calls is still a candidate; every
+    other form of reference (loads, attributes, string literals,
+    imports from other files) counts in the candidate's favour.
+    """
+    count = 0
+    for rel, refs in scanned.items():
+        for ref_name, lineno in refs["loads"] + refs["attrs"]:
+            if ref_name != name:
+                continue
+            if rel == def_rel and start <= lineno <= end:
+                continue
+            count += 1
+        if name in refs["strings"]:
+            count += 1
+        if rel != def_rel:
+            for bound, original, _lineno in refs["imports"]:
+                if bound == name or original == name:
+                    count += 1
+    return count
+
+
+def _code_diet_unreachable(tree, rel):
+    """(rel, first_dead_line, terminator, terminator_line, n_dead)."""
+    found = []
+    for node in ast.walk(tree):
+        for field in ("body", "orelse", "finalbody"):
+            stmts = getattr(node, field, None)
+            if not isinstance(stmts, list) or len(stmts) < 2:
+                continue
+            for i, stmt in enumerate(stmts[:-1]):
+                if isinstance(stmt, _CODE_DIET_TERMINATORS):
+                    dead = stmts[i + 1:]
+                    found.append((rel, dead[0].lineno,
+                                  type(stmt).__name__.lower(), stmt.lineno,
+                                  len(dead)))
+                    break
+    return found
+
+
+def _code_diet_target_names(target):
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, (ast.Tuple, ast.List)):
+        names = []
+        for elt in target.elts:
+            names.extend(_code_diet_target_names(elt))
+        return names
+    if isinstance(target, ast.Starred):
+        return _code_diet_target_names(target.value)
+    return []
+
+
+def tool_code_diet(ctx, path=".", pattern=None):
+    """Report dead-code candidates with reference-count proof (#372).
+
+    Scans Python files under `path` (``ast`` only, no execution):
+    unused imports, top-level definitions/variables with zero
+    references, and unreachable statements. Deletes nothing; the
+    report ends with the safe-removal protocol (re-check, delete one
+    at a time, run tests, re-scan) that proves a removal afterwards.
+    """
+    base = _resolve(ctx, path)
+    if not base.is_dir():
+        raise ToolError("not a directory: %s" % path)
+    rules = _gitignore_rules(ctx.root)
+    base_rel = base.relative_to(ctx.root).as_posix()
+    pattern_rx = (re.compile("^" + _glob_to_regex(pattern) + "$")
+                  if pattern else None)
+    files = []
+    for dirpath, dirnames, filenames in os.walk(base):
+        rel_dir = Path(dirpath).relative_to(ctx.root)
+        keep = []
+        for d in sorted(dirnames):
+            if d in _CODE_DIET_SKIP_DIRS:
+                continue
+            rel = (rel_dir / d).as_posix() if str(rel_dir) != "." else d
+            if _is_ignored(rel, True, rules):
+                continue
+            keep.append(d)
+        dirnames[:] = keep
+        for fn in sorted(filenames):
+            if not fn.endswith(".py"):
+                continue
+            f = Path(dirpath) / fn
+            if not _within_root(ctx.root, f.resolve()):
+                continue
+            rel = (rel_dir / fn).as_posix() if str(rel_dir) != "." else fn
+            if _is_ignored(rel, False, rules):
+                continue
+            if pattern_rx and not _glob_match(pattern_rx, rel, base_rel):
+                continue
+            files.append(rel)
+    files.sort()
+
+    scanned, trees, parse_errors = {}, {}, []
+    for rel in files:
+        text = (ctx.root / rel).read_text(encoding="utf-8",
+                                           errors="replace")
+        try:
+            tree = ast.parse(text, filename=rel)
+        except SyntaxError as e:
+            parse_errors.append("%s:%s (%s)" % (rel, e.lineno or "?",
+                                                e.msg))
+            continue
+        trees[rel] = tree
+        scanned[rel] = _code_diet_file_refs(tree)
+    n_files = len(trees)
+
+    unused_imports, unused_defs, unreachable = [], [], []
+    for rel in sorted(trees):
+        tree, refs = trees[rel], scanned[rel]
+        short = rel.rsplit("/", 1)[-1]
+        # Unused imports: bound name never loaded (and never named as
+        # a string, e.g. in __all__) in its own file. __init__.py is
+        # a re-export surface, so its imports are never flagged.
+        if short != "__init__.py":
+            used_names = {name for name, _ln in refs["loads"]}
+            used_names |= refs["strings"]
+            for bound, _original, lineno in refs["imports"]:
+                if bound not in used_names:
+                    unused_imports.append((rel, lineno, bound))
+        # Unused top-level definitions and variables.
+        for node in tree.body:
+            candidates = []
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if node.decorator_list:
+                    continue
+                candidates.append(("function", node.name))
+            elif isinstance(node, ast.ClassDef):
+                if node.decorator_list:
+                    continue
+                # unittest discovers TestCase subclasses by base class,
+                # never by reference -- they are entry points, not dead.
+                if any((isinstance(b, ast.Name)
+                        and b.id.endswith("TestCase")) or
+                       (isinstance(b, ast.Attribute)
+                        and b.attr.endswith("TestCase"))
+                       for b in node.bases):
+                    continue
+                candidates.append(("class", node.name))
+            elif isinstance(node, ast.Assign):
+                candidates.extend(("variable", n)
+                                  for n in _code_diet_target_names(
+                                      node.targets[0])
+                                  if len(node.targets) == 1)
+            elif isinstance(node, ast.AnnAssign):
+                candidates.extend(("variable", n)
+                                  for n in _code_diet_target_names(
+                                      node.target))
+            else:
+                continue
+            for kind, name in candidates:
+                if name == "main" or name.startswith("test_"):
+                    continue
+                if kind == "class" and name.startswith("Test"):
+                    continue
+                if name.startswith("__") and name.endswith("__"):
+                    continue
+                refs_count = _code_diet_ref_count(
+                    name, rel, node.lineno, node.end_lineno or node.lineno,
+                    scanned)
+                if refs_count == 0:
+                    unused_defs.append((rel, node.lineno, kind, name))
+        unreachable.extend(_code_diet_unreachable(tree, rel))
+
+    total = len(unused_imports) + len(unused_defs) + len(unreachable)
+    lines = [
+        "Code diet scan for %s: %d Python file(s) scanned, "
+        "%d parse failure(s)" % (path or ".", n_files, len(parse_errors)),
+    ]
+    if parse_errors:
+        lines.append("Unparsed (proof is incomplete for names only "
+                     "referenced there):")
+        lines.extend("  - %s" % e for e in parse_errors)
+    if total == 0:
+        lines.append("")
+        lines.append("No dead-code candidates found in the scanned files.")
+    else:
+        shown = 0
+
+        def _section(title, rows):
+            nonlocal shown
+            lines.append("")
+            lines.append("%s (%d):" % (title, len(rows)))
+            for row in rows:
+                if shown >= _CODE_DIET_MAX_FINDINGS:
+                    break
+                shown += 1
+                lines.append(row)
+
+        _section("Unused imports", [
+            "- %s:%d %s (proof: 0 references in %s across %d scanned "
+            "file(s))" % (rel, lineno, bound, rel, n_files)
+            for rel, lineno, bound in sorted(unused_imports)])
+        _section("Unused top-level definitions", [
+            "- %s:%d %s %s (proof: 0 references across %d scanned "
+            "file(s))" % (rel, lineno, kind, name, n_files)
+            for rel, lineno, kind, name in sorted(unused_defs)])
+        _section("Unreachable code", [
+            "- %s:%d %d unreachable statement(s) after %s at line %d "
+            "(proof: statement list scan)" % (rel, line, count, term,
+                                              term_line)
+            for rel, line, term, term_line, count in sorted(unreachable)])
+        if total > _CODE_DIET_MAX_FINDINGS:
+            lines.append("")
+            lines.append("Note: %d candidate(s) omitted (cap %d); pass "
+                         "a narrower path or pattern for the rest."
+                         % (total - _CODE_DIET_MAX_FINDINGS,
+                            _CODE_DIET_MAX_FINDINGS))
+    lines.append("")
+    lines.append(
+        "Read-only: nothing was deleted. Safe removal proof: re-check "
+        "each candidate outside this scan (dynamic dispatch, entry "
+        "points, external users), delete one candidate at a time with "
+        "edit_file/delete_file (checkpointed, so /undo restores), run "
+        "the project's tests/build, then re-run code_diet and confirm "
+        "the candidate is gone. Scope: top-level definitions only; "
+        "decorated definitions, main, test_* functions, TestCase "
+        "subclasses and dunder names are never flagged, __init__.py "
+        "imports count as re-exports, and "
+        "any string-literal or attribute use counts as a reference.")
+    return _truncate("\n".join(lines))
+
 
 def tool_repo_diagram(ctx, path=".", max_components=34):
     """Draw a Mermaid architecture diagram from the repo's import graph.
@@ -4852,9 +5150,6 @@ _WIKI_MANIFEST_FILES = ("pyproject.toml", "package.json",
 _WIKI_ENTRY_NAMES = {"main.py", "cli.py", "app.py", "run.py",
                      "__main__.py", "index.js", "index.ts", "main.go",
                      "main.rs"}
-_WIKI_TEXT_SUFFIXES = (".py", ".js", ".ts", ".jsx", ".tsx", ".go", ".rs",
-                       ".rb", ".java", ".md", ".txt", ".toml", ".json",
-                       ".yaml", ".yml", ".sh", ".html", ".css")
 
 
 def _wiki_head(root):
@@ -9780,6 +10075,7 @@ TOOL_FUNCS = {
     "repo_wiki": tool_repo_wiki,
     "repo_style": tool_repo_style,
     "setup_manual": tool_setup_manual,
+    "code_diet": tool_code_diet,
     "grep": tool_grep,
     "search_code": tool_search_code,
     "lsp": tool_lsp,
@@ -9823,7 +10119,7 @@ WRITE_TOOLS = {"write_file", "edit_file", "delete_file", "move_file", "remember"
 # a selftest pins READ_ONLY_TOOLS and WRITE_TOOLS disjoint.
 READ_ONLY_TOOLS = frozenset({
     "read_file", "read_many_files", "view_image", "read_pdf", "list_files",
-    "repo_digest", "repo_diagram", "ownership_map", "setup_manual", "grep",
+    "repo_digest", "repo_diagram", "ownership_map", "setup_manual", "code_diet", "grep",
     "search_code", "lsp", "task_output", "read_url", "web_search", "site_info",
     "site_check", "loophalt_scan", "use_skill", "list_automations",
     "git_info",
@@ -13843,7 +14139,6 @@ def _estimate_tokens(messages):
 DEFAULT_CONTEXT_BUDGET = 150000
 # Local models (e.g. qwen2.5-coder's 32k window) get a smaller budget;
 # leave headroom for the model's reply. HUKIX_CONTEXT_BUDGET raises it.
-OLLAMA_CONTEXT_BUDGET = LOCAL_CONTEXT_BUDGET
 
 
 def _context_budget(provider=None):
@@ -20529,7 +20824,6 @@ def _build_main_parser():
 # both `hukix` and `hukix`, the two names this tool is invoked by.
 # The flag lists are derived from the live parsers, so a flag added in
 # code shows up in the scripts without a second edit.
-_COMPLETION_SHELLS = ("bash", "zsh", "fish")
 _PATH_FLAGS = ("--cwd", "--output", "--scanner", "--debug-file",
                "--system-prompt-file", "--append-system-prompt-file")
 
@@ -20913,8 +21207,6 @@ def print_completions(shell):
 # --------------------------------------------------------------------------
 
 _RUN_ID_RE = re.compile(r"^run-\d{8}-\d{6}-[0-9a-f]{4}$")
-RUN_STATUSES = ("running", "completed", "stopped", "error", "step_cap",
-                "interrupted")
 
 
 def _runs_dir(ctx):
