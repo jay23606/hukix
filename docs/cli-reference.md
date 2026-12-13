@@ -185,6 +185,7 @@ session itself.
 | `/undo-task` | Revert every file change from the last task in one command (creations removed, edits/deletes restored, moves moved back). The conversation is kept, unlike `/rewind`; repeat to step back one more task. |
 | `/diff` | Show everything this session has changed (unified diff per file, with added/removed line counts). |
 | `/commit [hint]` | Draft a conventional commit message from the session diff (small model when configured), show it, and — only after confirmation — stage and commit just the session-changed files. Unrelated dirty files are listed and never included. |
+| `/translate <file> <python\|javascript\|rust> [--write]` | Translate a Python, JavaScript or Rust file to another of those languages with the same intent (small model when configured) and print the result. With `--write`, save it as the sibling file with the target extension; an existing file is never overwritten. |
 | `/copy [code]` | Copy the last assistant response (plain text) to the clipboard using the OSC 52 terminal escape, which also works over SSH. With `code`, copy the last fenced code block instead; if there is none, print a message and copy nothing. Your terminal must allow OSC 52 clipboard writes. |
 | `/rewind [id]` | List conversation checkpoints, or rewind messages and files to one. |
 | `/compact [focus]` | Summarise old context into a short summary plus a structured state block (task, files read/changed, decisions, errors, todos) merged from live agent state. |
