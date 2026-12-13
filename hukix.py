@@ -40,6 +40,7 @@ Usage:
   hukix --output-format stream-json "..."  # one-shot; NDJSON events as they happen
   hukix skills install <git-url>   # install a skill pack (list / update / remove manage it)
   hukix wiki [build|ask|status]   # generate the repo wiki under .hukix/wiki/ (overview + module pages)
+  hukix diary [list|add|weekly]   # error diary: list it, record an error, or run the weekly review
 
 Part of the Loophalt family: https://github.com/loophalt
 Scanner: https://github.com/loophalt/loophalt
@@ -55,6 +56,7 @@ import hashlib
 import io
 import ipaddress
 import json
+import keyword
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -79,6 +81,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
+import zlib
 from pathlib import Path
 
 try:
@@ -234,6 +237,9 @@ IMAGE_MEDIA_TYPES = {
     ".webp": "image/webp",
 }
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
+MAX_PDF_BYTES = 20 * 1024 * 1024  # refuse larger files instead of parsing them
+MAX_PDF_PAGES = 50  # pages returned by one read_pdf call
+MAX_PDF_STREAM_BYTES = 50 * 1024 * 1024  # cap on one decompressed stream
 MAX_IMAGE_DIMENSION = 1568
 RETRY_MAX_DELAY = 120.0  # seconds; no single retry wait exceeds this
 PROVIDER_CALL_BUDGET = 600.0  # seconds; overall cap on one non-streaming provider call
@@ -345,6 +351,21 @@ TOOL_SPECS = [
         "required": ["path"],
     },
     {
+        "name": "read_pdf",
+        "description": ("Extract the text of a local PDF (a spec, invoice, paper or contract), page by page, "
+                        "instead of reading its bytes. Standard library only: unencrypted PDFs with "
+                        "uncompressed or Flate-compressed text. At most %d pages per call; pass "
+                        "start_page/end_page for a range. Encrypted PDFs, scanned images and fonts "
+                        "without a Unicode mapping are reported as such, never guessed."
+                        % MAX_PDF_PAGES),
+        "properties": {
+            "path": {"type": "string", "description": "Path relative to the project root"},
+            "start_page": {"type": "integer", "description": "First page to read (1-based, default 1)"},
+            "end_page": {"type": "integer", "description": "Last page to read (inclusive, default the last page)"},
+        },
+        "required": ["path"],
+    },
+    {
         "name": "write_file",
         "description": "Create a file, or completely overwrite an existing one, with the given content. Parent directories are created as needed. Overwriting an existing file requires having read it in this session first (prior-read rule); creating a new file does not. A file that changed or was deleted since you read it is refused.",
         "properties": {
@@ -396,6 +417,24 @@ TOOL_SPECS = [
             "source": {"type": "string", "description": "Where the fact came from (default: the current session)"},
         },
         "required": ["fact"],
+    },
+    {
+        "name": "log_error",
+        "description": ("Record one failure and the lesson learned from fixing it "
+                        "in the error diary (.hukix/error-diary.md, plain Markdown), "
+                        "so the weekly review can promote recurring lessons into "
+                        "auto-memory. Use it after fixing a non-trivial error or a "
+                        "repeated failure: category is the tool or area (e.g. "
+                        "run_shell, edit_file, tests), summary is what went wrong "
+                        "in one line, lesson is what to do instead next time. "
+                        "Failed tool calls are also recorded automatically, without "
+                        "a lesson. Never record secrets: flagged text is refused."),
+        "properties": {
+            "category": {"type": "string", "description": "Tool or area the error belongs to (e.g. run_shell, tests)"},
+            "summary": {"type": "string", "description": "What went wrong, in one line"},
+            "lesson": {"type": "string", "description": "What to do instead next time, in one line"},
+        },
+        "required": ["category", "summary"],
     },
     {
         "name": "list_files",
@@ -528,22 +567,29 @@ TOOL_SPECS = [
         "name": "lsp",
         "description": ("Ask a Python language server (pyright or jedi-language-server, "
                         "started lazily on first use and shut down with the session) "
-                        "about a Python file: action 'definition' or 'references' "
-                        "for the symbol at path/line/character (1-based), or "
-                        "'diagnostics' for the errors and warnings the server "
-                        "reports for path. Returns file:line:column locations with "
-                        "the source line, or severity/message diagnostics, capped "
-                        "at 100. Needs a server installed (pip install pyright or "
+                        "about a Python file: action 'definition', 'references' "
+                        "or 'hover' (type/docstring text) for the symbol at "
+                        "path/line/character (1-based), 'diagnostics' for the "
+                        "errors and warnings the server reports for path, or "
+                        "'rename' with new_name to rename the symbol across the "
+                        "project (edits are checkpointed, so /undo reverts them; "
+                        "edits outside the project root are refused). Returns "
+                        "file:line:column locations with the source line, hover "
+                        "text, or severity/message diagnostics, capped at 100. "
+                        "Needs a server installed (pip install pyright or "
                         "pip install jedi-language-server; override the command "
                         "with HUKIX_LSP_PYTHON) — without one it returns a clear "
                         "error naming what to install instead of guessing. Prefer "
                         "this over grep for cross-file definitions and references."),
         "properties": {
-            "action": {"type": "string", "enum": ["definition", "references", "diagnostics"],
+            "action": {"type": "string",
+                       "enum": ["definition", "references", "diagnostics",
+                                "hover", "rename"],
                        "description": "What to ask the language server"},
             "path": {"type": "string", "description": "Python file relative to the project root"},
-            "line": {"type": "integer", "description": "1-based line of the symbol (definition/references)"},
-            "character": {"type": "integer", "description": "1-based column of the symbol (definition/references)"},
+            "line": {"type": "integer", "description": "1-based line of the symbol (definition/references/hover/rename)"},
+            "character": {"type": "integer", "description": "1-based column of the symbol (definition/references/hover/rename)"},
+            "new_name": {"type": "string", "description": "New identifier for the symbol (rename only)"},
         },
         "required": ["action", "path"],
     },
@@ -1435,6 +1481,28 @@ class Context:
             if c.get("id", 0) <= checkpoint_id]
         return {"checkpoint": target, "undone": undone}
 
+    def undo_last_task(self):
+        """Revert every file change from the last task (fixes #383).
+
+        A task is one user turn: snapshot_conversation records the
+        file-checkpoint seq before it runs, so undoing the task means
+        undoing every file checkpoint recorded after that seq, newest
+        first — creations removed, edits and deletes restored, moves
+        moved back. Unlike rewind_to the conversation is left alone,
+        and the consumed checkpoint is dropped so calling this again
+        steps back one more task. Returns {"checkpoint": cp or None,
+        "undone": [messages]}; cp is None when no task has run yet,
+        and undone is empty when the last task changed no files.
+        """
+        if not self.conversation_checkpoints:
+            return {"checkpoint": None, "undone": []}
+        target = self.conversation_checkpoints.pop()
+        undone = []
+        while (self.checkpoints
+               and self.checkpoints[-1][0] > target.get("file_snapshot_id", 0)):
+            undone.append(self.undo_last())
+        return {"checkpoint": target, "undone": undone}
+
     def undo_last(self):
         if not self.checkpoints:
             return "nothing to undo"
@@ -1746,6 +1814,9 @@ def tool_read_file(ctx, path, start_line=None, end_line=None):
     )
     if is_binary:
         mime_type = mimetypes.guess_type(str(p))[0] or "application/octet-stream"
+        if mime_type == "application/pdf":
+            return ("%s is a PDF file (%d bytes) — read_file cannot show it as text. "
+                    "Use read_pdf to extract its text." % (path, actual_size))
         if mime_type.startswith("image/"):
             return ("%s is an image file (%s, %d bytes) — read_file cannot show it as text. "
                     "Use view_image to look at it."
@@ -2000,6 +2071,711 @@ def tool_view_image(ctx, path):
             % (path, media_type, dims[0], dims[1], len(data),
                " (downscaled to fit the %d px limit)"
                % MAX_IMAGE_DIMENSION if downscaled else ""))
+
+
+class _PdfError(Exception):
+    """A PDF this reader cannot handle; the message names the limitation."""
+
+
+class _PdfRef(tuple):
+    """An indirect reference `n g R`."""
+
+    __slots__ = ()
+
+    def __new__(cls, num, gen):
+        return tuple.__new__(cls, (num, gen))
+
+
+class _PdfName(str):
+    """A PDF name (`/Font`), kept apart from string values."""
+
+    __slots__ = ()
+
+
+class _PdfOp(bytes):
+    """A bare keyword: an operator, `true`, `null`, `obj`, `stream`..."""
+
+    __slots__ = ()
+
+
+_PDF_WS = b" \t\r\n\x0c\x00"
+_PDF_DELIMS = b"()<>[]{}/%"
+_PDF_ESCAPES = {ord("n"): b"\n", ord("r"): b"\r", ord("t"): b"\t",
+                ord("b"): b"\b", ord("f"): b"\x0c", ord("("): b"(",
+                ord(")"): b")", ord("\\"): b"\\"}
+
+
+class _PdfLexer:
+    """Tokens of PDF object syntax and of content streams (ISO 32000 §7.2)."""
+
+    def __init__(self, data, pos=0):
+        self.data = data
+        self.pos = pos
+
+    def _skip_ws(self):
+        data, n = self.data, len(self.data)
+        while self.pos < n:
+            c = data[self.pos]
+            if c in _PDF_WS:
+                self.pos += 1
+            elif c == 0x25:  # % comment to end of line
+                while self.pos < n and data[self.pos] not in b"\r\n":
+                    self.pos += 1
+            else:
+                break
+
+    def next(self):
+        """Return the next (kind, value), or None at the end."""
+        self._skip_ws()
+        data, n = self.data, len(self.data)
+        if self.pos >= n:
+            return None
+        c = data[self.pos]
+        if c == 0x28:  # (
+            return "str", self._literal()
+        if c == 0x3C:  # <
+            if data[self.pos + 1:self.pos + 2] == b"<":
+                self.pos += 2
+                return "<<", None
+            return "str", self._hex()
+        if c == 0x3E:  # >
+            self.pos += 2 if data[self.pos + 1:self.pos + 2] == b">" else 1
+            return ">>", None
+        if c in b"[]{}":
+            self.pos += 1
+            return chr(c), None
+        if c == 0x2F:  # /
+            start = self.pos = self.pos + 1
+            while self.pos < n and data[self.pos] not in _PDF_WS \
+                    and data[self.pos] not in _PDF_DELIMS:
+                self.pos += 1
+            raw = data[start:self.pos]
+            name = re.sub(rb"#([0-9A-Fa-f]{2})",
+                          lambda m: bytes([int(m.group(1), 16)]), raw)
+            return "name", _PdfName(name.decode("latin-1"))
+        start = self.pos
+        while self.pos < n and data[self.pos] not in _PDF_WS \
+                and data[self.pos] not in _PDF_DELIMS:
+            self.pos += 1
+        if self.pos == start:  # a stray ")" or "}": skip it
+            self.pos += 1
+            return self.next()
+        word = data[start:self.pos]
+        if re.fullmatch(rb"[+-]?(\d+\.?\d*|\.\d+)", word):
+            text = word.decode("ascii")
+            return "num", float(text) if "." in text else int(text)
+        return "op", _PdfOp(word)
+
+    def _literal(self):
+        data, n = self.data, len(self.data)
+        self.pos += 1
+        depth, out = 1, bytearray()
+        while self.pos < n:
+            c = data[self.pos]
+            self.pos += 1
+            if c == 0x5C:  # backslash
+                if self.pos >= n:
+                    break
+                e = data[self.pos]
+                self.pos += 1
+                if e in _PDF_ESCAPES:
+                    out += _PDF_ESCAPES[e]
+                elif 0x30 <= e <= 0x37:  # \ddd octal
+                    digits = bytes([e])
+                    while len(digits) < 3 and self.pos < n \
+                            and 0x30 <= data[self.pos] <= 0x37:
+                        digits += data[self.pos:self.pos + 1]
+                        self.pos += 1
+                    out.append(int(digits, 8) & 0xFF)
+                elif e == 0x0D:  # line continuation
+                    if data[self.pos:self.pos + 1] == b"\n":
+                        self.pos += 1
+                elif e != 0x0A:
+                    out.append(e)
+            elif c == 0x28:
+                depth += 1
+                out.append(c)
+            elif c == 0x29:
+                depth -= 1
+                if depth == 0:
+                    break
+                out.append(c)
+            else:
+                out.append(c)
+        return bytes(out)
+
+    def _hex(self):
+        end = self.data.find(b">", self.pos)
+        if end < 0:
+            end = len(self.data)
+        digits = re.sub(rb"[^0-9A-Fa-f]", b"", self.data[self.pos + 1:end])
+        self.pos = end + 1
+        if len(digits) % 2:
+            digits += b"0"
+        return bytes.fromhex(digits.decode("ascii"))
+
+
+def _pdf_value(lex, tok):
+    """Parse one value whose first token is `tok`; refs `n g R` included."""
+    kind, value = tok
+    if kind == "<<":
+        out = {}
+        while True:
+            tok = lex.next()
+            if tok is None or tok[0] == ">>":
+                return out
+            if tok[0] != "name":
+                continue  # malformed: skip what is not a key
+            key = tok[1]
+            tok = lex.next()
+            if tok is None or tok[0] == ">>":
+                return out
+            out[key] = _pdf_value(lex, tok)
+    if kind == "[":
+        items = []
+        while True:
+            tok = lex.next()
+            if tok is None or tok[0] == "]":
+                return items
+            items.append(_pdf_value(lex, tok))
+    if kind == "num" and isinstance(value, int) and value >= 0:
+        save = lex.pos
+        second = lex.next()
+        if second is not None and second[0] == "num" \
+                and isinstance(second[1], int):
+            third = lex.next()
+            if third is not None and third == ("op", b"R"):
+                return _PdfRef(value, second[1])
+        lex.pos = save
+    if kind == "op":
+        if value == b"true":
+            return True
+        if value == b"false":
+            return False
+        if value == b"null":
+            return None
+    return value
+
+
+def _pdf_inflate(data, limit=MAX_PDF_STREAM_BYTES):
+    d = zlib.decompressobj()
+    try:
+        out = d.decompress(data, limit)
+    except zlib.error:
+        # A stream cut short or with a bad checksum still yields what
+        # decompressed before the damage; try that once more, raw.
+        try:
+            out = zlib.decompressobj(-15).decompress(data[2:], limit)
+        except zlib.error:
+            raise _PdfError("a compressed stream is corrupt")
+    if d.unconsumed_tail:
+        raise _PdfError("a stream decompresses to more than %d bytes"
+                        % limit)
+    return out
+
+
+class _PdfDocument:
+    """Just enough of a PDF reader to pull text out of its pages."""
+
+    def __init__(self, data):
+        if not data.lstrip(_PDF_WS)[:5] == b"%PDF-":
+            raise _PdfError("not a PDF file (no %PDF- header)")
+        self.data = data
+        self.objects = {}  # num -> (value, stream start or None)
+        self.trailers = []
+        self._stream_cache = {}
+        self._fonts = {}
+        skip_until = 0
+        for m in re.finditer(rb"(?<![0-9])(\d+)\s+(\d+)\s+obj\b", data):
+            if m.start() < skip_until:
+                continue  # "n g obj" bytes inside a stream are not objects
+            lex = _PdfLexer(data, m.end())
+            tok = lex.next()
+            if tok is None:
+                continue
+            value = _pdf_value(lex, tok)
+            stream_at = None
+            after = lex.next()
+            if isinstance(value, dict) and after == ("op", b"stream"):
+                stream_at = lex.pos
+                if data[stream_at:stream_at + 2] == b"\r\n":
+                    stream_at += 2
+                elif data[stream_at:stream_at + 1] in (b"\n", b"\r"):
+                    stream_at += 1
+                end = data.find(b"endstream", stream_at)
+                skip_until = end if end >= 0 else len(data)
+            # A later definition wins, as in an incremental update.
+            self.objects[int(m.group(1))] = (value, stream_at)
+        for m in re.finditer(rb"trailer\s*<<", data):
+            lex = _PdfLexer(data, m.end() - 2)
+            self.trailers.append(_pdf_value(lex, lex.next()))
+        for num, (value, _) in list(self.objects.items()):
+            if isinstance(value, dict) and value.get("Type") == "XRef":
+                self.trailers.append(value)
+        if any(isinstance(t, dict) and "Encrypt" in t for t in self.trailers):
+            raise _PdfError("the PDF is encrypted; read_pdf only reads "
+                            "unencrypted PDFs")
+        self._load_object_streams()
+
+    def _load_object_streams(self):
+        for num, (value, stream_at) in list(self.objects.items()):
+            if not (isinstance(value, dict) and value.get("Type") == "ObjStm"):
+                continue
+            try:
+                body = self.stream(num)
+                count = int(self.resolve(value.get("N", 0)))
+                first = int(self.resolve(value.get("First", 0)))
+            except (_PdfError, TypeError, ValueError):
+                continue
+            lex = _PdfLexer(body)
+            header = []
+            for _ in range(2 * count):
+                tok = lex.next()
+                if tok is None or tok[0] != "num":
+                    break
+                header.append(int(tok[1]))
+            for i in range(0, len(header) - 1, 2):
+                obj_num, offset = header[i], header[i + 1]
+                if obj_num in self.objects:
+                    continue  # a direct definition takes precedence
+                sub = _PdfLexer(body, first + offset)
+                tok = sub.next()
+                if tok is not None:
+                    self.objects[obj_num] = (_pdf_value(sub, tok), None)
+
+    def resolve(self, value, depth=0):
+        while isinstance(value, _PdfRef) and depth < 32:
+            value = self.objects.get(value[0], (None, None))[0]
+            depth += 1
+        return value
+
+    def _stream_ref_num(self, value):
+        return value[0] if isinstance(value, _PdfRef) else None
+
+    def stream(self, num):
+        """The decoded bytes of stream object `num`."""
+        if num in self._stream_cache:
+            return self._stream_cache[num]
+        value, start = self.objects.get(num, (None, None))
+        if start is None or not isinstance(value, dict):
+            raise _PdfError("object %d is not a stream" % num)
+        data = self.data
+        length = self.resolve(value.get("Length"))
+        raw = None
+        if isinstance(length, int) and 0 <= length <= len(data) - start:
+            tail = data[start + length:start + length + 32].lstrip(_PDF_WS)
+            if tail.startswith(b"endstream"):
+                raw = data[start:start + length]
+        if raw is None:
+            end = data.find(b"endstream", start)
+            if end < 0:
+                raise _PdfError("a stream has no end")
+            raw = data[start:end]
+            if raw.endswith(b"\r\n"):
+                raw = raw[:-2]
+            elif raw.endswith((b"\n", b"\r")):
+                raw = raw[:-1]
+        filters = self.resolve(value.get("Filter"))
+        if filters is None:
+            filters = []
+        elif not isinstance(filters, list):
+            filters = [filters]
+        for f in filters:
+            f = self.resolve(f)
+            if f in ("FlateDecode", "Fl"):
+                raw = _pdf_inflate(raw)
+            elif f in ("ASCII85Decode", "A85"):
+                body = re.sub(rb"\s", b"", raw)
+                if body.startswith(b"<~"):
+                    body = body[2:]
+                body = body.split(b"~>", 1)[0]
+                try:
+                    raw = base64.a85decode(body)
+                except ValueError:
+                    raise _PdfError("an ASCII85 stream is corrupt")
+            elif f in ("ASCIIHexDecode", "AHx"):
+                digits = re.sub(rb"[^0-9A-Fa-f]", b"",
+                                raw.split(b">", 1)[0])
+                if len(digits) % 2:
+                    digits += b"0"
+                raw = bytes.fromhex(digits.decode("ascii"))
+            else:
+                raise _PdfError("stream filter /%s is not supported" % f)
+        self._stream_cache[num] = raw
+        return raw
+
+    def pages(self):
+        """Page dictionaries in order, each with its inherited resources."""
+        root = None
+        for t in reversed(self.trailers):
+            if isinstance(t, dict) and "Root" in t:
+                root = self.resolve(t["Root"])
+                break
+        if not isinstance(root, dict):
+            root = next((v for v, _ in self.objects.values()
+                         if isinstance(v, dict)
+                         and v.get("Type") == "Catalog"), None)
+        out, seen = [], set()
+
+        def walk(node, resources, depth):
+            node_id = id(node)
+            if depth > 64 or node_id in seen or not isinstance(node, dict):
+                return
+            seen.add(node_id)
+            resources = self.resolve(node.get("Resources", resources))
+            kids = self.resolve(node.get("Kids"))
+            if isinstance(kids, list):
+                for kid in kids:
+                    walk(self.resolve(kid), resources, depth + 1)
+            elif node.get("Type") == "Page" or "Contents" in node:
+                out.append((node, resources))
+
+        if isinstance(root, dict):
+            walk(self.resolve(root.get("Pages")), None, 0)
+        if not out:  # no usable page tree: fall back to file order
+            for num in sorted(self.objects):
+                value = self.objects[num][0]
+                if isinstance(value, dict) and value.get("Type") == "Page":
+                    out.append((value, self.resolve(value.get("Resources"))))
+        return out
+
+    def _font(self, ref):
+        key = ref[0] if isinstance(ref, _PdfRef) else id(ref)
+        if key not in self._fonts:
+            self._fonts[key] = _PdfFont(self, self.resolve(ref))
+        return self._fonts[key]
+
+    def page_text(self, page, resources):
+        """Return (text, undecodable) for one page."""
+        contents = page.get("Contents")
+        refs = self.resolve(contents)
+        if not isinstance(refs, list):
+            refs = [contents]
+        chunks = []
+        for ref in refs:
+            num = self._stream_ref_num(ref)
+            if num is not None:
+                chunks.append(self.stream(num))
+        fonts = {}
+        resources = self.resolve(resources)
+        if isinstance(resources, dict):
+            table = self.resolve(resources.get("Font"))
+            if isinstance(table, dict):
+                fonts = {name: ref for name, ref in table.items()}
+        return self._interpret(b"\n".join(chunks), fonts)
+
+    def _interpret(self, content, fonts):
+        lex = _PdfLexer(content)
+        operands, out = [], []
+        font = None
+        font_size = 0
+        run_chars = 0  # characters shown since the last text position
+        undecodable = False
+        last_y = None
+
+        def newline():
+            if out and not out[-1].endswith("\n"):
+                out.append("\n")
+
+        def show(raw):
+            nonlocal undecodable, run_chars
+            if font is None:
+                text = raw.decode("latin-1")
+            else:
+                text = font.decode(raw)
+            if text is None:
+                undecodable = True
+            else:
+                out.append(text)
+                run_chars += len(text)
+
+        while True:
+            tok = lex.next()
+            if tok is None:
+                break
+            if tok[0] != "op":
+                operands.append(_pdf_value(lex, tok))
+                continue
+            op = tok[1]
+            if op == b"ID":  # inline image data: skip to EI
+                m = re.compile(rb"\sEI(?=[\s]|$)").search(content, lex.pos)
+                lex.pos = m.end() if m else len(content)
+            elif op == b"Tf" and len(operands) >= 2:
+                ref = fonts.get(operands[-2])
+                font = self._font(ref) if ref is not None else None
+                if isinstance(operands[-1], (int, float)):
+                    font_size = abs(operands[-1])
+            elif op == b"Tj" and operands:
+                if isinstance(operands[-1], bytes):
+                    show(operands[-1])
+            elif op in (b"'", b'"') and operands:
+                newline()
+                if isinstance(operands[-1], bytes):
+                    show(operands[-1])
+            elif op == b"TJ" and operands and isinstance(operands[-1], list):
+                for item in operands[-1]:
+                    if isinstance(item, bytes):
+                        show(item)
+                    elif isinstance(item, (int, float)) and item < -250:
+                        out.append(" ")
+            elif op in (b"Td", b"TD") and len(operands) >= 2:
+                if operands[-1] != 0:
+                    newline()
+                elif out and not out[-1].endswith((" ", "\n")) \
+                        and operands[-2] > font_size * (0.5 * run_chars + 0.2):
+                    # Glyph widths are not read, so a move counts as a
+                    # word gap only when it is clearly wider than the text
+                    # shown since the last position (about half an em a
+                    # character); a kerning nudge after "T" is not one.
+                    out.append(" ")
+                run_chars = 0
+            elif op == b"Tm" and len(operands) >= 6:
+                y = operands[-1]
+                if last_y is not None and y != last_y:
+                    newline()
+                last_y = y
+                run_chars = 0
+            elif op in (b"T*", b"ET"):
+                newline()
+            operands = []
+        text = "".join(out)
+        text = re.sub(r"[ \t]+\n", "\n", text)
+        text = re.sub(r"\n{3,}", "\n\n", text).strip()
+        return text, undecodable
+
+
+# Glyph names a /Differences array most often uses for ASCII punctuation.
+_PDF_GLYPHS = {
+    "space": " ", "exclam": "!", "quotedbl": '"', "numbersign": "#",
+    "dollar": "$", "percent": "%", "ampersand": "&", "quotesingle": "'",
+    "quoteright": "’", "quoteleft": "‘", "parenleft": "(",
+    "parenright": ")", "asterisk": "*", "plus": "+", "comma": ",",
+    "hyphen": "-", "period": ".", "slash": "/", "colon": ":",
+    "semicolon": ";", "less": "<", "equal": "=", "greater": ">",
+    "question": "?", "at": "@", "bracketleft": "[", "backslash": "\\",
+    "bracketright": "]", "underscore": "_", "braceleft": "{", "bar": "|",
+    "braceright": "}", "asciitilde": "~", "endash": "–",
+    "emdash": "—", "bullet": "•", "quotedblleft": "“",
+    "quotedblright": "”", "fi": "fi", "fl": "fl",
+    "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4",
+    "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9",
+}
+
+
+class _PdfFont:
+    """Maps the byte codes of shown strings to text for one font."""
+
+    def __init__(self, doc, font):
+        self.cmap = {}
+        self.code_len = 1
+        self.composite = isinstance(font, dict) and font.get("Subtype") == "Type0"
+        self.encoding = "cp1252"
+        self.differences = {}
+        if not isinstance(font, dict):
+            return
+        to_unicode = font.get("ToUnicode")
+        if isinstance(to_unicode, _PdfRef):
+            try:
+                self._parse_cmap(doc.stream(to_unicode[0]))
+            except _PdfError:
+                self.cmap = {}
+        if self.composite and not self.cmap:
+            self.code_len = 2
+        encoding = doc.resolve(font.get("Encoding"))
+        if encoding == "MacRomanEncoding":
+            self.encoding = "mac_roman"
+        if isinstance(encoding, dict):
+            if encoding.get("BaseEncoding") == "MacRomanEncoding":
+                self.encoding = "mac_roman"
+            diffs = doc.resolve(encoding.get("Differences"))
+            code = 0
+            for item in diffs if isinstance(diffs, list) else []:
+                if isinstance(item, int):
+                    code = item
+                elif isinstance(item, _PdfName):
+                    char = _pdf_glyph_char(item)
+                    if char is not None:
+                        self.differences[code] = char
+                    code += 1
+
+    def _parse_cmap(self, data):
+        lex = _PdfLexer(data)
+        operands = []
+        lengths = set()
+        while True:
+            tok = lex.next()
+            if tok is None:
+                break
+            if tok[0] != "op":
+                operands.append(_pdf_value(lex, tok))
+                continue
+            op = tok[1]
+            if op == b"endcodespacerange":
+                lengths.update(len(o) for o in operands
+                               if isinstance(o, bytes))
+            elif op == b"endbfchar":
+                for src, dst in zip(operands[0::2], operands[1::2]):
+                    if isinstance(src, bytes) and isinstance(dst, bytes):
+                        self.cmap[src] = _pdf_utf16(dst)
+                        lengths.add(len(src))
+            elif op == b"endbfrange":
+                for i in range(0, len(operands) - 2, 3):
+                    lo, hi, dst = operands[i:i + 3]
+                    if not (isinstance(lo, bytes) and isinstance(hi, bytes)):
+                        continue
+                    width = len(lo)
+                    lengths.add(width)
+                    start = int.from_bytes(lo, "big")
+                    stop = min(int.from_bytes(hi, "big"), start + 0xFFFF)
+                    for k, code in enumerate(range(start, stop + 1)):
+                        src = code.to_bytes(width, "big")
+                        if isinstance(dst, list):
+                            if k < len(dst) and isinstance(dst[k], bytes):
+                                self.cmap[src] = _pdf_utf16(dst[k])
+                        elif isinstance(dst, bytes) and dst:
+                            base = int.from_bytes(dst, "big") + k
+                            self.cmap[src] = _pdf_utf16(
+                                base.to_bytes(len(dst), "big"))
+            if op.startswith(b"end") or op.startswith(b"begin"):
+                operands = []
+        if lengths:
+            self.code_len = max(lengths)
+
+    def decode(self, raw):
+        """Text for the bytes of one shown string; None if it has no mapping."""
+        if self.cmap:
+            out, i, n = [], 0, len(raw)
+            while i < n:
+                for width in (self.code_len, 1, 2, 3, 4):
+                    chunk = raw[i:i + width]
+                    if chunk in self.cmap:
+                        out.append(self.cmap[chunk])
+                        i += width
+                        break
+                else:
+                    i += self.code_len
+            return "".join(out)
+        if self.composite:
+            return None  # two-byte glyph ids with no Unicode mapping
+        out = []
+        for b in raw:
+            char = self.differences.get(b)
+            if char is None:
+                char = bytes([b]).decode(self.encoding, "replace")
+            out.append(char)
+        return "".join(out)
+
+
+def _pdf_utf16(dst):
+    return dst.decode("utf-16-be", "replace")
+
+
+def _pdf_glyph_char(name):
+    if len(name) == 1:
+        return name
+    if name in _PDF_GLYPHS:
+        return _PDF_GLYPHS[name]
+    m = re.fullmatch(r"uni([0-9A-Fa-f]{4})", name)
+    if m:
+        return chr(int(m.group(1), 16))
+    return None
+
+
+def _pdf_page_range(start_page, end_page, total):
+    for name, value in (("start_page", start_page), ("end_page", end_page)):
+        if value is not None and (isinstance(value, bool)
+                                  or not isinstance(value, int) or value < 1):
+            raise ToolError("%s must be a positive integer" % name)
+    first = start_page or 1
+    last = end_page or total
+    if first > total:
+        raise ToolError("start_page %d is past the last page (%d)"
+                        % (first, total))
+    if last < first:
+        raise ToolError("end_page must not be before start_page")
+    return first, min(last, total)
+
+
+def tool_read_pdf(ctx, path, start_page=None, end_page=None):
+    """Extract the text of a local, unencrypted PDF (issue #317).
+
+    Standard library only: objects (also inside object streams) are
+    read by scanning the file, FlateDecode streams are inflated with
+    zlib, and the text-showing operators (Tj, TJ, ', ") of each page
+    are decoded through the font's ToUnicode CMap where there is one.
+    A PDF it cannot read (encrypted, other stream filters, images
+    only, fonts with no Unicode mapping) gets an error that says so,
+    never bytes passed off as text.
+    """
+    p = _resolve(ctx, path)
+    if not p.is_file():
+        raise ToolError("no such file: %s" % path)
+    try:
+        size = p.stat().st_size
+    except OSError as e:
+        raise ToolError("cannot read %s: %s" % (path, e))
+    if size > MAX_PDF_BYTES:
+        raise ToolError("%s is too large for read_pdf (%d bytes; limit %d)"
+                        % (path, size, MAX_PDF_BYTES))
+    try:
+        data = p.read_bytes()
+    except OSError as e:
+        raise ToolError("cannot read %s: %s" % (path, e))
+    try:
+        doc = _PdfDocument(data)
+        pages = doc.pages()
+    except _PdfError as e:
+        raise ToolError("cannot read %s: %s" % (path, e))
+    except (RecursionError, ValueError, IndexError) as e:
+        raise ToolError("cannot read %s: the PDF could not be parsed (%s)"
+                        % (path, type(e).__name__))
+    if not pages:
+        raise ToolError("cannot read %s: no pages found (the file may be "
+                        "damaged or not a PDF document)" % path)
+    first, last = _pdf_page_range(start_page, end_page, len(pages))
+    shown_last = min(last, first + MAX_PDF_PAGES - 1)
+    sections, any_text, skipped, errors = [], False, [], []
+    for number in range(first, shown_last + 1):
+        page, resources = pages[number - 1]
+        try:
+            text, undecodable = doc.page_text(page, resources)
+        except _PdfError as e:
+            errors.append(str(e))
+            sections.append("--- page %d ---\n[not extracted: %s]"
+                            % (number, e))
+            continue
+        except (RecursionError, ValueError, IndexError):
+            errors.append("a page could not be parsed")
+            sections.append("--- page %d ---\n[not extracted: the page "
+                            "could not be parsed]" % number)
+            continue
+        if text:
+            any_text = True
+        elif undecodable:
+            skipped.append(number)
+            text = ("[not extracted: its fonts have no Unicode mapping]")
+        else:
+            text = "[no text on this page]"
+        sections.append("--- page %d ---\n%s" % (number, text))
+    if not any_text:
+        if errors:
+            reason = errors[0]
+        elif skipped:
+            reason = "its fonts have no Unicode mapping"
+        else:
+            reason = ("it may contain only scanned images, which read_pdf "
+                      "cannot OCR")
+        raise ToolError("no extractable text in %s (pages %d-%d): %s"
+                        % (path, first, shown_last, reason))
+    header = "%s: %d page(s)" % (path, len(pages))
+    if (first, shown_last) != (1, len(pages)):
+        header += ", showing pages %d-%d" % (first, shown_last)
+    body = "\n".join([header] + sections)
+    if shown_last < last:
+        body += ("\n... [pages %d-%d not shown: read_pdf returns at most %d "
+                 "pages per call; pass start_page=%d to continue]"
+                 % (shown_last + 1, last, MAX_PDF_PAGES, shown_last + 1))
+    return _truncate(body)
 
 
 def _atomic_write_text(p, content):
@@ -2609,6 +3385,423 @@ def _intent_alarm(ctx, name, args):
             "warning, not a block): fix it, or update %s if the intent "
             "has changed." % (joined, INTENT_FILENAME))
 
+# --------------------------------------------------------------------------
+# Self Teacher (issue #362): an error diary that improves weekly
+#
+# Auto-memory stores facts worth keeping; it does not track mistakes.
+# The error diary (.hukix/error-diary.md) is the mistakes ledger, in the
+# same plain-Markdown style:
+#
+#   - 2026-12-13 [run_shell] make test failed: missing FOO env var -> export FOO before running tests (source: tool run_shell)
+#
+# Failed tool calls are recorded automatically (see _record_tool_error
+# in run_tool); the log_error tool records a failure together with the
+# lesson learned from fixing it. The weekly review (`hukix diary
+# weekly`, or /diary weekly) looks at the past seven days, groups
+# repeats, and promotes recurring lessons into auto-memory via the
+# remember rules, so later sessions start with the lesson loaded
+# instead of re-learning it. Secrets are handled exactly as in
+# auto-memory: flagged text is refused on a manual record and skipped
+# on an automatic one.
+# --------------------------------------------------------------------------
+
+ERROR_DIARY_REL = Path(".hukix") / "error-diary.md"
+ERROR_DIARY_MAX_ENTRIES = 500
+ERROR_DIARY_MAX_SUMMARY_CHARS = 300
+ERROR_DIARY_MAX_LESSON_CHARS = 300
+_ERROR_DIARY_LINE_RE = re.compile(
+    r"^-\s+(?P<date>\d{4}-\d{2}-\d{2})\s+\[(?P<category>[^\]]+)\]\s+"
+    r"(?P<summary>.+?)(?:\s+->\s+(?P<lesson>.+?))?"
+    r"(?:\s+\(source:\s*(?P<source>[^)]*)\))?\s*$")
+_ERROR_DIARY_CATEGORY_RE = re.compile(r"[^a-z0-9_-]+")
+
+
+def _error_diary_file(root):
+    return Path(root) / ERROR_DIARY_REL
+
+
+def _normalise_error_category(category):
+    """Slug for a diary category (tool name, area, ...); 'general' when
+    nothing usable remains."""
+    slug = _ERROR_DIARY_CATEGORY_RE.sub(
+        "-", str(category or "").strip().lower()).strip("-_")
+    return slug[:40].strip("-_") or "general"
+
+
+def _error_diary_date(when=None):
+    """Diary date for `when` (a date/datetime, a YYYY-MM-DD string, or
+    None for today), as a YYYY-MM-DD string."""
+    if when is None:
+        return datetime.now().strftime("%Y-%m-%d")
+    if hasattr(when, "strftime"):
+        return when.strftime("%Y-%m-%d")
+    text = str(when).strip()
+    try:
+        return datetime.strptime(text, "%Y-%m-%d").strftime("%Y-%m-%d")
+    except ValueError:
+        raise ToolError("error diary date must be YYYY-MM-DD, got %r"
+                        % (when,))
+
+
+def _diary_clean_text(text):
+    return " ".join(str(text or "").split()).strip()
+
+
+def _diary_check_no_secrets(*texts):
+    for text in texts:
+        if text and (_AUTO_MEMORY_DENY_RE.search(text)
+                     or _redact_secrets(text) != text):
+            raise ToolError(
+                "refusing to record that in the error diary: it looks "
+                "like it contains a secret, and secrets are never "
+                "stored there")
+
+
+def parse_error_diary(text):
+    """Entries from error-diary Markdown: [{date, category, summary,
+    lesson, source}, ...].
+
+    Lines the recorder wrote carry their date and category; a plain
+    bullet added by hand still counts, as a general entry with no
+    date, so editing the file by hand never breaks the review.
+    """
+    entries = []
+    for line in (text or "").splitlines():
+        line = line.strip()
+        match = _ERROR_DIARY_LINE_RE.match(line)
+        if match:
+            entries.append({
+                "date": match.group("date"),
+                "category": _normalise_error_category(
+                    match.group("category")),
+                "summary": match.group("summary").strip(),
+                "lesson": (match.group("lesson") or "").strip(),
+                "source": (match.group("source") or "").strip(),
+            })
+        elif line.startswith("- ") and line[2:].strip():
+            entries.append({"date": "", "category": "general",
+                            "summary": line[2:].strip(),
+                            "lesson": "", "source": ""})
+    return entries
+
+
+def load_error_diary(root):
+    """Stored error-diary entries for a project ([] when there are none)."""
+    try:
+        text = _error_diary_file(root).read_text(
+            encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    return parse_error_diary(text)
+
+
+def record_error_entry(root, category, summary, lesson=None, source=None,
+                       when=None, checkpoint_fn=None, dedupe=True):
+    """Append one entry to .hukix/error-diary.md; returns the entry.
+
+    With dedupe (the manual paths) an identical entry for the same day
+    is returned unchanged instead of stored twice; the automatic
+    recorder passes dedupe=False because repetitions are the signal
+    the weekly review counts.
+    """
+    summary = _diary_clean_text(summary)
+    lesson = _diary_clean_text(lesson)
+    if not summary:
+        raise ToolError("error diary needs a non-empty summary of what "
+                        "went wrong")
+    if len(summary) > ERROR_DIARY_MAX_SUMMARY_CHARS:
+        raise ToolError("error summary is too long (%d chars; at most "
+                        "%d) — distil it to one line"
+                        % (len(summary), ERROR_DIARY_MAX_SUMMARY_CHARS))
+    if len(lesson) > ERROR_DIARY_MAX_LESSON_CHARS:
+        raise ToolError("error lesson is too long (%d chars; at most "
+                        "%d) — distil it to one line"
+                        % (len(lesson), ERROR_DIARY_MAX_LESSON_CHARS))
+    category = _normalise_error_category(category)
+    origin = _diary_clean_text(source)
+    _diary_check_no_secrets(summary, lesson, category, origin)
+    date = _error_diary_date(when)
+    entry = {"date": date, "category": category, "summary": summary,
+             "lesson": lesson, "source": origin}
+    path = _error_diary_file(root)
+    existing = load_error_diary(root)
+    if dedupe:
+        for old in existing:
+            if (old["date"] == date and old["category"] == category
+                    and old["summary"].lower() == summary.lower()
+                    and old["lesson"].lower() == lesson.lower()):
+                return old
+    if len(existing) >= ERROR_DIARY_MAX_ENTRIES:
+        raise ToolError("error diary is full (%d entries in %s) — "
+                        "delete stale lines there first"
+                        % (len(existing), ERROR_DIARY_REL))
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        text = ""
+    if not text.strip():
+        text = ("# Error diary\n\n"
+                "<!-- Mistakes the agent learned from, in date order. "
+                "Failures are added automatically; add a lesson with "
+                "the log_error tool or `hukix diary add`. The weekly "
+                "review promotes recurring lessons to auto-memory. "
+                "-->\n")
+    if not text.endswith("\n"):
+        text += "\n"
+    line = "- %s [%s] %s" % (date, category, summary)
+    if lesson:
+        line += " -> %s" % lesson
+    if origin:
+        line += " (source: %s)" % origin
+    if checkpoint_fn is not None:
+        checkpoint_fn(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write_text(path, text + line + "\n")
+    return entry
+
+
+def tool_log_error(ctx, category, summary, lesson=None):
+    """Record one failure and its lesson in the error diary (issue #362)."""
+    origin = ("session %s" % ctx.session_name
+              if getattr(ctx, "session_name", None) else "current session")
+    entry = record_error_entry(
+        ctx.root, category, summary, lesson=lesson, source=origin,
+        checkpoint_fn=ctx.checkpoint)
+    outcome = "logged in %s: [%s] %s" % (
+        ERROR_DIARY_REL, entry["category"], entry["summary"])
+    if entry["lesson"]:
+        outcome += " -> %s" % entry["lesson"]
+    return outcome
+
+
+def _record_tool_error(ctx, tool_name, result):
+    """Best-effort automatic diary entry for a failed tool call.
+
+    Never raises and never checkpoints: a diary write must not crash
+    the turn, pollute the /undo stack, or store a flagged secret.
+    """
+    if getattr(ctx, "_diary_recording", False):
+        return
+    if tool_name in ("log_error", "remember"):
+        return  # the diary/auto-memory writers are not diary material
+    root = getattr(ctx, "root", None)
+    if root is None:
+        return
+    summary = ""
+    for raw in str(result or "").splitlines():
+        summary = _diary_clean_text(raw)
+        if summary:
+            break
+    if summary.lower().startswith("error:"):
+        summary = summary[len("error:"):].strip()
+    if not summary:
+        return
+    summary = summary[:ERROR_DIARY_MAX_SUMMARY_CHARS].rstrip()
+    try:
+        ctx._diary_recording = True
+        record_error_entry(root, tool_name, summary,
+                           source="tool %s" % tool_name, dedupe=False)
+    except Exception:
+        pass
+    finally:
+        ctx._diary_recording = False
+
+
+def weekly_error_review(entries, today=None):
+    """Review the past seven days of diary entries (issue #362).
+
+    `today` is a date/datetime (default: today); the window is the
+    seven days ending on it, inclusive, and undated hand-written
+    entries fall outside it. Returns a dict with the window, the
+    entry count, per-category counts, recurring groups (same category
+    and summary seen at least twice, most frequent first) and the
+    lesson candidates to promote: a recurring group's recorded lesson
+    (or a plain-language reminder when none was recorded) and each
+    distinct lesson recorded in the window.
+    """
+    end = (today.strftime("%Y-%m-%d") if hasattr(today, "strftime")
+           else _error_diary_date(today))
+    end_date = datetime.strptime(end, "%Y-%m-%d").date()
+    start_date = end_date - timedelta(days=6)
+    window = []
+    for entry in entries or []:
+        if not entry.get("date"):
+            continue
+        try:
+            day = datetime.strptime(entry["date"], "%Y-%m-%d").date()
+        except (TypeError, ValueError):
+            continue
+        if start_date <= day <= end_date:
+            window.append(entry)
+    by_category = {}
+    groups = {}
+    for entry in window:
+        category = _normalise_error_category(entry.get("category"))
+        by_category[category] = by_category.get(category, 0) + 1
+        key = (category, _diary_clean_text(entry.get("summary")).lower())
+        group = groups.setdefault(key, {
+            "category": category,
+            "summary": _diary_clean_text(entry.get("summary")),
+            "count": 0, "lesson": ""})
+        group["count"] += 1
+        if not group["lesson"] and entry.get("lesson"):
+            group["lesson"] = _diary_clean_text(entry["lesson"])
+    recurring = sorted(
+        (g for g in groups.values() if g["count"] >= 2),
+        key=lambda g: (-g["count"], g["category"], g["summary"].lower()))
+    lessons = []
+    seen_lessons = set()
+    for group in recurring:
+        if group["lesson"]:
+            fact = ("%s (error diary [%s], seen %d times in the past "
+                    "week)" % (group["lesson"], group["category"],
+                               group["count"]))
+        else:
+            fact = ("Avoid repeating this error [%s]: %s (seen %d "
+                    "times in the past week)"
+                    % (group["category"], group["summary"],
+                       group["count"]))
+        fact = " ".join(fact.split())[:AUTO_MEMORY_MAX_FACT_CHARS].rstrip()
+        if fact.lower() not in seen_lessons:
+            seen_lessons.add(fact.lower())
+            lessons.append(fact)
+    recurring_lessons = {g["lesson"].lower() for g in recurring
+                         if g["lesson"]}
+    for entry in window:
+        lesson = _diary_clean_text(entry.get("lesson"))
+        if not lesson or lesson.lower() in recurring_lessons:
+            continue
+        fact = "%s (error diary lesson, [%s], %s)" % (
+            lesson, _normalise_error_category(entry.get("category")),
+            entry.get("date") or "")
+        fact = " ".join(fact.split())[:AUTO_MEMORY_MAX_FACT_CHARS].rstrip()
+        if fact.lower() not in seen_lessons:
+            seen_lessons.add(fact.lower())
+            lessons.append(fact)
+    return {"start": start_date.strftime("%Y-%m-%d"), "end": end,
+            "total": len(window), "by_category": by_category,
+            "recurring": recurring, "lessons": lessons,
+            "entries": window}
+
+
+def format_weekly_review(review):
+    """Plain-text weekly review: window, counts, repeats, lessons."""
+    lines = ["Error diary weekly review (%s to %s): %d entr%s in the "
+             "past seven days."
+             % (review["start"], review["end"], review["total"],
+                "y" if review["total"] == 1 else "ies")]
+    if review["by_category"]:
+        lines.append("By category: %s" % ", ".join(
+            "%s %d" % (cat, n) for cat, n in
+            sorted(review["by_category"].items(),
+                   key=lambda kv: (-kv[1], kv[0]))))
+    if review["recurring"]:
+        lines.append("Recurring errors:")
+        for group in review["recurring"]:
+            lines.append("- [%s] x%d %s" % (
+                group["category"], group["count"], group["summary"]))
+    else:
+        lines.append("No recurring errors this week.")
+    if review["lessons"]:
+        lines.append("Lessons for auto-memory:")
+        for lesson in review["lessons"]:
+            lines.append("- %s" % lesson)
+    return "\n".join(lines)
+
+
+def promote_weekly_lessons(root, today=None, ctx=None):
+    """Run the weekly review and promote its lessons to auto-memory.
+
+    Returns (review, promoted, already): the review dict from
+    weekly_error_review plus the lesson facts newly saved and the ones
+    auto-memory already held. Facts the remember rules refuse (a
+    secret shape, a full store) are skipped, never stored mangled.
+    """
+    review = weekly_error_review(load_error_diary(root), today=today)
+    ctx = ctx if ctx is not None else Context(root)
+    promoted, already = [], []
+    source = "error diary weekly review %s to %s" % (
+        review["start"], review["end"])
+    for fact in review["lessons"]:
+        try:
+            result = tool_remember(ctx, fact, source=source)
+        except ToolError:
+            continue
+        if result.startswith("already remembered"):
+            already.append(fact)
+        elif result.startswith("remembered"):
+            promoted.append(fact)
+    return review, promoted, already
+
+
+def format_error_diary(root):
+    """The full diary listing (bare `hukix diary` and /diary)."""
+    entries = load_error_diary(root)
+    if not entries:
+        return ("No error diary entries yet (%s). Failed tool calls "
+                "are recorded automatically; record a lesson with "
+                "hukix diary add or the log_error tool."
+                % ERROR_DIARY_REL)
+    lines = ["Error diary (%s) — edit or delete lines there; "
+             "`hukix diary weekly` promotes recurring lessons to "
+             "auto-memory:" % ERROR_DIARY_REL]
+    for entry in entries:
+        head = "- [%s] %s" % (entry["category"], entry["summary"])
+        if entry["date"]:
+            head = "- %s [%s] %s" % (entry["date"], entry["category"],
+                                     entry["summary"])
+        if entry["lesson"]:
+            head += " -> %s" % entry["lesson"]
+        if entry["source"]:
+            head += " (source: %s)" % entry["source"]
+        lines.append(head)
+    return "\n".join(lines)
+
+
+def run_diary_command(action, cwd=".", summary=None, category=None,
+                      lesson=None, promote=True, today=None,
+                      print_fn=print):
+    """`hukix diary [list|add|weekly]`; returns an exit code.
+
+    Exit 0 on success (weekly always succeeds, even with an empty
+    diary); 2 for a usage error such as `add` without a summary.
+    """
+    root = Path(cwd)
+    if action == "add":
+        if not summary or not str(summary).strip():
+            print_fn("error: `hukix diary add` needs a summary of what "
+                     "went wrong")
+            return 2
+        try:
+            entry = record_error_entry(
+                root, category or "general", summary, lesson=lesson,
+                source="hukix diary")
+        except ToolError as e:
+            print("error: %s" % e, file=sys.stderr)
+            return 2
+        print_fn("logged in %s: [%s] %s" % (
+            ERROR_DIARY_REL, entry["category"], entry["summary"]))
+        return EXIT_OK
+    if action == "weekly":
+        if promote:
+            review, promoted, already = promote_weekly_lessons(
+                root, today=today)
+        else:
+            review = weekly_error_review(load_error_diary(root),
+                                         today=today)
+            promoted, already = [], []
+        print_fn(format_weekly_review(review))
+        if promote and promoted:
+            print_fn("Promoted to auto-memory (%s):" % AUTO_MEMORY_REL)
+            for fact in promoted:
+                print_fn("- %s" % fact)
+        if promote and already:
+            print_fn("%d lesson(s) already in auto-memory."
+                     % len(already))
+        return EXIT_OK
+    print_fn(format_error_diary(root))
+    return EXIT_OK
+
 
 _SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".next", ".idea"}
 
@@ -2798,31 +3991,79 @@ _DIGEST_URL_MAX_BYTES = 200 * 1024 * 1024
 
 
 def _digest_url_parts(url):
-    """(clone_url, branch, subdir) for a github.com or file:// URL."""
+    """(clone_url, branch, subdir, owner, repo) for a remote digest.
+
+    owner/repo are None for file:// URLs (the local fixture form).
+    Every segment is validated before anything is downloaded: a
+    subdir of ``../../etc`` must never digest outside the temp
+    clone, and a branch starting with ``-`` must never reach git
+    as an option.
+    """
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme == "file":
         local = Path(urllib.parse.unquote(parsed.path))
         if not str(local).strip("/"):
             raise ToolError("file:// URL has no path")
-        return str(local), None, None
+        return str(local), None, None, None, None
     host = (parsed.netloc or "").lower()
     if (parsed.scheme not in ("https", "http")
             or host not in ("github.com", "www.github.com")):
         raise ToolError("only github.com URLs are supported, got %s" % url)
-    parts = [p for p in parsed.path.split("/") if p]
+    parts = [urllib.parse.unquote(p)
+             for p in parsed.path.split("/") if p]
     if len(parts) < 2:
         raise ToolError("expected https://github.com/owner/repo, got %s" % url)
     owner, repo = parts[0], parts[1]
     if repo.endswith(".git"):
         repo = repo[:-4]
+    for segment in (owner, repo):
+        if segment in (".", "..") or not re.fullmatch(
+                r"[A-Za-z0-9_.-]+", segment):
+            raise ToolError("invalid owner/repo in URL: %s" % url)
     branch = subdir = None
     if len(parts) >= 3:
         if parts[2] not in ("tree", "blob") or len(parts) < 4:
             raise ToolError("expected /tree/<branch>/<subdir> after the repo, "
                             "got %s" % url)
         branch = parts[3]
+        if branch.startswith("-") or ".." in branch or any(
+                ch.isspace() for ch in branch):
+            raise ToolError("invalid branch in URL: %s" % url)
+        if any(seg in (".", "..") for seg in parts[4:]):
+            raise ToolError("subdir escapes the repository: %s" % url)
         subdir = "/".join(parts[4:]) or None
-    return "https://github.com/%s/%s.git" % (owner, repo), branch, subdir
+    return ("https://github.com/%s/%s.git" % (owner, repo),
+            branch, subdir, owner, repo)
+
+
+def _digest_github_repo_size_kb(owner, repo):
+    """Repo size in KB from the GitHub API, or None when unknown.
+
+    Unauthenticated and token-free: the request goes to
+    api.github.com only and carries no credentials. A 404 means
+    the repo is missing or private, which is refused with a clear
+    message; any other failure (rate limit, offline) returns None
+    and the post-clone byte cap still applies.
+    """
+    request = urllib.request.Request(
+        "https://api.github.com/repos/%s/%s"
+        % (urllib.parse.quote(owner), urllib.parse.quote(repo)),
+        headers={"Accept": "application/vnd.github+json",
+                 "User-Agent": "hukix-repo-digest"})
+    try:
+        with urllib.request.urlopen(request, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            raise ToolError(
+                "repository %s/%s not found or private; remote "
+                "digests only read public github.com repos"
+                % (owner, repo))
+        return None
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+    size = data.get("size") if isinstance(data, dict) else None
+    return size if isinstance(size, int) else None
 
 
 def _tree_bytes(root):
@@ -2838,7 +4079,15 @@ def _tree_bytes(root):
 
 def _digest_remote(ctx, url, pattern, max_chars):
     """Shallow-clone url to a temp dir and digest it with the local path."""
-    clone_url, branch, subdir = _digest_url_parts(url)
+    clone_url, branch, subdir, owner, repo = _digest_url_parts(url)
+    if owner is not None:
+        _require_network(ctx, "repo_digest")
+        size_kb = _digest_github_repo_size_kb(owner, repo)
+        if size_kb is not None and size_kb * 1024 > _DIGEST_URL_MAX_BYTES:
+            raise ToolError(
+                "repository %s/%s is %d KB, over the %d byte cap for "
+                "remote digests; refused before download"
+                % (owner, repo, size_kb, _DIGEST_URL_MAX_BYTES))
     tmpdir = Path(tempfile.mkdtemp(prefix="hukix-digest-"))
     try:
         target = tmpdir / "repo"
@@ -2846,13 +4095,25 @@ def _digest_remote(ctx, url, pattern, max_chars):
         if branch:
             cmd += ["--branch", branch]
         cmd += [clone_url, str(target)]
+        env = _child_env(ctx)
+        env["GIT_TERMINAL_PROMPT"] = "0"
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True,
-                                  timeout=180)
+                                  timeout=180, env=env,
+                                  stdin=subprocess.DEVNULL)
         except (OSError, subprocess.SubprocessError) as exc:
             raise ToolError("clone failed: %s" % exc)
         if proc.returncode != 0:
-            lines = (proc.stderr or proc.stdout or "").strip().splitlines()
+            detail = (proc.stderr or proc.stdout or "").strip()
+            if owner is not None and any(
+                    marker in detail for marker in (
+                        "Repository not found", "Authentication failed",
+                        "could not read Username", "not found")):
+                raise ToolError(
+                    "repository %s/%s not found or private; remote "
+                    "digests only read public github.com repos"
+                    % (owner, repo))
+            lines = detail.splitlines()
             raise ToolError("clone failed: %s"
                             % (lines[-1] if lines
                                else "git exited %d" % proc.returncode))
@@ -2861,6 +4122,8 @@ def _digest_remote(ctx, url, pattern, max_chars):
             raise ToolError("repository is %d bytes, over the %d byte cap for "
                             "remote digests" % (size, _DIGEST_URL_MAX_BYTES))
         base = target / subdir if subdir else target
+        if not _within_root(target.resolve(), base.resolve()):
+            raise ToolError("subdir escapes the repository: %s" % subdir)
         if not base.is_dir():
             raise ToolError("no such directory in the repository: %s" % subdir)
         # A fresh context rooted at the clone: the local digest then runs
@@ -4209,8 +5472,8 @@ def tool_search_code(ctx, pattern, glob=None, path="."):
 
 
 # --------------------------------------------------------------------------
-# LSP tool (issue #20): definitions, references and diagnostics from a
-# Python language server (pyright or jedi-language-server) over stdio.
+# LSP tool (issues #20, #276): definitions, references, diagnostics,
+# hover and rename from a Python language server (pyright or jedi-language-server) over stdio.
 #
 # The server is a fallible external dependency, like an MCP server: it
 # is started lazily on the first lsp call for a project (cached on the
@@ -4228,6 +5491,7 @@ def tool_search_code(ctx, pattern, glob=None, path="."):
 LSP_REQUEST_TIMEOUT = 30     # seconds for initialize / definition / references
 LSP_DIAGNOSTICS_TIMEOUT = 10  # seconds to wait for publishDiagnostics
 LSP_MAX_RESULTS = 100        # locations / diagnostics per result
+LSP_HOVER_MAX_CHARS = 4000   # hover text cap, like other tool output
 LSP_INSTALL_HINT = ("install one with 'pip install pyright' or "
                     "'pip install jedi-language-server', or point "
                     "HUKIX_LSP_PYTHON at a language-server command")
@@ -4337,6 +5601,8 @@ class LspClient:
                     "publishDiagnostics": {"relatedInformation": False},
                     "definition": {"linkSupport": False},
                     "references": {},
+                    "hover": {"contentFormat": ["markdown", "plaintext"]},
+                    "rename": {"prepareSupport": False},
                     "synchronization": {"didSave": False},
                 }},
                 "clientInfo": {"name": "hukix", "version": VERSION},
@@ -4494,14 +5760,16 @@ class LspClient:
             "version": version, "text": text}})
         return uri, True
 
-    def request_at(self, method, path, line, character):
-        """definition/references for a 1-based line/character."""
+    def request_at(self, method, path, line, character, extra=None):
+        """definition/references/hover/rename at a 1-based position."""
         uri, _fresh = self._ensure_open(path)
         params = {"textDocument": {"uri": uri},
                   "position": {"line": line - 1,
                                "character": character - 1}}
         if method == "textDocument/references":
             params["context"] = {"includeDeclaration": True}
+        if extra:
+            params.update(extra)
         return self._request(method, params,
                              label=method.rsplit("/", 1)[-1])
 
@@ -4691,10 +5959,206 @@ def _format_lsp_diagnostics(ctx, path, diagnostics):
     return "\n".join(lines)
 
 
-def tool_lsp(ctx, action, path, line=None, character=None):
-    if action not in ("definition", "references", "diagnostics"):
-        raise ToolError("lsp action must be 'definition', 'references' "
-                        "or 'diagnostics', not %r" % (action,))
+def _format_lsp_hover(ctx, result, path, line, character):
+    """Hover contents (MarkupContent, MarkedString, or a list of them)
+    as plain text, capped like other tool output."""
+    where = "%s:%d:%d" % (_lsp_display_path(ctx, path), line, character)
+    contents = (result or {}).get("contents") if isinstance(
+        result, dict) else None
+    parts = []
+
+    def collect(item):
+        if isinstance(item, str):
+            parts.append(item)
+        elif isinstance(item, dict):
+            value = item.get("value")
+            if isinstance(value, str) and value.strip():
+                language = item.get("language")
+                if language:
+                    parts.append("```%s\n%s\n```" % (language, value))
+                else:
+                    parts.append(value)
+        elif isinstance(item, list):
+            for sub in item:
+                collect(sub)
+
+    collect(contents)
+    text = "\n\n".join(part.strip() for part in parts if part.strip())
+    if not text:
+        return "no hover information at %s" % where
+    if len(text) > LSP_HOVER_MAX_CHARS:
+        text = (text[:LSP_HOVER_MAX_CHARS]
+                + "\n... [hover truncated %d chars]"
+                % (len(text) - LSP_HOVER_MAX_CHARS))
+    return "hover for %s:\n%s" % (where, text)
+
+
+def _lsp_position_offset(lines, starts, line, character):
+    """Byte-free character offset of an LSP position in `lines`.
+
+    LSP `character` counts UTF-16 code units, so a character outside
+    the BMP counts twice; convert instead of assuming Python indexes.
+    Raises ToolError for a position outside the file."""
+    if not isinstance(line, int) or isinstance(line, bool) \
+            or not isinstance(character, int) \
+            or isinstance(character, bool) or line < 0 or character < 0 \
+            or line >= len(lines):
+        raise ToolError("language server returned an invalid rename "
+                        "position (line %r, character %r) — nothing "
+                        "was written" % (line, character))
+    text = lines[line].rstrip("\r\n")
+    units = 0
+    for index, char in enumerate(text):
+        if units == character:
+            return starts[line] + index
+        units += 2 if ord(char) > 0xFFFF else 1
+        if units > character:
+            break
+    if units == character:
+        return starts[line] + len(text)
+    raise ToolError("language server returned a rename position past "
+                    "the end of line %d — nothing was written"
+                    % (line + 1))
+
+
+def _apply_lsp_workspace_edit(ctx, edit):
+    """Apply a rename WorkspaceEdit, checkpointing every touched file
+    so /undo reverts the rename. Every edit is validated — inside the
+    project root (symlinks resolved), existing UTF-8 file, sane
+    non-overlapping ranges — before anything is written, so a bad or
+    escaping edit refuses the whole rename with nothing written.
+    Returns (files_touched, edits_applied)."""
+    if not isinstance(edit, dict) or not edit:
+        return 0, 0
+    per_file = {}  # resolved Path -> [TextEdit, ...]
+
+    def add(uri, edits):
+        target = _lsp_path_from_uri(uri)
+        if target is None:
+            raise ToolError("language server returned a rename edit "
+                            "for a non-file URI %r — nothing was "
+                            "written" % (uri,))
+        resolved = target.resolve()
+        if not _within_root(ctx.root, resolved):
+            raise ToolError("refusing rename: the language server "
+                            "returned an edit outside the project "
+                            "root (%s) — nothing was written" % resolved)
+        if not isinstance(edits, list):
+            raise ToolError("language server returned malformed "
+                            "rename edits — nothing was written")
+        per_file.setdefault(resolved, []).extend(edits)
+
+    changes = edit.get("changes")
+    if changes is not None:
+        if not isinstance(changes, dict):
+            raise ToolError("language server returned a malformed "
+                            "WorkspaceEdit — nothing was written")
+        for uri, edits in changes.items():
+            add(uri, edits)
+    for change in edit.get("documentChanges") or []:
+        if not isinstance(change, dict) or "edits" not in change:
+            # CreateFile / RenameFile / DeleteFile resource operations
+            # are not applied: refuse rather than half-apply a rename.
+            raise ToolError("language server returned a rename with "
+                            "file create/rename/delete operations, "
+                            "which are not supported — nothing was "
+                            "written")
+        add((change.get("textDocument") or {}).get("uri"),
+            change.get("edits"))
+    if not per_file:
+        return 0, 0
+
+    planned = []  # (path, original_bytes, new_text, edit_count)
+    total = 0
+    for target in sorted(per_file, key=str):
+        if not target.is_file():
+            raise ToolError("refusing rename: %s does not exist — "
+                            "nothing was written"
+                            % _lsp_display_path(ctx, target))
+        raw = target.read_bytes()
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ToolError("refusing rename: %s is not UTF-8 — "
+                            "nothing was written"
+                            % _lsp_display_path(ctx, target))
+        lines = text.splitlines(keepends=True) or [""]
+        starts = []
+        offset = 0
+        for line_text in lines:
+            starts.append(offset)
+            offset += len(line_text)
+        spans = []
+        for item in per_file[target]:
+            if not isinstance(item, dict) \
+                    or not isinstance(item.get("newText"), str):
+                raise ToolError("language server returned a "
+                                "malformed rename edit — nothing "
+                                "was written")
+            rng = item.get("range") or {}
+            start = rng.get("start") or {}
+            end = rng.get("end") or {}
+            begin = _lsp_position_offset(
+                lines, starts, start.get("line"), start.get("character"))
+            finish = _lsp_position_offset(
+                lines, starts, end.get("line"), end.get("character"))
+            if finish < begin:
+                raise ToolError("language server returned a rename "
+                                "edit with end before start — "
+                                "nothing was written")
+            spans.append((begin, finish, item["newText"]))
+        spans.sort()
+        for previous, current in zip(spans, spans[1:]):
+            if current[0] < previous[1]:
+                raise ToolError("language server returned overlapping "
+                                "rename edits for %s — nothing was "
+                                "written"
+                                % _lsp_display_path(ctx, target))
+        new_text = text
+        for begin, finish, replacement in reversed(spans):
+            new_text = new_text[:begin] + replacement + new_text[finish:]
+        planned.append((target, raw, new_text, len(spans)))
+        total += len(spans)
+
+    checkpoint_mark = len(ctx.checkpoints)
+    written = []
+    try:
+        for target, _raw, new_text, _count in planned:
+            ctx.checkpoint(target)
+            _atomic_write_text(target, new_text)
+            written.append(target)
+    except OSError as e:
+        # Roll back anything already written and drop the checkpoints
+        # recorded for this rename, so /undo is not left pointing at a
+        # rename that never completed.
+        originals = {str(t): raw for t, raw, _n, _c in planned}
+        for target in written:
+            try:
+                target.write_bytes(originals[str(target)])
+            except OSError:
+                pass
+        del ctx.checkpoints[checkpoint_mark:]
+        raise ToolError("rename failed while writing (%s) — files "
+                        "already written were restored" % e)
+    for target, _raw, new_text, _count in planned:
+        written_bytes = new_text.replace("\n", os.linesep).encode("utf-8")
+        ctx.note_read(target, ctx._file_stamp(
+            target, hashlib.sha256(written_bytes).hexdigest()))
+    return len(planned), total
+
+
+def tool_lsp(ctx, action, path, line=None, character=None,
+             new_name=None):
+    if action not in ("definition", "references", "diagnostics",
+                      "hover", "rename"):
+        raise ToolError("lsp action must be 'definition', 'references', "
+                        "'diagnostics', 'hover' or 'rename', not %r"
+                        % (action,))
+    if action == "rename" and (not isinstance(new_name, str)
+                               or not new_name.isidentifier()
+                               or keyword.iskeyword(new_name)):
+        raise ToolError("lsp rename needs new_name to be a valid "
+                        "Python identifier, not %r" % (new_name,))
     target = _resolve(ctx, path)
     if not target.is_file():
         raise ToolError("no such file: %s" % path)
@@ -4712,8 +6176,22 @@ def tool_lsp(ctx, action, path, line=None, character=None):
         if action == "diagnostics":
             return _format_lsp_diagnostics(
                 ctx, target, client.diagnostics(target))
+        extra = {"newName": new_name} if action == "rename" else None
         result = client.request_at("textDocument/" + action, target,
-                                   line, character)
+                                   line, character, extra=extra)
+        if action == "hover":
+            return _format_lsp_hover(ctx, result, target, line,
+                                     character)
+        if action == "rename":
+            files, edits = _apply_lsp_workspace_edit(ctx, result)
+            if not edits:
+                return ("no rename edits returned for %s:%d:%d — "
+                        "nothing was written"
+                        % (_lsp_display_path(ctx, target), line,
+                           character))
+            return ("renamed to %s: %d edit(s) in %d file(s) "
+                    "(checkpointed — /undo reverts)"
+                    % (new_name, edits, files))
         return _format_lsp_locations(ctx, result, action, target,
                                      line, character)
     except ToolError:
@@ -6006,6 +7484,13 @@ def _shell_has_chaining(command):
     i = 0
     while i < len(text):
         ch = text[i]
+        if ch == "\\" and not in_single:
+            # An escaped character is literal: \" does not open a quote
+            # (so the ; after it still chains), and \$(...) does not
+            # substitute. Inside single quotes backslash is literal too,
+            # so it escapes nothing there.
+            i += 2
+            continue
         if ch == "'" and not in_double:
             in_single = not in_single
         elif ch == '"' and not in_single:
@@ -8051,11 +9536,13 @@ TOOL_FUNCS = {
     "read_file": tool_read_file,
     "read_many_files": tool_read_many_files,
     "view_image": tool_view_image,
+    "read_pdf": tool_read_pdf,
     "write_file": tool_write_file,
     "edit_file": tool_edit_file,
     "delete_file": tool_delete_file,
     "move_file": tool_move_file,
     "remember": tool_remember,
+    "log_error": tool_log_error,
     "list_files": tool_list_files,
     "repo_digest": tool_repo_digest,
     "repo_diagram": tool_repo_diagram,
@@ -8092,6 +9579,7 @@ TOOL_FUNCS = {
 }
 
 WRITE_TOOLS = {"write_file", "edit_file", "delete_file", "move_file", "remember",
+               "log_error",
                "run_shell", "shell_session", "write_stdin",
                "scaffold_project", "make_audio", "make_video", "make_automation",
                "remove_automation", "repo_wiki"}
@@ -8104,8 +9592,8 @@ WRITE_TOOLS = {"write_file", "edit_file", "delete_file", "move_file", "remember"
 # built-in explore/plan roles are restricted to exactly this set, and
 # a selftest pins READ_ONLY_TOOLS and WRITE_TOOLS disjoint.
 READ_ONLY_TOOLS = frozenset({
-    "read_file", "read_many_files", "view_image", "list_files", "repo_digest", "repo_diagram",
-    "setup_manual", "grep",
+    "read_file", "read_many_files", "view_image", "read_pdf", "list_files",
+    "repo_digest", "repo_diagram", "setup_manual", "grep",
     "search_code", "lsp", "task_output", "read_url", "web_search", "site_info",
     "site_check", "loophalt_scan", "use_skill", "list_automations",
     "git_info",
@@ -8354,6 +9842,17 @@ def run_tool(ctx, name, args):
         fn = TOOL_FUNCS.get(name)
         if fn is None:
             return "error: unknown tool %s" % name
+        # lsp is read-only except rename, which writes: plan mode and
+        # read-only sub-agent roles (allowed list inside READ_ONLY_TOOLS)
+        # refuse rename while keeping the other actions available.
+        if name == "lsp" and (args or {}).get("action") == "rename" \
+                and (ctx.plan_mode or (agent_def is not None
+                     and agent_def.get("allowed_tools") is not None
+                     and set(agent_def["allowed_tools"])
+                     <= set(READ_ONLY_TOOLS))):
+            return ("error: plan mode / read-only role — lsp rename "
+                    "writes files and is blocked. Present your plan to "
+                    "the user; writes unlock when plan mode is off.")
         if ctx.plan_mode and name in WRITE_TOOLS:
             return ("error: plan mode is ON — %s is blocked. Present your plan to the user; "
                     "writes, edits, shell commands and scaffolding unlock when the user "
@@ -8374,7 +9873,10 @@ def run_tool(ctx, name, args):
             result = "error: %s: %s" % (type(e).__name__, e)
         finally:
             ctx.auto_yes = saved_auto_yes
-        if name in ("write_file", "edit_file") and not result.startswith("error"):
+        if (name in ("write_file", "edit_file")
+                or (name == "lsp"
+                    and (args or {}).get("action") == "rename")) \
+                and not result.startswith("error"):
             result += _run_hook(ctx, "after_write")
         if name in ("write_file", "edit_file", "delete_file",
                     "move_file") and not result.startswith("error"):
@@ -8387,9 +9889,14 @@ def run_tool(ctx, name, args):
                 pass
         if name in UNTRUSTED_TOOLS and not result.startswith("error"):
             result = wrap_untrusted_content(name, result)
+    if isinstance(result, str) and result.startswith("error"):
+        # Self Teacher (issue #362): a failed tool call goes in the
+        # error diary (best-effort; early refusals above - plan mode,
+        # permissions, hooks - are not agent mistakes and stay out).
+        _record_tool_error(ctx, name, result)
     post = run_lifecycle_hook(ctx, "PostToolUse",
-                              {"tool_name": name, "tool_input": args or {},
-                               "tool_response": result})
+                               {"tool_name": name, "tool_input": args or {},
+                                "tool_response": result})
     if post["output"]:
         result += "\n[hook PostToolUse exit 0] %s" % post["output"][:800]
     return result
@@ -10737,9 +12244,165 @@ def _anthropic_cache_messages(messages):
     return messages
 
 
+# --------------------------------------------------------------------------
+# Text-protocol tool calling (issue #31).
+#
+# Some models — many local and smaller ones — cannot emit native
+# tool calls, so a provider whose `supports_native_tool_calls`
+# capability flag is False gets no `tools` payload at all. Instead
+# the system prompt carries the tool catalogue and one documented
+# text format, a fenced block per call:
+#
+#     ```tool_call
+#     {"name": "read_file", "args": {"path": "README.md"}}
+#     ```
+#
+# Responses are parsed back into the internal tool-call format;
+# history is rendered the same way (past calls as blocks, results
+# as "[tool result: <name>]" user text) so the model sees one
+# consistent protocol. A block that cannot be parsed becomes a
+# call with args_error, which the agent loop already handles with
+# its capped re-ask (MAX_REQUERIES) instead of executing anything.
+# Native-tool models are completely unaffected: the flag defaults
+# to True and every payload below is byte-identical for them.
+# --------------------------------------------------------------------------
+
+_TEXT_TOOL_CALL_RE = re.compile(r"```tool_call[ \t]*\n(.*?)```", re.DOTALL)
+
+
+def _native_tool_calls(provider):
+    return getattr(provider, "supports_native_tool_calls", True)
+
+
+def _text_tool_catalogue():
+    """One line per exposed tool: name, parameters, description."""
+    lines = []
+    for t in all_tool_specs():
+        props, required = _spec_schema(t)
+        params = []
+        for name, schema in props.items():
+            kind = (schema or {}).get("type", "value")
+            params.append("%s: %s%s" % (
+                name, kind, " (required)" if name in required else ""))
+        desc = " ".join((t.get("description") or "").split())[:300]
+        lines.append("- %s(%s) — %s" % (t["name"], ", ".join(params), desc))
+    return "\n".join(lines)
+
+
+def _text_protocol_system(system):
+    """System prompt plus the text tool-calling protocol."""
+    return (system + "\n\n"
+            "## Tool calling (text protocol)\n"
+            "This model has no native function calling, so tools are "
+            "called in plain text. To call a tool, emit a fenced block "
+            "exactly like this:\n\n"
+            "```tool_call\n"
+            "{\"name\": \"read_file\", \"args\": {\"path\": \"README.md\"}}\n"
+            "```\n\n"
+            "Rules: one JSON object per block, with \"name\" (a tool "
+            "name from the list below) and \"args\" (an object of its "
+            "parameters). Emit one block per call; several blocks in "
+            "one reply run in order. After the block(s), stop and wait "
+            "— results come back as user messages starting with "
+            "\"[tool result: <name>]\". Never invent a result. When "
+            "the task is done, reply in plain text with no tool_call "
+            "block.\n\nAvailable tools:\n" + _text_tool_catalogue())
+
+
+def _render_text_tool_call(tc):
+    return "```tool_call\n%s\n```" % json.dumps(
+        {"name": tc.get("name", ""), "args": tc.get("args") or {}})
+
+
+def _messages_as_text(messages):
+    """Internal history rendered for a text-protocol model: past
+    calls as tool_call blocks, results as labelled user text."""
+    out = []
+    for m in messages:
+        if m["role"] == "assistant":
+            content = m.get("content") or ""
+            for tc in m.get("tool_calls", []):
+                block = _render_text_tool_call(tc)
+                content = (content + "\n" + block) if content else block
+            out.append({"role": "assistant", "content": content})
+        elif m["role"] == "tool":
+            out.append({"role": "user",
+                        "content": "[tool result: %s]\n%s"
+                                   % (m.get("name", "tool"),
+                                      m.get("content") or "")})
+        else:
+            out.append({"role": m["role"],
+                        "content": m.get("content") or ""})
+    return out
+
+
+def _parse_text_tool_calls(text):
+    """Split a text-protocol reply into (clean_text, tool_calls).
+
+    Unparseable blocks become calls with args_error (never executed;
+    the loop re-asks, capped), keeping the tool name when one can
+    be recovered so the correction message can name it.
+    """
+    calls = []
+
+    def _take(match):
+        raw = match.group(1).strip()
+        call = {"id": "text-%d" % len(calls), "name": "unknown",
+                "args": {}}
+        try:
+            obj = json.loads(raw)
+        except json.JSONDecodeError as e:
+            name = re.search(r'"name"\s*:\s*"([^"]+)"', raw)
+            if name:
+                call["name"] = name.group(1)
+            call["args_error"] = "not valid JSON (%s)" % e.msg
+            call["args_raw"] = raw
+            calls.append(call)
+            return ""
+        if not isinstance(obj, dict) or not isinstance(
+                obj.get("name"), str) or not obj["name"]:
+            call["args_error"] = ("expected a JSON object with a "
+                                  "\"name\" string and an \"args\" object")
+            call["args_raw"] = raw
+            calls.append(call)
+            return ""
+        call["name"] = obj["name"]
+        args = obj.get("args", obj.get("arguments", {}))
+        if isinstance(args, str):
+            args, err = _decode_call_args(args)
+            if err:
+                call["args_error"] = err
+                call["args_raw"] = raw
+                calls.append(call)
+                return ""
+        if not isinstance(args, dict):
+            call["args_error"] = ("expected a JSON object, got %s"
+                                  % type(args).__name__)
+            call["args_raw"] = raw
+            calls.append(call)
+            return ""
+        call["args"] = args
+        calls.append(call)
+        return ""
+
+    clean = _TEXT_TOOL_CALL_RE.sub(_take, text or "")
+    clean = re.sub(r"\n{3,}", "\n\n", clean).strip()
+    return clean, calls
+
+
+def _finish_text_response(resp):
+    """Parse tool_call blocks out of a provider reply's text."""
+    clean, calls = _parse_text_tool_calls(resp.get("text") or "")
+    resp = dict(resp)
+    resp["text"] = clean
+    resp["tool_calls"] = list(resp.get("tool_calls") or []) + calls
+    return resp
+
+
 class AnthropicProvider:
     name = "anthropic"
     supports_vision = True
+    supports_native_tool_calls = True
 
     def __init__(self, api_key, model):
         self.api_key = api_key
@@ -10752,7 +12415,9 @@ class AnthropicProvider:
         configured; the clone keeps the key, so no new credential is
         needed. The original provider is untouched.
         """
-        return AnthropicProvider(self.api_key, model)
+        clone = AnthropicProvider(self.api_key, model)
+        clone.supports_native_tool_calls = _native_tool_calls(self)
+        return clone
 
     def _convert(self, messages):
         out = []
@@ -10792,17 +12457,16 @@ class AnthropicProvider:
         return out
 
     def chat(self, system, messages):
-        tools = [{"name": t["name"], "description": t["description"],
-                  "input_schema": {"type": "object",
-                                   "properties": _spec_schema(t)[0],
-                                   "required": _spec_schema(t)[1]}}
-                 for t in all_tool_specs()]
+        native = _native_tool_calls(self)
+        payload = {"model": self.model, "max_tokens": 8192,
+                   "system": _anthropic_system_payload(
+                       system if native else _text_protocol_system(system)),
+                   "messages": _anthropic_cache_messages(self._convert(
+                       messages if native else _messages_as_text(messages)))}
+        if native:
+            payload["tools"] = self._tools_payload()
         data = _http_json(
-            "https://api.anthropic.com/v1/messages",
-            {"model": self.model, "max_tokens": 8192,
-             "system": _anthropic_system_payload(system),
-             "messages": _anthropic_cache_messages(self._convert(messages)),
-             "tools": _anthropic_cache_tools(tools)},
+            "https://api.anthropic.com/v1/messages", payload,
             {"x-api-key": self.api_key, "anthropic-version": "2023-06-01"})
         text, calls = "", []
         for block in data.get("content", []):
@@ -10822,13 +12486,14 @@ class AnthropicProvider:
                     call["args_raw"] = json.dumps(raw_input)
                 calls.append(call)
         usage = data.get("usage") or {}
-        return {"text": text, "tool_calls": calls,
+        resp = {"text": text, "tool_calls": calls,
                 "usage": _usage(usage.get("input_tokens", 0),
                                 usage.get("output_tokens", 0),
                                 cached_input=usage.get(
                                     "cache_read_input_tokens", 0),
                                 cache_creation_input=usage.get(
                                     "cache_creation_input_tokens", 0))}
+        return resp if native else _finish_text_response(resp)
 
     def _tools_payload(self):
         return _anthropic_cache_tools(
@@ -10907,20 +12572,33 @@ class AnthropicProvider:
         return {"text": text, "tool_calls": calls, "usage": usage}
 
     def chat_stream(self, system, messages, on_text):
+        native = _native_tool_calls(self)
+        payload = {"model": self.model, "max_tokens": 8192,
+                   "system": _anthropic_system_payload(
+                       system if native else _text_protocol_system(system)),
+                   "messages": _anthropic_cache_messages(self._convert(
+                       messages if native else _messages_as_text(messages))),
+                   "stream": True}
+        if native:
+            payload["tools"] = self._tools_payload()
         events = _http_sse(
-            "https://api.anthropic.com/v1/messages",
-            {"model": self.model, "max_tokens": 8192,
-             "system": _anthropic_system_payload(system),
-             "messages": _anthropic_cache_messages(self._convert(messages)),
-             "tools": self._tools_payload(),
-             "stream": True},
+            "https://api.anthropic.com/v1/messages", payload,
             {"x-api-key": self.api_key, "anthropic-version": "2023-06-01"})
-        return self._parse_stream(events, on_text)
+        if native:
+            return self._parse_stream(events, on_text)
+        # Buffer the stream: tool_call blocks are protocol, not prose
+        # for the user's terminal. Show the cleaned text once parsed.
+        resp = _finish_text_response(
+            self._parse_stream(events, lambda chunk: None))
+        if resp["text"]:
+            on_text(resp["text"])
+        return resp
 
 
 class OpenAIProvider:
     name = "openai"
     supports_vision = True
+    supports_native_tool_calls = True
 
     def __init__(self, api_key, model, base_url="https://api.openai.com/v1"):
         self.api_key = api_key
@@ -10937,6 +12615,8 @@ class OpenAIProvider:
         """
         clone = OpenAIProvider(self.api_key, model, self.base_url)
         clone.name = self.name
+        clone.supports_native_tool_calls = _native_tool_calls(self)
+        clone.supports_vision = getattr(self, "supports_vision", True)
         if hasattr(self, "context_budget"):
             clone.context_budget = self.context_budget
         return clone
@@ -10974,16 +12654,15 @@ class OpenAIProvider:
         return out
 
     def chat(self, system, messages):
-        tools = [{"type": "function",
-                  "function": {"name": t["name"], "description": t["description"],
-                               "parameters": {"type": "object",
-                                              "properties": _spec_schema(t)[0],
-                                              "required": _spec_schema(t)[1]}}}
-                 for t in all_tool_specs()]
+        native = _native_tool_calls(self)
+        payload = {"model": self.model,
+                   "messages": self._convert(
+                       system if native else _text_protocol_system(system),
+                       messages if native else _messages_as_text(messages))}
+        if native:
+            payload["tools"] = self._tools_payload()
         data = _http_json(
-            self.base_url + "/chat/completions",
-            {"model": self.model, "messages": self._convert(system, messages),
-             "tools": tools},
+            self.base_url + "/chat/completions", payload,
             {"Authorization": "Bearer " + self.api_key})
         msg = (data.get("choices") or [{}])[0].get("message") or {}
         calls = []
@@ -10996,12 +12675,13 @@ class OpenAIProvider:
                 call["args_raw"] = fn.get("arguments") or ""
             calls.append(call)
         usage = data.get("usage") or {}
-        return {"text": msg.get("content") or "", "tool_calls": calls,
+        resp = {"text": msg.get("content") or "", "tool_calls": calls,
                 "usage": _usage(
                     usage.get("prompt_tokens", 0),
                     usage.get("completion_tokens", 0),
                     cached_input=(usage.get("prompt_tokens_details")
                                   or {}).get("cached_tokens", 0))}
+        return resp if native else _finish_text_response(resp)
 
     def _tools_payload(self):
         return [{"type": "function",
@@ -11057,13 +12737,25 @@ class OpenAIProvider:
         return {"text": text, "tool_calls": calls, "usage": usage}
 
     def chat_stream(self, system, messages, on_text):
+        native = _native_tool_calls(self)
+        payload = {"model": self.model,
+                   "messages": self._convert(
+                       system if native else _text_protocol_system(system),
+                       messages if native else _messages_as_text(messages)),
+                   "stream": True,
+                   "stream_options": {"include_usage": True}}
+        if native:
+            payload["tools"] = self._tools_payload()
         events = _http_sse(
-            self.base_url + "/chat/completions",
-            {"model": self.model, "messages": self._convert(system, messages),
-             "tools": self._tools_payload(), "stream": True,
-             "stream_options": {"include_usage": True}},
+            self.base_url + "/chat/completions", payload,
             {"Authorization": "Bearer " + self.api_key})
-        return self._parse_stream(events, on_text)
+        if native:
+            return self._parse_stream(events, on_text)
+        resp = _finish_text_response(
+            self._parse_stream(events, lambda chunk: None))
+        if resp["text"]:
+            on_text(resp["text"])
+        return resp
 
 
 def _model_env():
@@ -11135,6 +12827,7 @@ class GeminiProvider:
     """
     name = "gemini"
     supports_vision = True
+    supports_native_tool_calls = True
 
     def __init__(self, api_key, model):
         self.api_key = api_key
@@ -11200,7 +12893,9 @@ class GeminiProvider:
 
         The original provider is untouched.
         """
-        return GeminiProvider(self.api_key, model)
+        clone = GeminiProvider(self.api_key, model)
+        clone.supports_native_tool_calls = _native_tool_calls(self)
+        return clone
 
     def _convert(self, messages):
         contents = []
@@ -11272,7 +12967,14 @@ class GeminiProvider:
                                 cached_input=usage.get(
                                     "cachedContentTokenCount", 0))}
 
-    def chat(self, system, messages):
+    def _payload(self, system, messages):
+        if not _native_tool_calls(self):
+            # Text protocol: no tools, and no explicit cache either —
+            # the cache holds the tool declarations this mode omits.
+            return {
+                "system_instruction": {"parts": [{
+                    "text": _text_protocol_system(system)}]},
+                "contents": self._convert(_messages_as_text(messages))}
         decls = [{"name": t["name"], "description": t["description"],
                   "parameters": {"type": "object",
                                  "properties": _spec_schema(t)[0],
@@ -11284,18 +12986,20 @@ class GeminiProvider:
             # system_instruction or tools — both live in the cache.
             # The cache holds no contents, so the conversation still
             # goes in full and nothing is duplicated.
-            payload = {"cachedContent": cache,
-                       "contents": self._convert(messages)}
-        else:
-            payload = {"system_instruction": {"parts": [{"text": system}]},
-                       "contents": self._convert(messages),
-                       "tools": [{"function_declarations": decls}]}
+            return {"cachedContent": cache,
+                    "contents": self._convert(messages)}
+        return {"system_instruction": {"parts": [{"text": system}]},
+                "contents": self._convert(messages),
+                "tools": [{"function_declarations": decls}]}
+
+    def chat(self, system, messages):
         data = _http_json(
             "https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent"
             % self.model,
-            payload,
+            self._payload(system, messages),
             {"x-goog-api-key": self.api_key})
-        return self._parse(data)
+        resp = self._parse(data)
+        return resp if _native_tool_calls(self) else _finish_text_response(resp)
 
     def _parse_stream(self, events, on_text):
         text, calls = "", []
@@ -11311,25 +13015,18 @@ class GeminiProvider:
         return {"text": text, "tool_calls": calls, "usage": usage}
 
     def chat_stream(self, system, messages, on_text):
-        decls = [{"name": t["name"], "description": t["description"],
-                  "parameters": {"type": "object",
-                                 "properties": _spec_schema(t)[0],
-                                 "required": _spec_schema(t)[1]}}
-                 for t in all_tool_specs()]
-        cache = self._ensure_cache(system, decls)
-        if cache:
-            payload = {"cachedContent": cache,
-                       "contents": self._convert(messages)}
-        else:
-            payload = {"system_instruction": {"parts": [{"text": system}]},
-                       "contents": self._convert(messages),
-                       "tools": [{"function_declarations": decls}]}
         events = _http_sse(
             "https://generativelanguage.googleapis.com/v1beta/models/%s:streamGenerateContent?alt=sse"
             % self.model,
-            payload,
+            self._payload(system, messages),
             {"x-goog-api-key": self.api_key})
-        return self._parse_stream(events, on_text)
+        if _native_tool_calls(self):
+            return self._parse_stream(events, on_text)
+        resp = _finish_text_response(
+            self._parse_stream(events, lambda chunk: None))
+        if resp["text"]:
+            on_text(resp["text"])
+        return resp
 
 
 def _connector_key(credential_name):
@@ -11444,6 +13141,7 @@ class FakeProvider:
     """
 
     name = "fake"
+    supports_native_tool_calls = True
     supports_vision = False  # issue #19: scripted replies cannot see images
 
     def __init__(self, script, model="fake-model", context_budget=None):
@@ -11464,6 +13162,7 @@ class FakeProvider:
         its own request log. The original provider is untouched.
         """
         clone = FakeProvider(list(self.script), model=model)
+        clone.supports_native_tool_calls = _native_tool_calls(self)
         if hasattr(self, "context_budget"):
             clone.context_budget = self.context_budget
         return clone
@@ -11581,7 +13280,7 @@ class FakeProvider:
         return req
 
 
-def make_provider(provider_name=None, model=None):
+def _make_provider(provider_name=None, model=None):
     provider_name = (provider_name or os.environ.get("HUKIX_PROVIDER")
                      or os.environ.get("LOOPHALT_AGENT_PROVIDER")
                      or "").strip().lower()
@@ -11735,6 +13434,25 @@ def make_provider(provider_name=None, model=None):
         "for a local model with no key")
 
 
+def make_provider(provider_name=None, model=None, text_tool_calls=None):
+    """Build a provider, applying the tool-calling capability flag.
+
+    ``text_tool_calls`` True marks the model as having no native
+    function calling (issue #31): tools go through the text
+    protocol instead. None (the default) reads
+    HUKIX_TEXT_TOOL_CALLS (legacy NEXVORA_TEXT_TOOL_CALLS also
+    honoured); native models are otherwise untouched.
+    """
+    provider = _make_provider(provider_name, model)
+    if text_tool_calls is None:
+        text_tool_calls = (os.environ.get("HUKIX_TEXT_TOOL_CALLS", "")
+                           or os.environ.get(
+                               "NEXVORA_TEXT_TOOL_CALLS", "")
+                           ).strip().lower() in ("1", "true", "yes", "on")
+    provider.supports_native_tool_calls = not text_tool_calls
+    return provider
+
+
 # Failure classes that may fall back to the next configured model
 # (issue #15). Auth errors never fall back or retry: a bad key will not
 # fix itself on another model. Context-overflow is handled separately —
@@ -11797,7 +13515,8 @@ def _provider_label(provider):
 def _describe_call(name, args):
     if name == "run_shell":
         return "$ %s" % args.get("command", "")
-    if name in ("read_file", "write_file", "edit_file", "view_image"):
+    if name in ("read_file", "write_file", "edit_file", "view_image",
+                "read_pdf"):
         return "%s %s" % (name, args.get("path", ""))
     if name == "grep":
         return "grep %r" % args.get("pattern", "")
@@ -12787,7 +14506,8 @@ CONFIG_KEYS = {"provider", "model", "small_model", "max_steps", "shell_timeout",
                "allow_shell", "hooks", "mcp_servers", "require_prior_read",
                "max_tool_output_chars", "shell_env_allowlist", "no_network",
                "max_budget_usd", "session_token_budget",
-               "token_budget_warn_threshold", "fallback_models", "pricing"}
+               "token_budget_warn_threshold", "fallback_models", "pricing",
+               "text_tool_calls"}
 
 MEMORY_FILES = ("HUKIX.md", "AGENTS.md", "CLAUDE.md")
 
@@ -13828,6 +15548,67 @@ def _export_text(value):
     return _redact_secrets(strip_untrusted_markers(text))
 
 
+def _image_placeholder(value):
+    """Placeholder for an image payload in an export (issue #395).
+
+    Names the media type when the payload carries one, never the
+    payload itself, so an export stays small and carries no base64
+    blobs. ``value`` is an image content block or a tool message's
+    attached image dict.
+    """
+    media = ""
+    candidates = [value]
+    if isinstance(value, dict):
+        for key in ("source", "inline_data", "image_url"):
+            if isinstance(value.get(key), dict):
+                candidates.append(value[key])
+    for candidate in candidates:
+        if not isinstance(candidate, dict):
+            continue
+        for key in ("media_type", "mime_type", "mediaType"):
+            found = candidate.get(key)
+            if isinstance(found, str) and found.strip():
+                media = " ".join(found.split())[:80]
+                break
+        if media:
+            break
+    return "[image: %s]" % media if media else "[image]"
+
+
+def _export_content_text(value):
+    """Readable export text for one message's content (issue #395).
+
+    Saved messages carry plain-string content, but a live session can
+    hold structured content blocks. Text blocks render as their text;
+    image blocks render as a placeholder (see _image_placeholder);
+    any other block keeps its JSON form. Non-list content passes
+    through unchanged for _export_text to render and redact.
+    """
+    if not isinstance(value, list):
+        return value
+    parts = []
+    for block in value:
+        if isinstance(block, str):
+            parts.append(block)
+        elif isinstance(block, dict):
+            btype = str(block.get("type") or "")
+            source = block.get("source")
+            is_image = ("image" in btype or "image_url" in block
+                        or "inline_data" in block
+                        or (isinstance(source, dict) and "data" in source))
+            if is_image:
+                parts.append(_image_placeholder(block))
+            elif isinstance(block.get("text"), str):
+                parts.append(block["text"])
+            elif isinstance(block.get("content"), str):
+                parts.append(block["content"])
+            else:
+                parts.append(json.dumps(block, indent=2, default=str))
+        else:
+            parts.append(str(block))
+    return "\n".join(parts)
+
+
 def _md_fence(text, info=""):
     """A fenced code block whose fence outlasts any backticks inside."""
     longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
@@ -13853,6 +15634,9 @@ def render_session_markdown(data, name=None):
     Long tool results and tool-call arguments are truncated with a
     note. Header fields the payload does not carry (sessions saved
     before provider/model/usage were recorded) say so plainly.
+    A payload with todos gets a task-list section; structured
+    content blocks render as text with image payloads replaced by
+    placeholders (issue #395).
     """
     data = data if isinstance(data, dict) else {}
     usage = data.get("usage")
@@ -13899,11 +15683,33 @@ def render_session_markdown(data, name=None):
     else:
         lines.append("- Cost: not recorded")
     lines.append("")
+    # Issue #395: the saved payload records the session's todo plan
+    # (see restore_session_checkpoints); render it as a task list
+    # instead of dropping it. Sessions saved before todos were
+    # persisted have no usable "todos" and get no section.
+    raw_todos = data.get("todos")
+    if isinstance(raw_todos, list):
+        todo_lines = []
+        for item in raw_todos:
+            if not isinstance(item, dict) or "text" not in item:
+                continue
+            status = item.get("status", "pending")
+            if status not in ("pending", "in_progress", "done"):
+                status = "pending"
+            text = " ".join(_export_text(item["text"]).split())
+            if not text:
+                continue
+            suffix = " (in progress)" if status == "in_progress" else ""
+            todo_lines.append("- [%s] %s%s"
+                              % ("x" if status == "done" else " ",
+                                 text, suffix))
+        if todo_lines:
+            lines += ["## Todos", ""] + todo_lines + [""]
     for message in data.get("messages") or []:
         if not isinstance(message, dict):
             continue
         role = message.get("role") or "message"
-        content = _export_text(message.get("content"))
+        content = _export_text(_export_content_text(message.get("content")))
         if role == "user":
             lines += ["## User", "", content, ""]
         elif role == "assistant":
@@ -13926,6 +15732,12 @@ def render_session_markdown(data, name=None):
                       % _export_text(message.get("name") or "tool"), ""]
             shown, note = _truncate_for_export(content)
             lines += [_md_fence(shown) + note, ""]
+            # A live session's view_image result carries the image
+            # payload on the message; saved sessions strip it. Either
+            # way the export names it, never embeds it (issue #395).
+            if isinstance(message.get("image"), dict):
+                lines += [_export_text(_image_placeholder(message["image"])),
+                          ""]
         else:
             lines += ["## %s" % _export_text(str(role).title()), "",
                       content, ""]
@@ -13935,7 +15747,9 @@ def render_session_markdown(data, name=None):
 def export_session(name, output=None):
     """`hukix sessions export <name>`: Markdown to stdout or a file.
 
-    Returns 0 on success, 2 when no such saved session exists.
+    Returns 0 on success, 2 when no such saved session exists or the
+    --output path cannot be written (issue #395: a clean error, not a
+    traceback). Parent directories of --output are created as needed.
     """
     data = load_session_data(name)
     if data is None:
@@ -13944,7 +15758,14 @@ def export_session(name, output=None):
         return 2
     text = render_session_markdown(data, name=name or "last")
     if output:
-        Path(output).write_text(text, encoding="utf-8")
+        try:
+            target = Path(output)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text, encoding="utf-8")
+        except OSError as e:
+            print("error: could not write export to %s: %s" % (output, e),
+                  file=sys.stderr)
+            return 2
         print("Exported to %s" % output)
     else:
         sys.stdout.write(text)
@@ -16410,6 +18231,9 @@ def validate_config_data(data, path=".hukix.json"):
                             or rate < 0):
                         error("pricing.%s.%s" % (key, rate_key),
                               "a non-negative number", rate)
+    if "text_tool_calls" in data and not isinstance(
+            data["text_tool_calls"], bool):
+        error("text_tool_calls", "a boolean", data["text_tool_calls"])
     if "hooks" in data:
         value = data["hooks"]
         if not isinstance(value, dict):
@@ -17176,6 +19000,7 @@ REPL_COMMANDS = [
                       "discovered models), or switch to a named model"),
     ("/plan", "toggle plan mode (read-only until a plan is approved)"),
     ("/undo", "revert the last file change"),
+    ("/undo-task", "revert every file change from the last task (conversation kept; repeat to step back further)"),
     ("/diff", "show everything this session has changed"),
     ("/commit [hint]", "draft a commit message from the session diff and commit the session-changed files after confirmation"),
     ("/copy [code]", "copy the last response to the clipboard via OSC 52 "
@@ -17186,6 +19011,9 @@ REPL_COMMANDS = [
     ("/skills", "list skills and their source"),
     ("/agents", "list sub-agent definitions and their source"),
     ("/memory", "list auto-memory facts and their origin"),
+    ("/diary [weekly|add <category> <summary>]", "list the error diary, "
+     "run its weekly review (promoting recurring lessons to auto-memory), "
+     "or record an error"),
     ("/init", "scan the project and draft a starter memory file (HUKIX.md)"),
     ("/scan [path]", "run the Loophalt security scan on a path"),
     ("/save [name]", "save the session (default name: last)"),
@@ -17473,6 +19301,45 @@ def handle_repl_command(line, session, input_fn=None):
     if line == "/memory":
         print(format_auto_memory(ctx.root))
         return True
+    if line == "/diary" or line.startswith("/diary "):
+        arg = line[len("/diary"):].strip()
+        if arg == "weekly":
+            review, promoted, already = promote_weekly_lessons(
+                ctx.root, ctx=ctx)
+            print(format_weekly_review(review))
+            if promoted:
+                print("Promoted to auto-memory (%s):" % AUTO_MEMORY_REL)
+                for fact in promoted:
+                    print("- %s" % fact)
+            if already:
+                print("%d lesson(s) already in auto-memory."
+                      % len(already))
+            return True
+        if arg == "add" or arg.startswith("add "):
+            parts = arg[3:].strip().split(None, 1)
+            if len(parts) < 2:
+                print("error: /diary add <category> <summary>")
+                return True
+            try:
+                record_error_entry(
+                    ctx.root, parts[0], parts[1],
+                    source=("session %s" % ctx.session_name
+                            if getattr(ctx, "session_name", None)
+                            else "current session"),
+                    checkpoint_fn=ctx.checkpoint)
+            except ToolError as e:
+                print("error: %s" % e)
+                return True
+            print("logged in %s: [%s] %s" % (
+                ERROR_DIARY_REL, _normalise_error_category(parts[0]),
+                _diary_clean_text(parts[1])))
+            return True
+        if arg:
+            print("error: /diary takes no argument, `weekly`, or "
+                  "`add <category> <summary>`")
+            return True
+        print(format_error_diary(ctx.root))
+        return True
     if line == "/plan":
         ctx.plan_mode = not ctx.plan_mode
         print("Plan mode %s." % ("ON — I can only look, not touch" if ctx.plan_mode
@@ -17480,6 +19347,21 @@ def handle_repl_command(line, session, input_fn=None):
         return True
     if line == "/undo":
         print(ctx.undo_last())
+        return True
+    if line == "/undo-task":
+        result = ctx.undo_last_task()
+        checkpoint = result["checkpoint"]
+        if checkpoint is None:
+            print("Nothing to undo — no task has run yet.")
+        elif not result["undone"]:
+            print("Last task made no file changes — nothing to undo.")
+        else:
+            for note in result["undone"]:
+                print(note)
+            label = checkpoint.get("label") or "last task"
+            print("Undid %r: %d file change(s) reverted. Conversation "
+                  "kept; /undo-task again steps back one more task."
+                  % (label, len(result["undone"])))
         return True
     if line == "/diff":
         print(format_session_diff(ctx))
@@ -17659,11 +19541,16 @@ def handle_repl_command(line, session, input_fn=None):
             data = {"messages": session.messages,
                     "root": str(ctx.root),
                     "saved_at": datetime.now().isoformat(timespec="seconds"),
+                    "todos": copy.deepcopy(ctx.todos or []),
                     **_session_save_kwargs(ctx, session.provider)}
         out_path = ctx.root / (re.sub(r"[^A-Za-z0-9_.-]+", "-", name)
                                + ".md")
-        out_path.write_text(render_session_markdown(data, name=name),
-                            encoding="utf-8")
+        try:
+            out_path.write_text(render_session_markdown(data, name=name),
+                                encoding="utf-8")
+        except OSError as e:
+            print("Could not write export to %s: %s" % (out_path, e))
+            return True
         print("Exported to %s" % out_path)
         return True
     if line == "/sessions" or line.startswith("/sessions "):
@@ -17966,6 +19853,45 @@ def _build_wiki_parser():
     return wiki_ap
 
 
+def _build_diary_parser():
+    diary_ap = argparse.ArgumentParser(
+        prog="hukix diary",
+        description="The Self Teacher error diary (issue #362): mistakes "
+                    "kept in .hukix/error-diary.md. Failed tool calls are "
+                    "recorded automatically; `add` records one by hand, "
+                    "and `weekly` reviews the past seven days and "
+                    "promotes recurring lessons into auto-memory.")
+    diary_ap.add_argument("--cwd", default=".",
+                          help="project root (default: current directory)")
+    sub = diary_ap.add_subparsers(dest="action", metavar="COMMAND")
+    list_ap = sub.add_parser(
+        "list", help="list the error diary (the default with no action)")
+    # Subparser --cwd defaults are SUPPRESS so a --cwd given before the
+    # subcommand is not overwritten by the subparser's own default.
+    list_ap.add_argument("--cwd", default=argparse.SUPPRESS,
+                         help="project root (default: current directory)")
+    add_ap = sub.add_parser(
+        "add", help="record one error and its lesson (flags before the "
+                    "summary words)")
+    add_ap.add_argument("--category", default="general", metavar="NAME",
+                        help="tool or area (default: general)")
+    add_ap.add_argument("--lesson", default=None, metavar="LESSON",
+                        help="what to do instead next time")
+    add_ap.add_argument("--cwd", default=argparse.SUPPRESS,
+                        help="project root (default: current directory)")
+    add_ap.add_argument("summary", nargs=argparse.REMAINDER,
+                        help="what went wrong, in one line")
+    weekly_ap = sub.add_parser(
+        "weekly", help="review the past seven days and promote recurring "
+                       "lessons to auto-memory")
+    weekly_ap.add_argument("--no-promote", action="store_true",
+                           help="show the review without saving lessons "
+                                "to auto-memory")
+    weekly_ap.add_argument("--cwd", default=argparse.SUPPRESS,
+                           help="project root (default: current directory)")
+    return diary_ap
+
+
 def _add_mcp_add_options(parser):
     """Options shared by `hukix mcp add` in both its parsers."""
     parser.add_argument("name", help="MCP server name")
@@ -18217,6 +20143,8 @@ def _build_main_parser():
     ap.add_argument("--token-budget-warn-threshold", type=float, default=None, metavar="F",
                     help="fraction of the session token budget (greater than 0, less than 1; default 0.8) at which to warn; same effect as token_budget_warn_threshold in .hukix.json")
     ap.add_argument("--shell-timeout", type=int, default=None, help="shell command timeout in seconds (default 300)")
+    ap.add_argument("--text-tool-calls", action="store_true",
+                    help="the model has no native function calling: present tools as a documented text protocol (fenced tool_call JSON blocks) and parse calls back from its replies; same effect as text_tool_calls: true in .hukix.json or HUKIX_TEXT_TOOL_CALLS=1")
     ap.add_argument("--scanner", default=None, help="path to loophalt.py (or set LOOPHALT_SCANNER)")
     sp_group = ap.add_mutually_exclusive_group()
     sp_group.add_argument("--system-prompt", default=None, metavar="TEXT",
@@ -18324,7 +20252,7 @@ _hukix_complete() {
         return 0
     fi
     if [[ $COMP_CWORD -eq 1 ]]; then
-        COMPREPLY=( $(compgen -W "completions config doctor mcp plugins run runs sessions skills trust" -- "$cur") )
+        COMPREPLY=( $(compgen -W "completions config diary doctor mcp plugins run runs sessions skills trust" -- "$cur") )
         return 0
     fi
     case "${COMP_WORDS[1]}" in
@@ -18380,6 +20308,12 @@ _hukix_complete() {
             fi
             return 0
             ;;
+        diary)
+            if [[ $COMP_CWORD -eq 2 ]]; then
+                COMPREPLY=( $(compgen -W "list add weekly" -- "$cur") )
+            fi
+            return 0
+            ;;
     esac
     COMPREPLY=( $(compgen -W "%(flags)s" -- "$cur") )
     return 0
@@ -18423,6 +20357,7 @@ _hukix() {
             'sessions:saved session commands' \\
             'config:configuration commands' \\
             'doctor:run the setup checkup' \\
+            'diary:review the error diary and promote weekly lessons' \\
             'run:run one task (foreground or detached)' \
             'runs:manage detached background runs' \
             'completions:print shell completion scripts' \
@@ -18497,6 +20432,16 @@ _hukix() {
                 '1:plugin folder:_files -/'
             return
             ;;
+        diary)
+            if (( CURRENT == 3 )); then
+                _describe -t commands 'diary subcommand' \\
+                    'list:list the error diary' \\
+                    'add:record an error and its lesson' \\
+                    'weekly:weekly review, promoting recurring lessons'
+                return
+            fi
+            return
+            ;;
         run)
             _arguments \\
                 '--detach[start the task in the background]' \\
@@ -18562,7 +20507,8 @@ def _fish_completions_script():
     for cmd in ("hukix", "hukix"):
         lines += [
             "complete -c %s -f" % cmd,
-            "complete -c %s -n 'not __fish_seen_subcommand_from completions config doctor mcp plugins run runs sessions skills trust' -a 'completions config doctor mcp plugins run runs sessions skills trust'" % cmd,
+            "complete -c %s -n 'not __fish_seen_subcommand_from completions config diary doctor mcp plugins run runs sessions skills trust' -a 'completions config diary doctor mcp plugins run runs sessions skills trust'" % cmd,
+            "complete -c %s -n '__fish_seen_subcommand_from diary' -a 'list add weekly'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from sessions' -a 'export'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from config' -a 'validate'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from runs' -a 'list logs attach stop'" % cmd,
@@ -19100,6 +21046,21 @@ def main(argv=None):
             return 2
         return run_wiki_command(wiki_ns.action, wiki_ns.question,
                                 wiki_ns.cwd)
+    if args[:1] == ["diary"]:
+        diary_ns = _build_diary_parser().parse_args(args[1:])
+        _summary = getattr(diary_ns, "summary", None) or []
+        if _summary[:1] in (["-h"], ["--help"]):
+            # REMAINDER would swallow the flag as summary text.
+            print("usage: hukix diary add [--category NAME] "
+                  "[--lesson LESSON] [--cwd PATH] <summary...>")
+            return 0
+        return run_diary_command(
+            diary_ns.action or "list", cwd=diary_ns.cwd,
+            summary=" ".join(getattr(diary_ns, "summary", None) or "")
+            or None,
+            category=getattr(diary_ns, "category", None),
+            lesson=getattr(diary_ns, "lesson", None),
+            promote=not getattr(diary_ns, "no_promote", False))
     if args[:1] == ["plugins"]:
         if len(args) < 2:
             _build_plugins_parser().print_help()
@@ -19358,8 +21319,11 @@ def main(argv=None):
                 session_name = found[0]
         return run_rewind(ctx, session_name, ns.rewind)
     try:
-        provider = make_provider(ns.provider or cfg.get("provider"),
-                                 ns.model or cfg.get("model"))
+        provider = make_provider(
+            ns.provider or cfg.get("provider"),
+            ns.model or cfg.get("model"),
+            text_tool_calls=True if (ns.text_tool_calls
+                                     or cfg.get("text_tool_calls")) else None)
     except ToolError as e:
         print("error: %s" % e, file=sys.stderr)
         return 2
