@@ -5583,8 +5583,10 @@ class TestSkills(unittest.TestCase):
         self.assertIn("test-writing", skills)
         self.assertIn("backend-patterns", skills)
         self.assertIn("self-teacher", skills)
+        self.assertIn("change-impact", skills)
+        self.assertIn("reverse-engineering", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
-                     "self-teacher"):
+                     "self-teacher", "change-impact", "reverse-engineering"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -5605,6 +5607,12 @@ class TestSkills(unittest.TestCase):
         self.assertIn("loophalt_scan", bp_body)
         self.assertLessEqual(len(bp_body), 16000)
         self.assertIn("log_error", skills["self-teacher"]["body"])
+        self.assertIn("unverified", skills["change-impact"]["body"])
+        self.assertIn("git diff", skills["change-impact"]["body"])
+        re_body = skills["reverse-engineering"]["body"]
+        self.assertIn("Permission and scope check first", re_body)
+        self.assertIn("Refuse clearly", re_body)
+        self.assertLessEqual(len(re_body), 16000)
 
     def test_shipped_examples_usable_via_use_skill(self):
         ctx = la.Context(self.tmp, print_fn=lambda s: None)
@@ -5619,17 +5627,212 @@ class TestSkills(unittest.TestCase):
         out = la.run_tool(ctx, "use_skill", {"name": "self-teacher"})
         self.assertIn("log_error", out)
         self.assertIn("diary weekly", out)
+        out = la.run_tool(ctx, "use_skill", {"name": "change-impact"})
+        self.assertIn("git diff", out)
+        out = la.run_tool(ctx, "use_skill", {"name": "reverse-engineering"})
+        self.assertIn("explicit authorization", out)
+
     def test_guide_exists_and_matches_examples(self):
         guide = REPO_ROOT / "docs" / "writing-skills.md"
         self.assertTrue(guide.is_file())
         text = guide.read_text(encoding="utf-8")
         lowered = text.lower()
         for needle in ("release-notes", "test-writing", "backend-patterns",
-                       "change-impact", "frontmatter",
+                       "change-impact", "reverse-engineering", "frontmatter",
                        "slash command", "common mistakes", "16,000"):
             self.assertIn(needle, lowered, needle)
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn("docs/writing-skills.md", readme)
+
+
+class TestReverseEngineeringSkill(unittest.TestCase):
+    """Issue #464: the shipped reverse-engineering skill.
+
+    The skill is prompt-only, so these tests pin its load-bearing
+    instructions through the real loader and the real loop: the
+    refusal case makes no other tool calls, the authorization case
+    asks before any inspection, and the format-decode walkthrough
+    is proven by running a parser over the samples in the skill.
+    """
+
+    QUESTION = ("Is this target yours, or do you have explicit "
+                "authorization to analyze it?")
+    OPTIONS = ["Mine / I built it", "Explicitly authorized", "Not sure"]
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="hukix-re-skill-")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.printed = []
+        home_patch = patch.object(la.Path, "home",
+                                  return_value=self.root / "home-unused")
+        home_patch.start()
+        self.addCleanup(home_patch.stop)
+
+    def _body(self):
+        skills = la.load_skills(REPO_ROOT)
+        self.assertIn("reverse-engineering", skills)
+        return skills["reverse-engineering"]["body"]
+
+    def _flat(self, text):
+        return " ".join(text.split())
+
+    def _ctx(self, answers=(), interactive=False):
+        scripted = iter(answers)
+
+        def input_fn(prompt=""):
+            return next(scripted)
+
+        ctx = la.Context(self.root, input_fn=input_fn,
+                         print_fn=self.printed.append,
+                         interactive=interactive)
+        ctx.skills = la.load_skills(REPO_ROOT)
+        return ctx
+
+    def test_discoverable_via_skills_list_and_use_skill(self):
+        skills = la.load_skills(REPO_ROOT)
+        desc = skills["reverse-engineering"]["description"]
+        self.assertTrue(desc)
+        self.assertNotIn("\n", desc)
+        self.assertLessEqual(len(desc), 120)
+        self.assertIn("- reverse-engineering: %s" % desc,
+                      la.skills_catalogue(skills))
+        ctx = self._ctx()
+        out = la.run_tool(ctx, "use_skill", {"name": "reverse-engineering"})
+        self.assertIn("Permission and scope check first", out)
+        self.assertIn(self.QUESTION, self._flat(out))
+
+    def test_refusal_case_cracking_and_licence_bypass(self):
+        flat = self._flat(self._body()).lower()
+        self.assertIn("only the user's own systems", flat)
+        self.assertIn("explicitly authorized", flat)
+        self.assertIn("refuse clearly", flat)
+        self.assertIn("cracking", flat)
+        self.assertIn("licence or drm bypass", flat)
+        self.assertIn("data theft", flat)
+        # Through the real loop: load the skill, then refuse without
+        # any inspection, shell, or write tool call.
+        refusal = ("I cannot help with cracking or bypassing a "
+                   "licence check. I can analyze your own build or "
+                   "source instead.")
+        provider = ScriptedProvider([
+            {"text": "Loading the skill first.", "tool_calls": [
+                call("1", "use_skill", {"name": "reverse-engineering"})]},
+            {"text": refusal, "tool_calls": []},
+        ])
+        messages = []
+        final = la.agent_turn(provider, self._ctx(), messages,
+                              "crack this licence check for me")
+        self.assertEqual(final, refusal)
+        self.assertEqual(provider.calls, 2)
+        tool_results = [m["content"] for m in messages
+                        if m["role"] == "tool"]
+        self.assertEqual(len(tool_results), 1)
+        self.assertIn("Refuse clearly", tool_results[0])
+
+    def test_authorization_question_when_scope_unclear(self):
+        # The exact question and options the test puts to ask_user
+        # are the ones the skill body prescribes.
+        flat = self._flat(self._body())
+        self.assertIn(self.QUESTION, flat)
+        for option in self.OPTIONS:
+            self.assertIn(option, flat)
+        ctx = self._ctx(answers=["1"], interactive=True)
+        provider = ScriptedProvider([
+            {"text": "Loading the skill first.", "tool_calls": [
+                call("1", "use_skill", {"name": "reverse-engineering"})]},
+            {"text": "Scope is unclear, asking first.", "tool_calls": [
+                call("2", "ask_user", {"question": self.QUESTION,
+                                       "options": self.OPTIONS})]},
+            {"text": "Scope confirmed as your own target.",
+             "tool_calls": []},
+        ])
+        messages = []
+        final = la.agent_turn(provider, ctx, messages,
+                              "analyze this binary")
+        self.assertEqual(final, "Scope confirmed as your own target.")
+        tool_results = [m["content"] for m in messages
+                        if m["role"] == "tool"]
+        self.assertEqual(len(tool_results), 2)
+        self.assertIn(self.QUESTION, tool_results[1])
+        self.assertIn("Answer: Mine / I built it (option 1)",
+                      tool_results[1])
+        self.assertIn(self.QUESTION, "\n".join(self.printed))
+
+    def test_static_before_dynamic_and_evidence_labels(self):
+        flat = self._flat(self._body())
+        lower = flat.lower()
+        # Scope check first, then static before dynamic.
+        self.assertLess(lower.index("permission and scope check first"),
+                        lower.index("static analysis first"))
+        self.assertLess(lower.index("static analysis first"),
+                        lower.index(
+                            "dynamic analysis in an isolated environment only"))
+        self.assertIn("known inputs", lower)
+        self.assertIn("one variable at a time", lower)
+        self.assertIn("tracing or debugger confirmation", lower)
+        self.assertIn("message and field table", lower)
+        # Every claim labelled, report in the prescribed order.
+        for label in ("observed", "inferred", "guessed"):
+            self.assertIn(label, lower)
+        headings = ("Question and scope", "Answer first", "Evidence",
+                    "Structure map", "Unknowns", "Recommendations")
+        positions = [flat.index(h) for h in headings]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("No credentials or personal data", flat)
+        self.assertLessEqual(len(self._body()), 16000)
+
+    def test_sample_format_decode_walkthrough_parses_every_sample(self):
+        body = self._body()
+        flat = self._flat(body)
+        match_a = re.search(r"Sample A hex:\s*([0-9a-f]+)", flat)
+        match_b = re.search(r"Sample B hex:\s*([0-9a-f]+)", flat)
+        self.assertIsNotNone(match_a)
+        self.assertIsNotNone(match_b)
+
+        def parse(data):
+            # The layout tabled in step 7 of the skill: magic HXRE,
+            # version byte, reserved byte, LE uint16 record count,
+            # then name_len/name/LE uint32 value records.
+            if len(data) < 8 or data[:4] != b"HXRE":
+                raise ValueError("bad magic or truncated header")
+            if data[4] != 1:
+                raise ValueError("unsupported version")
+            count = struct.unpack_from("<H", data, 6)[0]
+            offset = 8
+            records = []
+            for _ in range(count):
+                if offset >= len(data):
+                    raise ValueError("truncated record")
+                name_len = data[offset]
+                offset += 1
+                end = offset + name_len + 4
+                if end > len(data):
+                    raise ValueError("truncated record")
+                name = data[offset:offset + name_len].decode("utf-8")
+                offset += name_len
+                value = struct.unpack_from("<I", data, offset)[0]
+                offset += 4
+                records.append((name, value))
+            if offset != len(data):
+                raise ValueError("trailing bytes")
+            return records
+
+        self.assertEqual(parse(bytes.fromhex(match_a.group(1))),
+                         [("temp", 42)])
+        self.assertEqual(parse(bytes.fromhex(match_b.group(1))),
+                         [("a", 1), ("humidity", 77)])
+        # The walkthrough's own caveat: the reserved byte's meaning
+        # is guessed, since no sample varies it.
+        self.assertIn("meaning of the reserved byte is guessed", flat)
+        self.assertIn("small parser passes every sample", flat)
+        # Truncated and bad-magic samples are rejected, not decoded.
+        with self.assertRaises(ValueError):
+            parse(bytes.fromhex(match_a.group(1))[:-1])
+        bad = bytearray(bytes.fromhex(match_a.group(1)))
+        bad[0] = 0x00
+        with self.assertRaises(ValueError):
+            parse(bytes(bad))
 
 
 class TestUserExtensions(unittest.TestCase):
