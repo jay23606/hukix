@@ -93,6 +93,14 @@
   entries were silently ignored by `list_files` / `search_code`.
   2 new selftests.
 
+- `web_search` DuckDuckGo Lite fallback no longer corrupts result
+  URLs whose target legitimately contains percent-encoded characters:
+  the `/l/?uddg=…` wrapper value was percent-decoded twice
+  (`parse_qs` already decodes it), turning a target's `%20` into a
+  space, `%2F` into a path separator and `%26` into a query
+  separator. The unwrapped target is now taken as decoded once.
+  1 new selftest.
+
 - macOS CI coverage (fixes #320): `.github/workflows/selftest.yml`
   gains a `selftest-macos` job (`macos-latest`, Python 3.12) running
   the same full selftest as the Linux 3.10/3.14 matrix, so
