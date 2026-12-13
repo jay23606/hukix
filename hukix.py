@@ -7266,7 +7266,7 @@ def _score_trust_answer(text, root=None):
             citations.append(key)
     existing, missing = [], []
     if root is not None:
-        root = Path(root)
+        root = Path(root).resolve()
         for path, line in citations:
             candidate = Path(path)
             candidate = (candidate if candidate.is_absolute()
