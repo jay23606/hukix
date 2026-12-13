@@ -6,6 +6,7 @@
 hukix                                       # interactive session
 hukix "build a landing page for a bakery"   # one-shot: plan → scaffold → build → scan
 hukix --plan "redesign the checkout flow"   # plan mode: read-only, no writes
+hukix --dry-run "rename the auth module"    # dry-run: preview plan + diffs, write nothing
 hukix --no-network "fix the failing tests"  # shell/web tools cannot reach the network
 hukix --resume my-session                   # pick a saved session back up
 hukix --rewind [id]                         # list conversation checkpoints, or rewind messages + files to one and fork
@@ -61,6 +62,7 @@ interactive session.
 | `--no-network` | — | off | Block outbound network access for shell commands, hooks and the web tools (`read_url`, `web_search`, `site_info`, `make_audio` are refused; remote MCP servers are skipped). Shell commands run in a fresh network namespace (`unshare -n`, falling back to `unshare -rn`) on Linux or under a `sandbox-exec` profile denying network operations on macOS; where neither works (e.g. Windows, or Linux without usable unshare) shell commands are **refused** rather than run online. The model provider call itself is not blocked — pair with a local preset (Ollama, LM Studio, llama.cpp, vLLM) for a fully offline run. Same effect as `no_network: true` in `.hukix.json`. |
 | `--allow-shell-env` | environment variable `NAME` | — | Let child processes (shell commands, hooks, …) see the named environment variable even though its name looks secret. Repeatable; adds to `shell_env_allowlist` in `.hukix.json`. By default, secret-looking variables (names containing a `KEY` / `TOKEN` / `SECRET` / `PASSWORD` / … word, plus known names like `DATABASE_URL`) are scrubbed from every child process environment. |
 | `--plan` | — | off | Start in plan mode: read-only until you approve a plan. |
+| `--dry-run` | — | off | Dry-run mode: every mutating tool call is previewed (unified diff for writes/edits/deletes, a would-run line for shell/scaffold/spawn/MCP) and nothing is written or executed; reads still work, tool hooks do not run. Toggle in the REPL with `/dry-run`. |
 | `--resume` | session name | `last` when resuming | Resume a saved session by name. Mutually exclusive with `--continue`. |
 | `--continue` | — | off | Resume the most recent session for this project directory. Mutually exclusive with `--resume`. |
 | `--rewind` | optional checkpoint `ID` | — | List conversation checkpoints in the saved session (`--resume NAME` picks another, default `last`); with an `ID`, restore messages and files to that checkpoint, save the result as a new fork session, and exit. |
