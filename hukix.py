@@ -19335,6 +19335,109 @@ def run_translate_command(ctx, provider, arg="", print_fn=print):
                  % dest.relative_to(root))
 
 
+# /weather — forecast risk per module (issue #369)
+# --------------------------------------------------------------------------
+
+_WEATHER_EXTS = {".py", ".js", ".mjs", ".ts", ".tsx", ".jsx", ".rs",
+                 ".go", ".java", ".c", ".h", ".cpp", ".hpp", ".rb",
+                 ".php", ".sh"}
+_WEATHER_MARKERS = ("TODO", "FIXME", "XXX", "HACK")
+_WEATHER_BRANCH_WORDS = ("if ", "elif ", "for ", "while ", "except",
+                         "catch", "&&", "||", " ? ")
+
+
+def _code_weather_file(path, rel):
+    """Risk signals for one source file, as a dict with a 0-100 score.
+
+    Signals: size, TODO/FIXME-style markers, the longest line, and a
+    branch-density proxy for complexity. The score is a forecast, not
+    a verdict: it says where the next change is most likely to hurt.
+    """
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    lines = text.splitlines()
+    markers = sum(text.count(m) for m in _WEATHER_MARKERS)
+    longest = max((len(line) for line in lines), default=0)
+    branches = sum(text.count(w) for w in _WEATHER_BRANCH_WORDS)
+    density = branches / max(1, len(lines))
+    score = 0
+    score += min(40, len(lines) // 50)          # 2,000+ lines: full 40
+    score += min(25, markers * 5)               # 5+ markers: full 25
+    score += min(15, max(0, longest - 100) // 10)
+    score += min(20, int(density * 100))       # branch-heavy code
+    if score >= 60:
+        forecast = "stormy"
+    elif score >= 35:
+        forecast = "rainy"
+    elif score >= 15:
+        forecast = "cloudy"
+    else:
+        forecast = "sunny"
+    return {"path": rel, "lines": len(lines), "markers": markers,
+            "longest": longest, "branches": branches,
+            "score": score, "forecast": forecast}
+
+
+def format_code_weather(root, target=""):
+    """The /weather report (issue #369): per-module risk forecast.
+
+    Walks ``target`` (default: the project root), skipping the usual
+    generated/vendored directories, scores every source file with
+    _code_weather_file, and lists the riskiest modules first with the
+    signals behind each score.
+    """
+    root = Path(root).resolve()
+    start = (root / target).resolve() if target else root
+    try:
+        start.relative_to(root)
+    except ValueError:
+        return "error: %s is outside the project root" % target
+    if not start.exists():
+        return "error: no such path: %s" % target
+    files = []
+    if start.is_file():
+        candidates = [start]
+    else:
+        candidates = []
+        for dirpath, dirnames, filenames in os.walk(start):
+            dirnames[:] = [d for d in dirnames
+                           if d not in _SKIP_DIRS and d != ".hukix"]
+            for name in filenames:
+                candidates.append(Path(dirpath) / name)
+    for path in candidates:
+        if path.suffix.lower() not in _WEATHER_EXTS:
+            continue
+        entry = _code_weather_file(
+            path, str(path.relative_to(root)))
+        if entry is not None:
+            files.append(entry)
+    if not files:
+        return ("Code weather: no source files found under %s."
+                % (target or "."))
+    files.sort(key=lambda e: (-e["score"], e["path"]))
+    counts = {}
+    for entry in files:
+        counts[entry["forecast"]] = counts.get(entry["forecast"], 0) + 1
+    summary = ", ".join("%d %s" % (counts[k], k) for k in
+                        ("stormy", "rainy", "cloudy", "sunny")
+                        if k in counts)
+    out = ["Code weather for %s: %d module(s) — %s. Riskiest first:"
+           % (target or ".", len(files), summary)]
+    for entry in files[:15]:
+        out.append(
+            "  %-6s %3d  %s (%d lines, %d TODO/FIXME, longest line %d, "
+            "%d branches)"
+            % (entry["forecast"], entry["score"], entry["path"],
+               entry["lines"], entry["markers"], entry["longest"],
+               entry["branches"]))
+    if len(files) > 15:
+        out.append("  ... and %d sunnier module(s) not shown"
+                   % (len(files) - 15))
+    return "\n".join(out)
+
+
 # --------------------------------------------------------------------------
 # Reviewing a pull request (issue #100)
 # --------------------------------------------------------------------------
@@ -21011,6 +21114,7 @@ REPL_COMMANDS = [
                                "e.g. /friendly-review main)"),
     ("/commit [hint]", "draft a commit message from the session diff and commit the session-changed files after confirmation"),
     ("/translate <file> <python|javascript|rust> [--write]", "translate a Python, JavaScript or Rust file to another of those languages, keeping the same intent (--write saves the sibling file, never overwriting)"),
+    ("/weather [path]", "code weather: forecast risk per module (sunny/cloudy/rainy/stormy) from size, TODO/FIXME markers, long lines and branch density, riskiest first"),
     ("/copy [code]", "copy the last response to the clipboard via OSC 52 "
                      "(with `code`, copy the last fenced code block)"),
     ("/rewind [id]", "list conversation checkpoints, or rewind messages and files to one"),
@@ -21436,6 +21540,10 @@ def handle_repl_command(line, session, input_fn=None):
     if line == "/translate" or line.startswith("/translate "):
         run_translate_command(ctx, session.provider,
                               arg=line[len("/translate"):].strip())
+        return True
+    if line == "/weather" or line.startswith("/weather "):
+        print(format_code_weather(ctx.root,
+                                  line[len("/weather"):].strip()))
         return True
     if line == "/rewind" or line.startswith("/rewind "):
         arg = line[len("/rewind"):].strip()
