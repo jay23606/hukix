@@ -763,6 +763,31 @@ TOOL_SPECS = [
         "required": [],
     },
     {
+        "name": "trust_score",
+        "description": ("Score how much an answer or a set of changes deserves trust, "
+                        "as a deterministic 0-100 value with an itemised list of the "
+                        "evidence for and against it. action 'answer' scores the "
+                        "given text: file:line citations whose files exist in the "
+                        "project, links, reported test/build/scan verification and "
+                        "honest uncertainty raise the score; citations to missing "
+                        "files, absolute claims without a citation and vague "
+                        "assurance lower it. action 'changes' (the default) scores "
+                        "the working tree changes (git diff against HEAD plus "
+                        "untracked files), or the diff supplied in text: scope and "
+                        "churn size, secret-looking or sensitive paths, deleted or "
+                        "binary files and merge conflicts lower it, while test "
+                        "files changed alongside source raise it. Read-only: runs "
+                        "no tests and writes nothing. Use it before calling work "
+                        "done, and again after fixing what it flags."),
+        "properties": {
+            "action": {"type": "string", "enum": ["changes", "answer"],
+                       "description": "'changes' (default) or 'answer'"},
+            "text": {"type": "string",
+                     "description": "For 'answer': the answer text to score. For 'changes': an optional unified diff to score instead of the working tree"},
+        },
+        "required": [],
+    },
+    {
         "name": "use_skill",
         "description": ("Load a skill's full instructions by name. Skills live in "
                         "~/.hukix/skills/ or the project's .hukix/skills/ "
@@ -7142,6 +7167,382 @@ def tool_git_info(ctx, action="status", count=None):
     return "\n".join(out)
 
 
+# --------------------------------------------------------------------------
+# Trust score (issue #348): a deterministic 0-100 heuristic over observable
+# evidence, for answers (free text) and for changes (a diff / the working
+# tree). Every point gained or lost is named, so the score can be argued
+# with line by line instead of trusted blindly -- which is rather the
+# point. Nothing here calls a model, runs tests or writes anything: it
+# only reads the text it is given, the files an answer cites, and (for
+# changes from the working tree) fixed read-only git commands.
+# --------------------------------------------------------------------------
+
+_TRUST_CITATION_RE = re.compile(
+    r"([A-Za-z0-9_~.-]+(?:/[A-Za-z0-9_~.-]+)*\.[A-Za-z][A-Za-z0-9]{0,7}):(\d+)")
+_TRUST_URL_RE = re.compile(r"https?://[^\s)\]>\"']+")
+_TRUST_VERIFIED_RES = tuple(re.compile(p) for p in (
+    r"\btests?\s+(pass|passed|passing|ok|green)\b",
+    r"\bran\b[^\n.]{0,40}\b(tests?|build|scan|suite|pytest|unittest)\b",
+    r"\b(build|scan|selftest|typecheck|lint)\b[^\n.]{0,30}\b(pass|passed|clean|0 findings|succeed\w*|ok)\b",
+    r"\bverified\b",
+    r"\bchecked\b[^\n.]{0,30}\b(passes|pass|ok)\b",
+))
+_TRUST_HONESTY_RE = re.compile(
+    r"\b(not verified|did not verify|didn't verify|not tested|not been tested"
+    r"|unknown|uncertain|unverified|may not|might not)\b", re.IGNORECASE)
+_TRUST_ABSOLUTE_WORDS = ("always", "never", "guaranteed", "definitely",
+                         "certainly", "undoubtedly", "impossible to fail")
+_TRUST_VAGUE_RES = tuple(re.compile(p) for p in (
+    r"\bshould work\b", r"\bprobably works\b", r"\blooks (good|fine)\b",
+    r"\bseems (fine|ok|okay)\b", r"\btrust me\b"))
+_TRUST_DOC_SUFFIXES = (".md", ".rst", ".txt", ".adoc")
+_TRUST_LOCKFILE_NAMES = {
+    "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb",
+    "bun.lock", "poetry.lock", "Pipfile.lock", "uv.lock", "Cargo.lock",
+    "go.sum", "Gemfile.lock", "composer.lock",
+}
+_TRUST_SENSITIVE_RE = re.compile(
+    r"(^|[/_-])(auth|security|permissions?|migrations?|secrets?)([/_-]|\.)")
+
+
+def _trust_grade(score):
+    if score >= 80:
+        return "high"
+    if score >= 60:
+        return "medium"
+    if score >= 40:
+        return "low"
+    return "very low"
+
+
+def _trust_clamp(score):
+    return max(0, min(100, int(score)))
+
+
+def _trust_format(kind, score, adjustments, extra=()):
+    lines = ["Trust score (%s): %d/100 (%s)" % (kind, score, _trust_grade(score))]
+    for delta, reason in adjustments:
+        lines.append("  %+d %s" % (delta, reason))
+    lines.extend(extra)
+    lines.append("Guidance: %s." % {
+        "high": "rely on it after a quick spot-check of the cited evidence",
+        "medium": "usable, but check the cited evidence before relying on it",
+        "low": "verify the evidence yourself before relying on it",
+        "very low": "do not rely on it yet; get evidence first "
+                    "(citations, tests, a scan)",
+    }[_trust_grade(score)])
+    lines.append("Note: this is a deterministic heuristic over observable "
+                 "evidence, not a proof of correctness.")
+    return "\n".join(lines)
+
+
+def _score_trust_answer(text, root=None):
+    """(score, [(delta, reason), ...]) for an answer text (issue #348).
+
+    File:line citations are checked against the project tree when root
+    is given: a citation to a file that exists is evidence, a citation
+    to a file that does not is a strong mark against the answer.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return 0, [(0, "empty answer")]
+    adj = [(30, "non-empty answer")]
+    stripped = text.strip()
+    if len(stripped) >= 200:
+        adj.append((10, "substantive answer (%d chars)" % len(stripped)))
+    elif len(stripped) >= 80:
+        adj.append((5, "answer of at least 80 chars (%d chars)" % len(stripped)))
+    else:
+        adj.append((-10, "very short answer (%d chars)" % len(stripped)))
+    lower = text.lower()
+
+    citations = []
+    seen = set()
+    for match in _TRUST_CITATION_RE.finditer(text):
+        if text[max(0, match.start() - 2):match.start()] == "//":
+            continue  # part of a URL, not a file citation
+        key = (match.group(1), match.group(2))
+        if key not in seen:
+            seen.add(key)
+            citations.append(key)
+    existing, missing = [], []
+    if root is not None:
+        root = Path(root)
+        for path, line in citations:
+            candidate = Path(path)
+            candidate = (candidate if candidate.is_absolute()
+                         else root / path).resolve()
+            if candidate.is_file() and _within_root(root, candidate):
+                existing.append("%s:%s" % (path, line))
+            else:
+                missing.append("%s:%s" % (path, line))
+        if existing:
+            adj.append((12 * min(len(existing), 3),
+                        "cites %d existing file(s) in the project (%s)"
+                        % (len(existing), ", ".join(existing[:3]))))
+        if missing:
+            adj.append((-12 * min(len(missing), 3),
+                        "cites %d file(s) not found in the project (%s)"
+                        % (len(missing), ", ".join(missing[:3]))))
+    elif citations:
+        adj.append((8 * min(len(citations), 3),
+                    "cites %d file:line reference(s) "
+                    "(existence not checked)" % len(citations)))
+
+    urls = sorted(set(_TRUST_URL_RE.findall(text)))
+    if urls:
+        adj.append((5 * min(len(urls), 2),
+                    "links to %d external source(s)" % len(urls)))
+
+    verified = any(p.search(lower) for p in _TRUST_VERIFIED_RES)
+    if verified:
+        adj.append((10, "reports verification (tests, build or scan run)"))
+
+    if _TRUST_HONESTY_RE.search(text):
+        adj.append((5, "states uncertainty or limits honestly"))
+
+    absolutes = [w for w in _TRUST_ABSOLUTE_WORDS
+                 if re.search(r"\b%s\b" % re.escape(w), lower)]
+    if absolutes and not existing and not (root is None and citations):
+        adj.append((-8 * min(len(absolutes), 3),
+                    "absolute claim(s) without a supporting citation: %s"
+                    % ", ".join(absolutes[:3])))
+
+    if not verified and any(p.search(lower) for p in _TRUST_VAGUE_RES):
+        adj.append((-10, "vague assurance without reported verification"))
+
+    return _trust_clamp(sum(d for d, _r in adj)), adj
+
+
+def _trust_is_test_path(path):
+    parts = [p.lower() for p in Path(path).parts]
+    name = parts[-1] if parts else ""
+    if "tests" in parts[:-1] or "__tests__" in parts[:-1]:
+        return True
+    if name == "conftest.py":
+        return True
+    if re.match(r"test_[^/]+\.[^/]+$", name) or re.match(r"[^/]+_test\.[^/]+$", name):
+        return True
+    return ".test." in name or ".spec." in name
+
+
+def _trust_is_doc_path(path):
+    return path.lower().endswith(_TRUST_DOC_SUFFIXES)
+
+
+def _trust_is_secret_path(path):
+    name = Path(path).name.lower()
+    if name in (".env.example", ".env.sample", ".env.template"):
+        return False
+    return (name in _DIGEST_SECRET_NAMES or name.startswith(".env.")
+            or name.endswith(_DIGEST_SECRET_SUFFIXES))
+
+
+def _trust_is_sensitive_path(path):
+    name = Path(path).name.lower()
+    parts = [p.lower() for p in Path(path).parts]
+    if name in _TRUST_LOCKFILE_NAMES or name == "Dockerfile":
+        return True
+    if ".github" in parts:
+        return True
+    if name == ".hukix.json":
+        return True
+    return bool(_TRUST_SENSITIVE_RE.search(path.lower()))
+
+
+def _score_trust_changes(entries, conflicts=0):
+    """(score, [(delta, reason), ...]) for changed-file entries (issue #348).
+
+    Each entry is a dict with path, added, deleted, status (a letter
+    such as A/M/D or "?" for untracked) and binary flags.
+    """
+    if not entries and not conflicts:
+        return 100, [(0, "no changes to score")]
+    adj = [(70, "%d changed file(s)" % len(entries))]
+    churn = sum(e.get("added", 0) + e.get("deleted", 0) for e in entries)
+    if len(entries) <= 3:
+        adj.append((10, "small scope (%d file(s))" % len(entries)))
+    elif len(entries) <= 10:
+        adj.append((-10, "wide scope (%d files)" % len(entries)))
+    elif len(entries) <= 25:
+        adj.append((-20, "wide scope (%d files)" % len(entries)))
+    else:
+        adj.append((-35, "very wide scope (%d files)" % len(entries)))
+    if churn <= 50:
+        adj.append((5, "small churn (%d lines added+deleted)" % churn))
+    elif churn <= 200:
+        adj.append((-10, "large churn (%d lines added+deleted)" % churn))
+    elif churn <= 1000:
+        adj.append((-20, "large churn (%d lines added+deleted)" % churn))
+    else:
+        adj.append((-35, "very large churn (%d lines added+deleted)" % churn))
+
+    secrets = [e["path"] for e in entries if _trust_is_secret_path(e["path"])]
+    if secrets:
+        adj.append((-25 * min(len(secrets), 2),
+                    "secret-looking file(s) changed: %s"
+                    % ", ".join(sorted(secrets)[:3])))
+    sensitive = [e["path"] for e in entries
+                 if _trust_is_sensitive_path(e["path"])
+                 and not _trust_is_secret_path(e["path"])]
+    if sensitive:
+        adj.append((-10 * min(len(sensitive), 3),
+                    "sensitive path(s) changed: %s"
+                    % ", ".join(sorted(sensitive)[:3])))
+    deleted = [e["path"] for e in entries if e.get("status") == "D"]
+    if deleted:
+        adj.append((-5 * min(len(deleted), 3),
+                    "%d file(s) deleted" % len(deleted)))
+    binaries = [e["path"] for e in entries if e.get("binary")]
+    if binaries:
+        adj.append((-5 * min(len(binaries), 3),
+                    "%d binary file(s) changed" % len(binaries)))
+    untracked = [e["path"] for e in entries if e.get("status") == "?"]
+    if untracked:
+        adj.append((-5 * min(len(untracked), 3),
+                    "%d untracked file(s) (not yet in any diff)"
+                    % len(untracked)))
+    if conflicts:
+        adj.append((-25 * min(conflicts, 2),
+                    "merge conflict(s) present (%d file(s))" % conflicts))
+
+    tests = [e["path"] for e in entries if _trust_is_test_path(e["path"])]
+    source = [e["path"] for e in entries
+              if not _trust_is_test_path(e["path"])
+              and not _trust_is_doc_path(e["path"])]
+    if source and tests:
+        adj.append((10, "test file(s) changed alongside source"))
+    elif source:
+        adj.append((-10, "no test files changed "
+                         "(existing tests may still cover this; unverified here)"))
+    elif entries and all(_trust_is_doc_path(e["path"]) for e in entries):
+        adj.append((0, "docs-only change"))
+    return _trust_clamp(sum(d for d, _r in adj)), adj
+
+
+def _trust_parse_diff(text):
+    """Parse a unified diff into changed-file entries for scoring."""
+    entries = []
+    current = None
+    for line in text.splitlines():
+        if line.startswith("diff --git "):
+            parts = line.split()
+            path = parts[-1][2:] if parts and parts[-1].startswith("b/") else (
+                parts[-1] if parts else "?")
+            current = {"path": path.strip('"'), "added": 0, "deleted": 0,
+                       "status": "M", "binary": False}
+            entries.append(current)
+        elif current is None:
+            continue
+        elif line.startswith("new file mode"):
+            current["status"] = "A"
+        elif line.startswith("deleted file mode"):
+            current["status"] = "D"
+        elif line.startswith("Binary files ") and line.endswith(" differ"):
+            current["binary"] = True
+        elif line.startswith("+") and not line.startswith("+++"):
+            current["added"] += 1
+        elif line.startswith("-") and not line.startswith("---"):
+            current["deleted"] += 1
+    return entries
+
+
+def _trust_parse_numstat(out, entries):
+    for line in out.splitlines():
+        if "\t" not in line:
+            continue
+        added, deleted, path = line.split("\t", 2)
+        if " => " in path:
+            path = path.rsplit(" => ", 1)[-1]
+        entry = entries.setdefault(path, {"path": path, "added": 0,
+                                           "deleted": 0, "status": "M",
+                                           "binary": False})
+        if added == "-" or deleted == "-":
+            entry["binary"] = True
+        else:
+            entry["added"] += int(added or 0)
+            entry["deleted"] += int(deleted or 0)
+
+
+def _trust_collect_changes(ctx):
+    """(entries, conflicts) for the working tree, via read-only git."""
+    probe = _git_info_run(ctx, ["rev-parse", "--is-inside-work-tree"])
+    if probe.returncode != 0 or probe.stdout.strip() != "true":
+        raise ToolError("%s is not inside a git repository (trust_score "
+                        "changes mode needs one, or a diff in text)" % ctx.root)
+    entries = {}
+    head = _git_info_run(ctx, ["rev-parse", "--verify", "--quiet", "HEAD"])
+    if head.returncode == 0:
+        proc = _git_info_run(ctx, ["diff", "HEAD", "--numstat"])
+        if proc.returncode != 0:
+            raise ToolError("git diff failed: %s" % proc.stderr.strip()[:300])
+        _trust_parse_numstat(proc.stdout, entries)
+    else:
+        for args in (["diff", "--cached", "--numstat"],
+                     ["diff", "--numstat"]):
+            proc = _git_info_run(ctx, args)
+            if proc.returncode == 0:
+                _trust_parse_numstat(proc.stdout, entries)
+    proc = _git_info_run(ctx, ["status", "--porcelain=v1",
+                               "--untracked-files=all"])
+    if proc.returncode != 0:
+        raise ToolError("git status failed: %s" % proc.stderr.strip()[:300])
+    conflicts = 0
+    for line in proc.stdout.splitlines():
+        if len(line) < 4 or line.startswith("## "):
+            continue
+        x, y, path = line[0], line[1], line[3:]
+        if " -> " in path:
+            path = path.rsplit(" -> ", 1)[-1]
+        if x == "U" or y == "U" or (x, y) in (("A", "A"), ("D", "D")):
+            conflicts += 1
+            continue
+        if x == "?" and y == "?":
+            entries.setdefault(path, {"path": path, "added": 0, "deleted": 0,
+                                      "status": "?", "binary": False})
+        elif path in entries:
+            if "D" in (x, y):
+                entries[path]["status"] = "D"
+            elif "A" in (x, y):
+                entries[path]["status"] = "A"
+        else:
+            entries[path] = {"path": path, "added": 0, "deleted": 0,
+                             "status": "D" if "D" in (x, y) else "M",
+                             "binary": False}
+    return list(entries.values()), conflicts
+
+
+def tool_trust_score(ctx, action="changes", text=None):
+    """Deterministic trust score for an answer or a set of changes (#348)."""
+    if action not in ("changes", "answer"):
+        raise ToolError("action must be 'changes' or 'answer'")
+    if action == "answer":
+        if not isinstance(text, str) or not text.strip():
+            raise ToolError("trust_score answer mode needs non-empty text")
+        score, adj = _score_trust_answer(text, root=ctx.root)
+        return _trust_format("answer", score, adj)
+    if text is not None:
+        if not isinstance(text, str):
+            raise ToolError("trust_score changes mode: text must be a diff string")
+        entries = _trust_parse_diff(text)
+        conflicts = 1 if any(line.startswith("<<<<<<< ")
+                             for line in text.splitlines()) else 0
+        extra = ["Scored from: diff supplied in text"]
+    else:
+        entries, conflicts = _trust_collect_changes(ctx)
+        extra = ["Scored from: working tree (git diff against HEAD, "
+                 "plus untracked files)"]
+    score, adj = _score_trust_changes(entries, conflicts)
+    if entries:
+        paths = sorted(e["path"] for e in entries)
+        extra.append("Changed files (%d): %s"
+                     % (len(paths), ", ".join(paths[:20])
+                        + (", ... and %d more" % (len(paths) - 20)
+                           if len(paths) > 20 else "")))
+    else:
+        extra.append("Changed files (0): none")
+    return _trust_format("changes", score, adj, extra)
+
+
 def tool_todo_write(ctx, items):
     """The agent's own visible plan (Claude Code's TodoWrite equivalent)."""
     if not isinstance(items, list):
@@ -8074,6 +8475,7 @@ TOOL_FUNCS = {
     "ask_user": tool_ask_user,
     "loophalt_scan": tool_loophalt_scan,
     "git_info": tool_git_info,
+    "trust_score": tool_trust_score,
     "spawn_agent": tool_spawn_agent,
     "spawn_agents": tool_spawn_agents,
     "use_skill": tool_use_skill,
@@ -8101,7 +8503,7 @@ READ_ONLY_TOOLS = frozenset({
     "setup_manual", "grep",
     "search_code", "lsp", "task_output", "read_url", "web_search", "site_info",
     "site_check", "loophalt_scan", "use_skill", "list_automations",
-    "git_info",
+    "git_info", "trust_score",
 })
 
 

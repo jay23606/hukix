@@ -1846,6 +1846,120 @@ class TestSetupManual(unittest.TestCase):
         self.assertIn("escapes the project root", out)
 
 
+class TestTrustScore(unittest.TestCase):
+    """trust_score grades answers and changes from observable evidence (#348)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=lambda s: None)
+        (self.root / "app.py").write_text("x = 1\n", encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_registered_read_only(self):
+        self.assertIn("trust_score", la.TOOL_FUNCS)
+        names = [s["name"] for s in la.all_tool_specs()]
+        self.assertIn("trust_score", names)
+        self.assertIn("trust_score", la.READ_ONLY_TOOLS)
+        self.assertNotIn("trust_score", la.WRITE_TOOLS)
+
+    def test_grounded_answer_scores_above_unsupported_one(self):
+        grounded = ("Fixed the counter in app.py:1 by correcting the "
+                    "increment. I ran the test suite and the tests pass; "
+                    "the change is confined to that one line and matches "
+                    "the surrounding style of the module. Background: "
+                    "https://example.com/docs/counters for the convention "
+                    "this follows in similar codebases.")
+        unsupported = ("It always works and never fails. Trust me, "
+                       "it should work.")
+        good, _adj = la._score_trust_answer(grounded, root=self.root)
+        bad, _adj = la._score_trust_answer(unsupported, root=self.root)
+        self.assertGreater(good, bad)
+        self.assertGreaterEqual(good, 60)
+        self.assertLess(bad, 40)
+        out = la.tool_trust_score(self.ctx, action="answer", text=grounded)
+        self.assertIn("Trust score (answer):", out)
+        self.assertIn("existing file(s) in the project (app.py:1)", out)
+        self.assertIn("reports verification", out)
+
+    def test_answer_citing_a_missing_file_is_penalised(self):
+        text = ("The bug is in missing.py:99, definitely there, and "
+                "that is the only place it can be happening in this "
+                "codebase today.")
+        score, adj = la._score_trust_answer(text, root=self.root)
+        self.assertLess(score, 40)
+        reasons = " ".join(r for _d, r in adj)
+        self.assertIn("not found in the project (missing.py:99)", reasons)
+
+    def test_answer_mode_validates_input(self):
+        out = la.run_tool(self.ctx, "trust_score",
+                          {"action": "answer", "text": "  "})
+        self.assertIn("needs non-empty text", out)
+        out = la.run_tool(self.ctx, "trust_score", {"action": "bogus"})
+        self.assertIn("action must be 'changes' or 'answer'", out)
+
+    def test_small_diff_with_tests_scores_high(self):
+        diff = ("diff --git a/app.py b/app.py\n"
+                "--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-old\n+new\n"
+                "diff --git a/tests/test_app.py b/tests/test_app.py\n"
+                "--- a/tests/test_app.py\n+++ b/tests/test_app.py\n"
+                "@@ -1 +1 @@\n-old\n+new\n")
+        out = la.tool_trust_score(self.ctx, action="changes", text=diff)
+        self.assertIn("Trust score (changes):", out)
+        self.assertIn("(high)", out)
+        self.assertIn("test file(s) changed alongside source", out)
+        self.assertIn("Changed files (2): app.py, tests/test_app.py", out)
+
+    def test_secret_and_huge_changes_score_low(self):
+        diff = ("diff --git a/.env b/.env\nnew file mode 100644\n"
+                "--- /dev/null\n+++ b/.env\n+SECRET=1\n")
+        out = la.tool_trust_score(self.ctx, action="changes", text=diff)
+        self.assertIn("secret-looking file(s) changed: .env", out)
+        self.assertNotIn("(high)", out)
+        entries = [{"path": "src/m%d.py" % i, "added": 100, "deleted": 50,
+                    "status": "M", "binary": False} for i in range(30)]
+        score, adj = la._score_trust_changes(entries)
+        self.assertLess(score, 40)
+        reasons = " ".join(r for _d, r in adj)
+        self.assertIn("very wide scope", reasons)
+        self.assertIn("very large churn", reasons)
+
+    def test_empty_and_docs_only_diffs(self):
+        out = la.tool_trust_score(self.ctx, action="changes", text="")
+        self.assertIn("100/100 (high)", out)
+        self.assertIn("no changes to score", out)
+        diff = ("diff --git a/README.md b/README.md\n"
+                "--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-old\n+new\n")
+        out = la.tool_trust_score(self.ctx, action="changes", text=diff)
+        self.assertIn("docs-only change", out)
+        self.assertNotIn("no test files changed", out)
+
+    def _git(self, *args):
+        env = dict(os.environ, GIT_AUTHOR_NAME="t",
+                   GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
+                   GIT_COMMITTER_EMAIL="t@t")
+        subprocess.run(["git", "-C", str(self.root), *args], check=True,
+                       env=env, capture_output=True)
+
+    def test_changes_scores_the_working_tree(self):
+        self._git("init", "-q")
+        self._git("add", ".")
+        self._git("commit", "-qm", "first")
+        (self.root / "app.py").write_text("x = 2\n", encoding="utf-8")
+        (self.root / "new.py").write_text("y = 1\n", encoding="utf-8")
+        out = la.tool_trust_score(self.ctx)
+        self.assertIn("working tree (git diff against HEAD", out)
+        self.assertIn("Changed files (2): app.py, new.py", out)
+        self.assertIn("untracked file(s)", out)
+
+    def test_changes_without_a_repo_or_diff_errors(self):
+        out = la.run_tool(self.ctx, "trust_score", {})
+        self.assertIn("is not inside a git repository", out)
+
+
 class TestReadManyFiles(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
