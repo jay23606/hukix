@@ -79,6 +79,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
+import zlib
 from pathlib import Path
 
 try:
@@ -246,6 +247,9 @@ IMAGE_MEDIA_TYPES = {
     ".webp": "image/webp",
 }
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
+MAX_PDF_BYTES = 20 * 1024 * 1024  # refuse larger files instead of parsing them
+MAX_PDF_PAGES = 50  # pages returned by one read_pdf call
+MAX_PDF_STREAM_BYTES = 50 * 1024 * 1024  # cap on one decompressed stream
 MAX_IMAGE_DIMENSION = 1568
 RETRY_MAX_DELAY = 120.0  # seconds; no single retry wait exceeds this
 PROVIDER_CALL_BUDGET = 600.0  # seconds; overall cap on one non-streaming provider call
@@ -353,6 +357,21 @@ TOOL_SPECS = [
         "description": ("Look at a local image file (png, jpg, gif, webp) — a screenshot of the site you just built, a mockup the user provided, or an image asset in the repo — so you can see it instead of guessing from bytes. Use it to visually verify a site after building it. The image is sent to the model in the provider's native image format; images over 5 MB or with a long edge over 1568 px are downscaled when Pillow is installed, otherwise refused with the limit. Providers without vision support report a clear error instead of receiving the image."),
         "properties": {
             "path": {"type": "string", "description": "Path relative to the project root"},
+        },
+        "required": ["path"],
+    },
+    {
+        "name": "read_pdf",
+        "description": ("Extract the text of a local PDF (a spec, invoice, paper or contract), page by page, "
+                        "instead of reading its bytes. Standard library only: unencrypted PDFs with "
+                        "uncompressed or Flate-compressed text. At most %d pages per call; pass "
+                        "start_page/end_page for a range. Encrypted PDFs, scanned images and fonts "
+                        "without a Unicode mapping are reported as such, never guessed."
+                        % MAX_PDF_PAGES),
+        "properties": {
+            "path": {"type": "string", "description": "Path relative to the project root"},
+            "start_page": {"type": "integer", "description": "First page to read (1-based, default 1)"},
+            "end_page": {"type": "integer", "description": "Last page to read (inclusive, default the last page)"},
         },
         "required": ["path"],
     },
@@ -1125,7 +1144,7 @@ class Context:
                  shell_env_allowlist=None, no_network=False,
                  interactive=False, trusted=True, small_model=None,
                  fallback_providers=None,
-                 shell_session_idle_timeout=900,
+                 shell_session_idle_timeout=900, pricing=None,
                  require_run_before_ship=False, run_before_ship_command=None):
         self.root = Path(root).resolve()
         self.auto_yes = auto_yes
@@ -1242,6 +1261,23 @@ class Context:
         # as the token usage above, priced by estimate_cost_usd. The
         # --max-budget-usd cap is checked against this total.
         self.session_cost_usd = 0.0
+        # Session cost accounting (issue #35): cached input tokens are
+        # a subset of usage_input (every provider reports them inside
+        # the input count) and are billed at the cached rate; cost is
+        # accumulated in USD at the rates in force when the tokens were
+        # spent, so a mid-session /model switch prices each leg at its
+        # own model's rates. usage_cost_usd stays None until the first
+        # priced reply lands, so "priced at $0" (a local model) and
+        # "never priced" (an unknown model) stay distinguishable;
+        # usage_unpriced counts replies no price was known for. This
+        # is the honest per-model estimate shown to the user; the
+        # budget cap above keeps its own conservative pricing.
+        self.usage_cost_usd = None
+        self.usage_unpriced = 0
+        # Price overrides from .hukix.json ("pricing"); sub-agents
+        # inherit the parent's table (see _run_child_agent).
+        self.pricing = dict(pricing or {})
+        self._usage_lock = threading.Lock()
         # Session token budget (issue #56): set by agent_turn from its
         # session_token_budget / token_budget_warn_threshold arguments
         # so sub-agents can share the remaining budget. None = no cap.
@@ -1273,6 +1309,40 @@ class Context:
         # finished with changed-but-never-executed code anyway.
         self.last_ship_gate_blocked = False
         self.last_ship_gate_unverified = False
+
+    def note_usage(self, provider_name, model, usage):
+        """Add one provider reply's usage to the session totals
+        (issue #35). Thread-safe: sub-agents roll their spend into
+        the parent concurrently (see absorb_usage)."""
+        if not isinstance(usage, dict):
+            return
+        in_n = _usage_int(usage.get("input"))
+        out_n = _usage_int(usage.get("output"))
+        cached_n = _usage_int(usage.get("cached_input"))
+        cost = estimate_cost(provider_name, model, usage, self.pricing)
+        with self._usage_lock:
+            self.usage_input += in_n
+            self.usage_output += out_n
+            self.usage_cached_input += cached_n
+            if cost is None:
+                if in_n or out_n:
+                    self.usage_unpriced += 1
+            else:
+                self.usage_cost_usd = (self.usage_cost_usd or 0.0) + cost
+
+    def absorb_usage(self, other):
+        """Roll another context's session totals into this one
+        (issue #35): a sub-agent's spend counts towards the parent's
+        session total, so the per-turn line and the session summary
+        price the whole turn, not just the parent's own calls."""
+        with self._usage_lock:
+            self.usage_input += getattr(other, "usage_input", 0)
+            self.usage_output += getattr(other, "usage_output", 0)
+            self.usage_cached_input += getattr(other, "usage_cached_input", 0)
+            other_cost = getattr(other, "usage_cost_usd", None)
+            if other_cost is not None:
+                self.usage_cost_usd = (self.usage_cost_usd or 0.0) + other_cost
+            self.usage_unpriced += getattr(other, "usage_unpriced", 0)
 
     @staticmethod
     def _registry_key(path):
@@ -1729,6 +1799,9 @@ def tool_read_file(ctx, path, start_line=None, end_line=None):
     )
     if is_binary:
         mime_type = mimetypes.guess_type(str(p))[0] or "application/octet-stream"
+        if mime_type == "application/pdf":
+            return ("%s is a PDF file (%d bytes) — read_file cannot show it as text. "
+                    "Use read_pdf to extract its text." % (path, actual_size))
         if mime_type.startswith("image/"):
             return ("%s is an image file (%s, %d bytes) — read_file cannot show it as text. "
                     "Use view_image to look at it."
@@ -1983,6 +2056,711 @@ def tool_view_image(ctx, path):
             % (path, media_type, dims[0], dims[1], len(data),
                " (downscaled to fit the %d px limit)"
                % MAX_IMAGE_DIMENSION if downscaled else ""))
+
+
+class _PdfError(Exception):
+    """A PDF this reader cannot handle; the message names the limitation."""
+
+
+class _PdfRef(tuple):
+    """An indirect reference `n g R`."""
+
+    __slots__ = ()
+
+    def __new__(cls, num, gen):
+        return tuple.__new__(cls, (num, gen))
+
+
+class _PdfName(str):
+    """A PDF name (`/Font`), kept apart from string values."""
+
+    __slots__ = ()
+
+
+class _PdfOp(bytes):
+    """A bare keyword: an operator, `true`, `null`, `obj`, `stream`..."""
+
+    __slots__ = ()
+
+
+_PDF_WS = b" \t\r\n\x0c\x00"
+_PDF_DELIMS = b"()<>[]{}/%"
+_PDF_ESCAPES = {ord("n"): b"\n", ord("r"): b"\r", ord("t"): b"\t",
+                ord("b"): b"\b", ord("f"): b"\x0c", ord("("): b"(",
+                ord(")"): b")", ord("\\"): b"\\"}
+
+
+class _PdfLexer:
+    """Tokens of PDF object syntax and of content streams (ISO 32000 §7.2)."""
+
+    def __init__(self, data, pos=0):
+        self.data = data
+        self.pos = pos
+
+    def _skip_ws(self):
+        data, n = self.data, len(self.data)
+        while self.pos < n:
+            c = data[self.pos]
+            if c in _PDF_WS:
+                self.pos += 1
+            elif c == 0x25:  # % comment to end of line
+                while self.pos < n and data[self.pos] not in b"\r\n":
+                    self.pos += 1
+            else:
+                break
+
+    def next(self):
+        """Return the next (kind, value), or None at the end."""
+        self._skip_ws()
+        data, n = self.data, len(self.data)
+        if self.pos >= n:
+            return None
+        c = data[self.pos]
+        if c == 0x28:  # (
+            return "str", self._literal()
+        if c == 0x3C:  # <
+            if data[self.pos + 1:self.pos + 2] == b"<":
+                self.pos += 2
+                return "<<", None
+            return "str", self._hex()
+        if c == 0x3E:  # >
+            self.pos += 2 if data[self.pos + 1:self.pos + 2] == b">" else 1
+            return ">>", None
+        if c in b"[]{}":
+            self.pos += 1
+            return chr(c), None
+        if c == 0x2F:  # /
+            start = self.pos = self.pos + 1
+            while self.pos < n and data[self.pos] not in _PDF_WS \
+                    and data[self.pos] not in _PDF_DELIMS:
+                self.pos += 1
+            raw = data[start:self.pos]
+            name = re.sub(rb"#([0-9A-Fa-f]{2})",
+                          lambda m: bytes([int(m.group(1), 16)]), raw)
+            return "name", _PdfName(name.decode("latin-1"))
+        start = self.pos
+        while self.pos < n and data[self.pos] not in _PDF_WS \
+                and data[self.pos] not in _PDF_DELIMS:
+            self.pos += 1
+        if self.pos == start:  # a stray ")" or "}": skip it
+            self.pos += 1
+            return self.next()
+        word = data[start:self.pos]
+        if re.fullmatch(rb"[+-]?(\d+\.?\d*|\.\d+)", word):
+            text = word.decode("ascii")
+            return "num", float(text) if "." in text else int(text)
+        return "op", _PdfOp(word)
+
+    def _literal(self):
+        data, n = self.data, len(self.data)
+        self.pos += 1
+        depth, out = 1, bytearray()
+        while self.pos < n:
+            c = data[self.pos]
+            self.pos += 1
+            if c == 0x5C:  # backslash
+                if self.pos >= n:
+                    break
+                e = data[self.pos]
+                self.pos += 1
+                if e in _PDF_ESCAPES:
+                    out += _PDF_ESCAPES[e]
+                elif 0x30 <= e <= 0x37:  # \ddd octal
+                    digits = bytes([e])
+                    while len(digits) < 3 and self.pos < n \
+                            and 0x30 <= data[self.pos] <= 0x37:
+                        digits += data[self.pos:self.pos + 1]
+                        self.pos += 1
+                    out.append(int(digits, 8) & 0xFF)
+                elif e == 0x0D:  # line continuation
+                    if data[self.pos:self.pos + 1] == b"\n":
+                        self.pos += 1
+                elif e != 0x0A:
+                    out.append(e)
+            elif c == 0x28:
+                depth += 1
+                out.append(c)
+            elif c == 0x29:
+                depth -= 1
+                if depth == 0:
+                    break
+                out.append(c)
+            else:
+                out.append(c)
+        return bytes(out)
+
+    def _hex(self):
+        end = self.data.find(b">", self.pos)
+        if end < 0:
+            end = len(self.data)
+        digits = re.sub(rb"[^0-9A-Fa-f]", b"", self.data[self.pos + 1:end])
+        self.pos = end + 1
+        if len(digits) % 2:
+            digits += b"0"
+        return bytes.fromhex(digits.decode("ascii"))
+
+
+def _pdf_value(lex, tok):
+    """Parse one value whose first token is `tok`; refs `n g R` included."""
+    kind, value = tok
+    if kind == "<<":
+        out = {}
+        while True:
+            tok = lex.next()
+            if tok is None or tok[0] == ">>":
+                return out
+            if tok[0] != "name":
+                continue  # malformed: skip what is not a key
+            key = tok[1]
+            tok = lex.next()
+            if tok is None or tok[0] == ">>":
+                return out
+            out[key] = _pdf_value(lex, tok)
+    if kind == "[":
+        items = []
+        while True:
+            tok = lex.next()
+            if tok is None or tok[0] == "]":
+                return items
+            items.append(_pdf_value(lex, tok))
+    if kind == "num" and isinstance(value, int) and value >= 0:
+        save = lex.pos
+        second = lex.next()
+        if second is not None and second[0] == "num" \
+                and isinstance(second[1], int):
+            third = lex.next()
+            if third is not None and third == ("op", b"R"):
+                return _PdfRef(value, second[1])
+        lex.pos = save
+    if kind == "op":
+        if value == b"true":
+            return True
+        if value == b"false":
+            return False
+        if value == b"null":
+            return None
+    return value
+
+
+def _pdf_inflate(data, limit=MAX_PDF_STREAM_BYTES):
+    d = zlib.decompressobj()
+    try:
+        out = d.decompress(data, limit)
+    except zlib.error:
+        # A stream cut short or with a bad checksum still yields what
+        # decompressed before the damage; try that once more, raw.
+        try:
+            out = zlib.decompressobj(-15).decompress(data[2:], limit)
+        except zlib.error:
+            raise _PdfError("a compressed stream is corrupt")
+    if d.unconsumed_tail:
+        raise _PdfError("a stream decompresses to more than %d bytes"
+                        % limit)
+    return out
+
+
+class _PdfDocument:
+    """Just enough of a PDF reader to pull text out of its pages."""
+
+    def __init__(self, data):
+        if not data.lstrip(_PDF_WS)[:5] == b"%PDF-":
+            raise _PdfError("not a PDF file (no %PDF- header)")
+        self.data = data
+        self.objects = {}  # num -> (value, stream start or None)
+        self.trailers = []
+        self._stream_cache = {}
+        self._fonts = {}
+        skip_until = 0
+        for m in re.finditer(rb"(?<![0-9])(\d+)\s+(\d+)\s+obj\b", data):
+            if m.start() < skip_until:
+                continue  # "n g obj" bytes inside a stream are not objects
+            lex = _PdfLexer(data, m.end())
+            tok = lex.next()
+            if tok is None:
+                continue
+            value = _pdf_value(lex, tok)
+            stream_at = None
+            after = lex.next()
+            if isinstance(value, dict) and after == ("op", b"stream"):
+                stream_at = lex.pos
+                if data[stream_at:stream_at + 2] == b"\r\n":
+                    stream_at += 2
+                elif data[stream_at:stream_at + 1] in (b"\n", b"\r"):
+                    stream_at += 1
+                end = data.find(b"endstream", stream_at)
+                skip_until = end if end >= 0 else len(data)
+            # A later definition wins, as in an incremental update.
+            self.objects[int(m.group(1))] = (value, stream_at)
+        for m in re.finditer(rb"trailer\s*<<", data):
+            lex = _PdfLexer(data, m.end() - 2)
+            self.trailers.append(_pdf_value(lex, lex.next()))
+        for num, (value, _) in list(self.objects.items()):
+            if isinstance(value, dict) and value.get("Type") == "XRef":
+                self.trailers.append(value)
+        if any(isinstance(t, dict) and "Encrypt" in t for t in self.trailers):
+            raise _PdfError("the PDF is encrypted; read_pdf only reads "
+                            "unencrypted PDFs")
+        self._load_object_streams()
+
+    def _load_object_streams(self):
+        for num, (value, stream_at) in list(self.objects.items()):
+            if not (isinstance(value, dict) and value.get("Type") == "ObjStm"):
+                continue
+            try:
+                body = self.stream(num)
+                count = int(self.resolve(value.get("N", 0)))
+                first = int(self.resolve(value.get("First", 0)))
+            except (_PdfError, TypeError, ValueError):
+                continue
+            lex = _PdfLexer(body)
+            header = []
+            for _ in range(2 * count):
+                tok = lex.next()
+                if tok is None or tok[0] != "num":
+                    break
+                header.append(int(tok[1]))
+            for i in range(0, len(header) - 1, 2):
+                obj_num, offset = header[i], header[i + 1]
+                if obj_num in self.objects:
+                    continue  # a direct definition takes precedence
+                sub = _PdfLexer(body, first + offset)
+                tok = sub.next()
+                if tok is not None:
+                    self.objects[obj_num] = (_pdf_value(sub, tok), None)
+
+    def resolve(self, value, depth=0):
+        while isinstance(value, _PdfRef) and depth < 32:
+            value = self.objects.get(value[0], (None, None))[0]
+            depth += 1
+        return value
+
+    def _stream_ref_num(self, value):
+        return value[0] if isinstance(value, _PdfRef) else None
+
+    def stream(self, num):
+        """The decoded bytes of stream object `num`."""
+        if num in self._stream_cache:
+            return self._stream_cache[num]
+        value, start = self.objects.get(num, (None, None))
+        if start is None or not isinstance(value, dict):
+            raise _PdfError("object %d is not a stream" % num)
+        data = self.data
+        length = self.resolve(value.get("Length"))
+        raw = None
+        if isinstance(length, int) and 0 <= length <= len(data) - start:
+            tail = data[start + length:start + length + 32].lstrip(_PDF_WS)
+            if tail.startswith(b"endstream"):
+                raw = data[start:start + length]
+        if raw is None:
+            end = data.find(b"endstream", start)
+            if end < 0:
+                raise _PdfError("a stream has no end")
+            raw = data[start:end]
+            if raw.endswith(b"\r\n"):
+                raw = raw[:-2]
+            elif raw.endswith((b"\n", b"\r")):
+                raw = raw[:-1]
+        filters = self.resolve(value.get("Filter"))
+        if filters is None:
+            filters = []
+        elif not isinstance(filters, list):
+            filters = [filters]
+        for f in filters:
+            f = self.resolve(f)
+            if f in ("FlateDecode", "Fl"):
+                raw = _pdf_inflate(raw)
+            elif f in ("ASCII85Decode", "A85"):
+                body = re.sub(rb"\s", b"", raw)
+                if body.startswith(b"<~"):
+                    body = body[2:]
+                body = body.split(b"~>", 1)[0]
+                try:
+                    raw = base64.a85decode(body)
+                except ValueError:
+                    raise _PdfError("an ASCII85 stream is corrupt")
+            elif f in ("ASCIIHexDecode", "AHx"):
+                digits = re.sub(rb"[^0-9A-Fa-f]", b"",
+                                raw.split(b">", 1)[0])
+                if len(digits) % 2:
+                    digits += b"0"
+                raw = bytes.fromhex(digits.decode("ascii"))
+            else:
+                raise _PdfError("stream filter /%s is not supported" % f)
+        self._stream_cache[num] = raw
+        return raw
+
+    def pages(self):
+        """Page dictionaries in order, each with its inherited resources."""
+        root = None
+        for t in reversed(self.trailers):
+            if isinstance(t, dict) and "Root" in t:
+                root = self.resolve(t["Root"])
+                break
+        if not isinstance(root, dict):
+            root = next((v for v, _ in self.objects.values()
+                         if isinstance(v, dict)
+                         and v.get("Type") == "Catalog"), None)
+        out, seen = [], set()
+
+        def walk(node, resources, depth):
+            node_id = id(node)
+            if depth > 64 or node_id in seen or not isinstance(node, dict):
+                return
+            seen.add(node_id)
+            resources = self.resolve(node.get("Resources", resources))
+            kids = self.resolve(node.get("Kids"))
+            if isinstance(kids, list):
+                for kid in kids:
+                    walk(self.resolve(kid), resources, depth + 1)
+            elif node.get("Type") == "Page" or "Contents" in node:
+                out.append((node, resources))
+
+        if isinstance(root, dict):
+            walk(self.resolve(root.get("Pages")), None, 0)
+        if not out:  # no usable page tree: fall back to file order
+            for num in sorted(self.objects):
+                value = self.objects[num][0]
+                if isinstance(value, dict) and value.get("Type") == "Page":
+                    out.append((value, self.resolve(value.get("Resources"))))
+        return out
+
+    def _font(self, ref):
+        key = ref[0] if isinstance(ref, _PdfRef) else id(ref)
+        if key not in self._fonts:
+            self._fonts[key] = _PdfFont(self, self.resolve(ref))
+        return self._fonts[key]
+
+    def page_text(self, page, resources):
+        """Return (text, undecodable) for one page."""
+        contents = page.get("Contents")
+        refs = self.resolve(contents)
+        if not isinstance(refs, list):
+            refs = [contents]
+        chunks = []
+        for ref in refs:
+            num = self._stream_ref_num(ref)
+            if num is not None:
+                chunks.append(self.stream(num))
+        fonts = {}
+        resources = self.resolve(resources)
+        if isinstance(resources, dict):
+            table = self.resolve(resources.get("Font"))
+            if isinstance(table, dict):
+                fonts = {name: ref for name, ref in table.items()}
+        return self._interpret(b"\n".join(chunks), fonts)
+
+    def _interpret(self, content, fonts):
+        lex = _PdfLexer(content)
+        operands, out = [], []
+        font = None
+        font_size = 0
+        run_chars = 0  # characters shown since the last text position
+        undecodable = False
+        last_y = None
+
+        def newline():
+            if out and not out[-1].endswith("\n"):
+                out.append("\n")
+
+        def show(raw):
+            nonlocal undecodable, run_chars
+            if font is None:
+                text = raw.decode("latin-1")
+            else:
+                text = font.decode(raw)
+            if text is None:
+                undecodable = True
+            else:
+                out.append(text)
+                run_chars += len(text)
+
+        while True:
+            tok = lex.next()
+            if tok is None:
+                break
+            if tok[0] != "op":
+                operands.append(_pdf_value(lex, tok))
+                continue
+            op = tok[1]
+            if op == b"ID":  # inline image data: skip to EI
+                m = re.compile(rb"\sEI(?=[\s]|$)").search(content, lex.pos)
+                lex.pos = m.end() if m else len(content)
+            elif op == b"Tf" and len(operands) >= 2:
+                ref = fonts.get(operands[-2])
+                font = self._font(ref) if ref is not None else None
+                if isinstance(operands[-1], (int, float)):
+                    font_size = abs(operands[-1])
+            elif op == b"Tj" and operands:
+                if isinstance(operands[-1], bytes):
+                    show(operands[-1])
+            elif op in (b"'", b'"') and operands:
+                newline()
+                if isinstance(operands[-1], bytes):
+                    show(operands[-1])
+            elif op == b"TJ" and operands and isinstance(operands[-1], list):
+                for item in operands[-1]:
+                    if isinstance(item, bytes):
+                        show(item)
+                    elif isinstance(item, (int, float)) and item < -250:
+                        out.append(" ")
+            elif op in (b"Td", b"TD") and len(operands) >= 2:
+                if operands[-1] != 0:
+                    newline()
+                elif out and not out[-1].endswith((" ", "\n")) \
+                        and operands[-2] > font_size * (0.5 * run_chars + 0.2):
+                    # Glyph widths are not read, so a move counts as a
+                    # word gap only when it is clearly wider than the text
+                    # shown since the last position (about half an em a
+                    # character); a kerning nudge after "T" is not one.
+                    out.append(" ")
+                run_chars = 0
+            elif op == b"Tm" and len(operands) >= 6:
+                y = operands[-1]
+                if last_y is not None and y != last_y:
+                    newline()
+                last_y = y
+                run_chars = 0
+            elif op in (b"T*", b"ET"):
+                newline()
+            operands = []
+        text = "".join(out)
+        text = re.sub(r"[ \t]+\n", "\n", text)
+        text = re.sub(r"\n{3,}", "\n\n", text).strip()
+        return text, undecodable
+
+
+# Glyph names a /Differences array most often uses for ASCII punctuation.
+_PDF_GLYPHS = {
+    "space": " ", "exclam": "!", "quotedbl": '"', "numbersign": "#",
+    "dollar": "$", "percent": "%", "ampersand": "&", "quotesingle": "'",
+    "quoteright": "’", "quoteleft": "‘", "parenleft": "(",
+    "parenright": ")", "asterisk": "*", "plus": "+", "comma": ",",
+    "hyphen": "-", "period": ".", "slash": "/", "colon": ":",
+    "semicolon": ";", "less": "<", "equal": "=", "greater": ">",
+    "question": "?", "at": "@", "bracketleft": "[", "backslash": "\\",
+    "bracketright": "]", "underscore": "_", "braceleft": "{", "bar": "|",
+    "braceright": "}", "asciitilde": "~", "endash": "–",
+    "emdash": "—", "bullet": "•", "quotedblleft": "“",
+    "quotedblright": "”", "fi": "fi", "fl": "fl",
+    "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4",
+    "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9",
+}
+
+
+class _PdfFont:
+    """Maps the byte codes of shown strings to text for one font."""
+
+    def __init__(self, doc, font):
+        self.cmap = {}
+        self.code_len = 1
+        self.composite = isinstance(font, dict) and font.get("Subtype") == "Type0"
+        self.encoding = "cp1252"
+        self.differences = {}
+        if not isinstance(font, dict):
+            return
+        to_unicode = font.get("ToUnicode")
+        if isinstance(to_unicode, _PdfRef):
+            try:
+                self._parse_cmap(doc.stream(to_unicode[0]))
+            except _PdfError:
+                self.cmap = {}
+        if self.composite and not self.cmap:
+            self.code_len = 2
+        encoding = doc.resolve(font.get("Encoding"))
+        if encoding == "MacRomanEncoding":
+            self.encoding = "mac_roman"
+        if isinstance(encoding, dict):
+            if encoding.get("BaseEncoding") == "MacRomanEncoding":
+                self.encoding = "mac_roman"
+            diffs = doc.resolve(encoding.get("Differences"))
+            code = 0
+            for item in diffs if isinstance(diffs, list) else []:
+                if isinstance(item, int):
+                    code = item
+                elif isinstance(item, _PdfName):
+                    char = _pdf_glyph_char(item)
+                    if char is not None:
+                        self.differences[code] = char
+                    code += 1
+
+    def _parse_cmap(self, data):
+        lex = _PdfLexer(data)
+        operands = []
+        lengths = set()
+        while True:
+            tok = lex.next()
+            if tok is None:
+                break
+            if tok[0] != "op":
+                operands.append(_pdf_value(lex, tok))
+                continue
+            op = tok[1]
+            if op == b"endcodespacerange":
+                lengths.update(len(o) for o in operands
+                               if isinstance(o, bytes))
+            elif op == b"endbfchar":
+                for src, dst in zip(operands[0::2], operands[1::2]):
+                    if isinstance(src, bytes) and isinstance(dst, bytes):
+                        self.cmap[src] = _pdf_utf16(dst)
+                        lengths.add(len(src))
+            elif op == b"endbfrange":
+                for i in range(0, len(operands) - 2, 3):
+                    lo, hi, dst = operands[i:i + 3]
+                    if not (isinstance(lo, bytes) and isinstance(hi, bytes)):
+                        continue
+                    width = len(lo)
+                    lengths.add(width)
+                    start = int.from_bytes(lo, "big")
+                    stop = min(int.from_bytes(hi, "big"), start + 0xFFFF)
+                    for k, code in enumerate(range(start, stop + 1)):
+                        src = code.to_bytes(width, "big")
+                        if isinstance(dst, list):
+                            if k < len(dst) and isinstance(dst[k], bytes):
+                                self.cmap[src] = _pdf_utf16(dst[k])
+                        elif isinstance(dst, bytes) and dst:
+                            base = int.from_bytes(dst, "big") + k
+                            self.cmap[src] = _pdf_utf16(
+                                base.to_bytes(len(dst), "big"))
+            if op.startswith(b"end") or op.startswith(b"begin"):
+                operands = []
+        if lengths:
+            self.code_len = max(lengths)
+
+    def decode(self, raw):
+        """Text for the bytes of one shown string; None if it has no mapping."""
+        if self.cmap:
+            out, i, n = [], 0, len(raw)
+            while i < n:
+                for width in (self.code_len, 1, 2, 3, 4):
+                    chunk = raw[i:i + width]
+                    if chunk in self.cmap:
+                        out.append(self.cmap[chunk])
+                        i += width
+                        break
+                else:
+                    i += self.code_len
+            return "".join(out)
+        if self.composite:
+            return None  # two-byte glyph ids with no Unicode mapping
+        out = []
+        for b in raw:
+            char = self.differences.get(b)
+            if char is None:
+                char = bytes([b]).decode(self.encoding, "replace")
+            out.append(char)
+        return "".join(out)
+
+
+def _pdf_utf16(dst):
+    return dst.decode("utf-16-be", "replace")
+
+
+def _pdf_glyph_char(name):
+    if len(name) == 1:
+        return name
+    if name in _PDF_GLYPHS:
+        return _PDF_GLYPHS[name]
+    m = re.fullmatch(r"uni([0-9A-Fa-f]{4})", name)
+    if m:
+        return chr(int(m.group(1), 16))
+    return None
+
+
+def _pdf_page_range(start_page, end_page, total):
+    for name, value in (("start_page", start_page), ("end_page", end_page)):
+        if value is not None and (isinstance(value, bool)
+                                  or not isinstance(value, int) or value < 1):
+            raise ToolError("%s must be a positive integer" % name)
+    first = start_page or 1
+    last = end_page or total
+    if first > total:
+        raise ToolError("start_page %d is past the last page (%d)"
+                        % (first, total))
+    if last < first:
+        raise ToolError("end_page must not be before start_page")
+    return first, min(last, total)
+
+
+def tool_read_pdf(ctx, path, start_page=None, end_page=None):
+    """Extract the text of a local, unencrypted PDF (issue #317).
+
+    Standard library only: objects (also inside object streams) are
+    read by scanning the file, FlateDecode streams are inflated with
+    zlib, and the text-showing operators (Tj, TJ, ', ") of each page
+    are decoded through the font's ToUnicode CMap where there is one.
+    A PDF it cannot read (encrypted, other stream filters, images
+    only, fonts with no Unicode mapping) gets an error that says so,
+    never bytes passed off as text.
+    """
+    p = _resolve(ctx, path)
+    if not p.is_file():
+        raise ToolError("no such file: %s" % path)
+    try:
+        size = p.stat().st_size
+    except OSError as e:
+        raise ToolError("cannot read %s: %s" % (path, e))
+    if size > MAX_PDF_BYTES:
+        raise ToolError("%s is too large for read_pdf (%d bytes; limit %d)"
+                        % (path, size, MAX_PDF_BYTES))
+    try:
+        data = p.read_bytes()
+    except OSError as e:
+        raise ToolError("cannot read %s: %s" % (path, e))
+    try:
+        doc = _PdfDocument(data)
+        pages = doc.pages()
+    except _PdfError as e:
+        raise ToolError("cannot read %s: %s" % (path, e))
+    except (RecursionError, ValueError, IndexError) as e:
+        raise ToolError("cannot read %s: the PDF could not be parsed (%s)"
+                        % (path, type(e).__name__))
+    if not pages:
+        raise ToolError("cannot read %s: no pages found (the file may be "
+                        "damaged or not a PDF document)" % path)
+    first, last = _pdf_page_range(start_page, end_page, len(pages))
+    shown_last = min(last, first + MAX_PDF_PAGES - 1)
+    sections, any_text, skipped, errors = [], False, [], []
+    for number in range(first, shown_last + 1):
+        page, resources = pages[number - 1]
+        try:
+            text, undecodable = doc.page_text(page, resources)
+        except _PdfError as e:
+            errors.append(str(e))
+            sections.append("--- page %d ---\n[not extracted: %s]"
+                            % (number, e))
+            continue
+        except (RecursionError, ValueError, IndexError):
+            errors.append("a page could not be parsed")
+            sections.append("--- page %d ---\n[not extracted: the page "
+                            "could not be parsed]" % number)
+            continue
+        if text:
+            any_text = True
+        elif undecodable:
+            skipped.append(number)
+            text = ("[not extracted: its fonts have no Unicode mapping]")
+        else:
+            text = "[no text on this page]"
+        sections.append("--- page %d ---\n%s" % (number, text))
+    if not any_text:
+        if errors:
+            reason = errors[0]
+        elif skipped:
+            reason = "its fonts have no Unicode mapping"
+        else:
+            reason = ("it may contain only scanned images, which read_pdf "
+                      "cannot OCR")
+        raise ToolError("no extractable text in %s (pages %d-%d): %s"
+                        % (path, first, shown_last, reason))
+    header = "%s: %d page(s)" % (path, len(pages))
+    if (first, shown_last) != (1, len(pages)):
+        header += ", showing pages %d-%d" % (first, shown_last)
+    body = "\n".join([header] + sections)
+    if shown_last < last:
+        body += ("\n... [pages %d-%d not shown: read_pdf returns at most %d "
+                 "pages per call; pass start_page=%d to continue]"
+                 % (shown_last + 1, last, MAX_PDF_PAGES, shown_last + 1))
+    return _truncate(body)
 
 
 def _atomic_write_text(p, content):
@@ -2781,31 +3559,79 @@ _DIGEST_URL_MAX_BYTES = 200 * 1024 * 1024
 
 
 def _digest_url_parts(url):
-    """(clone_url, branch, subdir) for a github.com or file:// URL."""
+    """(clone_url, branch, subdir, owner, repo) for a remote digest.
+
+    owner/repo are None for file:// URLs (the local fixture form).
+    Every segment is validated before anything is downloaded: a
+    subdir of ``../../etc`` must never digest outside the temp
+    clone, and a branch starting with ``-`` must never reach git
+    as an option.
+    """
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme == "file":
         local = Path(urllib.parse.unquote(parsed.path))
         if not str(local).strip("/"):
             raise ToolError("file:// URL has no path")
-        return str(local), None, None
+        return str(local), None, None, None, None
     host = (parsed.netloc or "").lower()
     if (parsed.scheme not in ("https", "http")
             or host not in ("github.com", "www.github.com")):
         raise ToolError("only github.com URLs are supported, got %s" % url)
-    parts = [p for p in parsed.path.split("/") if p]
+    parts = [urllib.parse.unquote(p)
+             for p in parsed.path.split("/") if p]
     if len(parts) < 2:
         raise ToolError("expected https://github.com/owner/repo, got %s" % url)
     owner, repo = parts[0], parts[1]
     if repo.endswith(".git"):
         repo = repo[:-4]
+    for segment in (owner, repo):
+        if segment in (".", "..") or not re.fullmatch(
+                r"[A-Za-z0-9_.-]+", segment):
+            raise ToolError("invalid owner/repo in URL: %s" % url)
     branch = subdir = None
     if len(parts) >= 3:
         if parts[2] not in ("tree", "blob") or len(parts) < 4:
             raise ToolError("expected /tree/<branch>/<subdir> after the repo, "
                             "got %s" % url)
         branch = parts[3]
+        if branch.startswith("-") or ".." in branch or any(
+                ch.isspace() for ch in branch):
+            raise ToolError("invalid branch in URL: %s" % url)
+        if any(seg in (".", "..") for seg in parts[4:]):
+            raise ToolError("subdir escapes the repository: %s" % url)
         subdir = "/".join(parts[4:]) or None
-    return "https://github.com/%s/%s.git" % (owner, repo), branch, subdir
+    return ("https://github.com/%s/%s.git" % (owner, repo),
+            branch, subdir, owner, repo)
+
+
+def _digest_github_repo_size_kb(owner, repo):
+    """Repo size in KB from the GitHub API, or None when unknown.
+
+    Unauthenticated and token-free: the request goes to
+    api.github.com only and carries no credentials. A 404 means
+    the repo is missing or private, which is refused with a clear
+    message; any other failure (rate limit, offline) returns None
+    and the post-clone byte cap still applies.
+    """
+    request = urllib.request.Request(
+        "https://api.github.com/repos/%s/%s"
+        % (urllib.parse.quote(owner), urllib.parse.quote(repo)),
+        headers={"Accept": "application/vnd.github+json",
+                 "User-Agent": "hukix-repo-digest"})
+    try:
+        with urllib.request.urlopen(request, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            raise ToolError(
+                "repository %s/%s not found or private; remote "
+                "digests only read public github.com repos"
+                % (owner, repo))
+        return None
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+    size = data.get("size") if isinstance(data, dict) else None
+    return size if isinstance(size, int) else None
 
 
 def _tree_bytes(root):
@@ -2821,7 +3647,15 @@ def _tree_bytes(root):
 
 def _digest_remote(ctx, url, pattern, max_chars):
     """Shallow-clone url to a temp dir and digest it with the local path."""
-    clone_url, branch, subdir = _digest_url_parts(url)
+    clone_url, branch, subdir, owner, repo = _digest_url_parts(url)
+    if owner is not None:
+        _require_network(ctx, "repo_digest")
+        size_kb = _digest_github_repo_size_kb(owner, repo)
+        if size_kb is not None and size_kb * 1024 > _DIGEST_URL_MAX_BYTES:
+            raise ToolError(
+                "repository %s/%s is %d KB, over the %d byte cap for "
+                "remote digests; refused before download"
+                % (owner, repo, size_kb, _DIGEST_URL_MAX_BYTES))
     tmpdir = Path(tempfile.mkdtemp(prefix="hukix-digest-"))
     try:
         target = tmpdir / "repo"
@@ -2829,13 +3663,25 @@ def _digest_remote(ctx, url, pattern, max_chars):
         if branch:
             cmd += ["--branch", branch]
         cmd += [clone_url, str(target)]
+        env = _child_env(ctx)
+        env["GIT_TERMINAL_PROMPT"] = "0"
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True,
-                                  timeout=180)
+                                  timeout=180, env=env,
+                                  stdin=subprocess.DEVNULL)
         except (OSError, subprocess.SubprocessError) as exc:
             raise ToolError("clone failed: %s" % exc)
         if proc.returncode != 0:
-            lines = (proc.stderr or proc.stdout or "").strip().splitlines()
+            detail = (proc.stderr or proc.stdout or "").strip()
+            if owner is not None and any(
+                    marker in detail for marker in (
+                        "Repository not found", "Authentication failed",
+                        "could not read Username", "not found")):
+                raise ToolError(
+                    "repository %s/%s not found or private; remote "
+                    "digests only read public github.com repos"
+                    % (owner, repo))
+            lines = detail.splitlines()
             raise ToolError("clone failed: %s"
                             % (lines[-1] if lines
                                else "git exited %d" % proc.returncode))
@@ -2844,6 +3690,8 @@ def _digest_remote(ctx, url, pattern, max_chars):
             raise ToolError("repository is %d bytes, over the %d byte cap for "
                             "remote digests" % (size, _DIGEST_URL_MAX_BYTES))
         base = target / subdir if subdir else target
+        if not _within_root(target.resolve(), base.resolve()):
+            raise ToolError("subdir escapes the repository: %s" % subdir)
         if not base.is_dir():
             raise ToolError("no such directory in the repository: %s" % subdir)
         # A fresh context rooted at the clone: the local digest then runs
@@ -5924,6 +6772,13 @@ def _shell_has_chaining(command):
     i = 0
     while i < len(text):
         ch = text[i]
+        if ch == "\\" and not in_single:
+            # An escaped character is literal: \" does not open a quote
+            # (so the ; after it still chains), and \$(...) does not
+            # substitute. Inside single quotes backslash is literal too,
+            # so it escapes nothing there.
+            i += 2
+            continue
         if ch == "'" and not in_double:
             in_single = not in_single
         elif ch == '"' and not in_single:
@@ -7486,7 +8341,10 @@ def _run_child_agent(ctx, task, steps, index=None, agent=None,
                     # must not re-resolve the parent's small_model (issue
                     # #12): a grandchild is impossible (depth cap), but
                     # compaction inside the child uses this same provider.
-                    small_model=None)
+                    small_model=None,
+                    # Issue #35: the child prices its spend from the
+                    # same table/overrides as the parent.
+                    pricing=getattr(ctx, "pricing", None))
     # A named agent (issue #58) is the child's identity: its tool
     # restrictions are enforced by run_tool on this context. An ad-hoc
     # child keeps agent None and is unrestricted.
@@ -7545,13 +8403,11 @@ def _run_child_agent(ctx, task, steps, index=None, agent=None,
         finally:
             ctx.session_cost_usd = (getattr(ctx, "session_cost_usd", 0.0)
                                     + getattr(child, "session_cost_usd", 0.0))
-            ctx.usage_input = (getattr(ctx, "usage_input", 0)
-                               + getattr(child, "usage_input", 0))
-            ctx.usage_output = (getattr(ctx, "usage_output", 0)
-                                + getattr(child, "usage_output", 0))
-            ctx.usage_cached_input = (
-                getattr(ctx, "usage_cached_input", 0)
-                + getattr(child, "usage_cached_input", 0))
+            # Issue #35: the child's spend (tokens, cached share and
+            # estimated cost) rolls into the parent's session totals
+            # — including when the child's turn raised partway, so
+            # tokens already spent are never silently dropped.
+            ctx.absorb_usage(child)
             # A child's background tasks die with the child, not with the
             # parent session (issue #17).
             finish_background_tasks(child)
@@ -8090,6 +8946,7 @@ TOOL_FUNCS = {
     "read_file": tool_read_file,
     "read_many_files": tool_read_many_files,
     "view_image": tool_view_image,
+    "read_pdf": tool_read_pdf,
     "write_file": tool_write_file,
     "edit_file": tool_edit_file,
     "delete_file": tool_delete_file,
@@ -8143,8 +9000,8 @@ WRITE_TOOLS = {"write_file", "edit_file", "delete_file", "move_file", "remember"
 # built-in explore/plan roles are restricted to exactly this set, and
 # a selftest pins READ_ONLY_TOOLS and WRITE_TOOLS disjoint.
 READ_ONLY_TOOLS = frozenset({
-    "read_file", "read_many_files", "view_image", "list_files", "repo_digest", "repo_diagram",
-    "setup_manual", "grep",
+    "read_file", "read_many_files", "view_image", "read_pdf", "list_files",
+    "repo_digest", "repo_diagram", "setup_manual", "grep",
     "search_code", "lsp", "task_output", "read_url", "web_search", "site_info",
     "site_check", "loophalt_scan", "use_skill", "list_automations",
     "git_info",
@@ -11036,8 +11893,11 @@ class OpenAIProvider:
             calls.append(call)
         usage = data.get("usage") or {}
         return {"text": msg.get("content") or "", "tool_calls": calls,
-                "usage": {"input": usage.get("prompt_tokens", 0),
-                          "output": usage.get("completion_tokens", 0)}}
+                "usage": _usage(
+                    usage.get("prompt_tokens", 0),
+                    usage.get("completion_tokens", 0),
+                    cached_input=(usage.get("prompt_tokens_details")
+                                  or {}).get("cached_tokens", 0))}
 
     def _tools_payload(self):
         return [{"type": "function",
@@ -11058,8 +11918,12 @@ class OpenAIProvider:
                 raise ToolError("provider error: %s"
                                 % (err.get("message") or err))
             if ev.get("usage"):
-                usage = {"input": ev["usage"].get("prompt_tokens", 0),
-                         "output": ev["usage"].get("completion_tokens", 0)}
+                raw = ev["usage"]
+                usage = _usage(
+                    raw.get("prompt_tokens", 0),
+                    raw.get("completion_tokens", 0),
+                    cached_input=(raw.get("prompt_tokens_details")
+                                  or {}).get("cached_tokens", 0))
             choices = ev.get("choices") or []
             if not choices:
                 continue
@@ -11829,7 +12693,8 @@ def _provider_label(provider):
 def _describe_call(name, args):
     if name == "run_shell":
         return "$ %s" % args.get("command", "")
-    if name in ("read_file", "write_file", "edit_file", "view_image"):
+    if name in ("read_file", "write_file", "edit_file", "view_image",
+                "read_pdf"):
         return "%s %s" % (name, args.get("path", ""))
     if name == "grep":
         return "grep %r" % args.get("pattern", "")
@@ -12235,6 +13100,13 @@ def _compact_context(provider, system, messages, budget=DEFAULT_CONTEXT_BUDGET,
         summary = (resp.get("text") or "").strip()
         if not summary:
             raise ValueError("empty summary")
+        if ctx is not None:
+            # The summariser call itself spends tokens (issue #35):
+            # count its usage in the session totals, priced at the
+            # summariser model's rates, never silently dropped.
+            ctx.note_usage(getattr(summariser, "name", None),
+                           getattr(summariser, "model", None),
+                           resp.get("usage") or {})
     except Exception:
         summary = ("(structural summary — the summariser was unavailable)\n"
                    + _message_digest(middle, per_msg=200)[:6000])
@@ -12437,6 +13309,15 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
     call_counts = {}
     usage_in = usage_out = usage_cached = 0
     turn_cost_usd = 0.0
+    # Turn totals for the printed line are the session counters'
+    # delta over this turn (issue #35): compaction calls and
+    # sub-agent runs inside the turn spend real tokens too, and
+    # they belong to this turn's cost.
+    turn_start = (getattr(ctx, "usage_input", 0),
+                  getattr(ctx, "usage_output", 0),
+                  getattr(ctx, "usage_cached_input", 0),
+                  getattr(ctx, "usage_cost_usd", None),
+                  getattr(ctx, "usage_unpriced", 0))
     steps_used = 0
     warned_token_budget = False
 
@@ -12622,10 +13503,8 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
             usage_in += u.get("input", 0)
             usage_out += u.get("output", 0)
             usage_cached += u.get("cached_input", 0)
-            ctx.usage_input = getattr(ctx, "usage_input", 0) + u.get("input", 0)
-            ctx.usage_output = getattr(ctx, "usage_output", 0) + u.get("output", 0)
-            ctx.usage_cached_input = (getattr(ctx, "usage_cached_input", 0)
-                                      + u.get("cached_input", 0))
+            ctx.note_usage(getattr(provider, "name", None),
+                           getattr(provider, "model", None), u)
             if stats is not None:
                 stats["usage"] = _turn_usage()
             # Issue #41: price this call against the spending cap. The
@@ -12831,12 +13710,12 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
         else:
             ctx.last_turn_outcome = TURN_STEP_CAP
             ctx.print_fn("(stopped after %d steps)" % max_steps)
-        if usage_in or usage_out or session_token_budget is not None:
-            line = "[tokens: %d in" % usage_in
-            if usage_cached:
-                # Issue #28: cached vs uncached input, per turn.
-                line += " (%d cached)" % usage_cached
-            line += " / %d out" % usage_out
+        turn_delta = _turn_usage_delta(ctx, turn_start)
+        if (turn_delta["input"] or turn_delta["output"]
+                or session_token_budget is not None):
+            # Issue #35: tokens and estimated cost side by side,
+            # covering compaction and sub-agent spend in the turn.
+            line = _turn_usage_line(ctx, turn_start)[:-1]
             if session_token_budget is not None:
                 # Issue #56: surface budget pressure in the
                 # per-turn line.
@@ -12874,7 +13753,7 @@ CONFIG_KEYS = {"provider", "model", "small_model", "max_steps", "shell_timeout",
                "allow_shell", "hooks", "mcp_servers", "require_prior_read",
                "max_tool_output_chars", "shell_env_allowlist", "no_network",
                "max_budget_usd", "session_token_budget",
-               "token_budget_warn_threshold", "fallback_models",
+               "token_budget_warn_threshold", "fallback_models", "pricing",
                "require_run_before_ship", "run_before_ship_command"}
 
 MEMORY_FILES = ("HUKIX.md", "AGENTS.md", "CLAUDE.md")
@@ -13483,6 +14362,14 @@ def save_session(name, messages, root=None, checkpoints=None,
             # Issue #28: keep the cached share when there is one;
             # sessions saved before this have no such key.
             saved_usage["cached_input"] = int(usage["cached_input"])
+        # Cost (issue #35) is recorded the same way: the accumulated
+        # USD estimate rides in the usage dict when present, and
+        # "cost_unknown" marks a session whose spend was only partly
+        # priced.
+        if usage.get("cost_usd") is not None:
+            saved_usage["cost_usd"] = float(usage["cost_usd"])
+        if usage.get("cost_unknown"):
+            saved_usage["cost_unknown"] = True
     payload = {"version": VERSION,
                "messages": _redact_value(_strip_message_images(messages)),
                "root": str(Path(root).resolve()) if root else None,
@@ -13510,6 +14397,13 @@ def _session_save_kwargs(ctx, provider=None):
              "output": getattr(ctx, "usage_output", 0)}
     if getattr(ctx, "usage_cached_input", 0):
         usage["cached_input"] = getattr(ctx, "usage_cached_input", 0)
+    # cost_usd is saved only once a priced reply has landed (it stays
+    # None for unpriced sessions, so "free" and "never priced" are not
+    # confused); cost_unknown marks partly-priced sessions (#35).
+    if getattr(ctx, "usage_cost_usd", None) is not None:
+        usage["cost_usd"] = ctx.usage_cost_usd
+    if getattr(ctx, "usage_unpriced", 0):
+        usage["cost_unknown"] = True
     return {"provider": getattr(provider, "name", None),
             "model": getattr(provider, "model", None),
             "usage": usage,
@@ -13557,6 +14451,9 @@ def restore_session_checkpoints(ctx, data):
         ctx.usage_input = int(usage.get("input") or 0)
         ctx.usage_output = int(usage.get("output") or 0)
         ctx.usage_cached_input = int(usage.get("cached_input") or 0)
+        ctx.usage_cost_usd = (float(usage["cost_usd"])
+                              if usage.get("cost_usd") is not None else None)
+        ctx.usage_unpriced = 1 if usage.get("cost_unknown") else 0
     if isinstance(data.get("cost_usd"), (int, float)):
         ctx.session_cost_usd = float(data["cost_usd"])
     todos = []
@@ -13933,19 +14830,39 @@ def render_session_markdown(data, name=None):
              "- Model: %s" % _export_text(data.get("model") or "unknown"),
              "- Project: %s" % _export_text(data.get("root") or "unknown")]
     if isinstance(usage, dict):
-        line = ("- Usage: %d input tokens, %d output tokens"
-                % (int(usage.get("input") or 0),
-                   int(usage.get("output") or 0)))
+        line = "- Usage: %d input tokens" % int(usage.get("input") or 0)
         if usage.get("cached_input"):
             line += " (%d cached)" % int(usage["cached_input"])
+        line += ", %d output tokens" % int(usage.get("output") or 0)
         lines.append(line)
     else:
         lines.append("- Usage: not recorded")
-    # Issue #41: the session payload carries the estimated spend priced
-    # by estimate_cost_usd; sessions saved before that have no cost key
-    # and say so instead of inventing a figure.
-    if isinstance(data.get("cost_usd"), (int, float)):
+    # Cost (issue #35): prefer the estimate recorded during the
+    # session; then the budget-priced session spend (#41); otherwise
+    # price the recorded usage from the built-in table when the
+    # provider/model is known. An unpriced model still says so
+    # plainly — no dollar figure is ever invented.
+    recorded = usage.get("cost_usd") if isinstance(usage, dict) else None
+    if recorded is not None:
+        if usage.get("cost_unknown"):
+            lines.append("- Cost: %s+ estimated (recorded during "
+                         "the session; some usage unpriced)"
+                         % _format_usd(float(recorded)))
+        else:
+            lines.append("- Cost: %s estimated (recorded during "
+                         "the session)" % _format_usd(float(recorded)))
+    elif isinstance(usage, dict) and usage.get("cost_unknown"):
+        lines.append("- Cost: not recorded (some usage has no price)")
+    elif isinstance(data.get("cost_usd"), (int, float)):
         lines.append("- Cost: $%.4f estimated" % float(data["cost_usd"]))
+    elif isinstance(usage, dict):
+        estimate = estimate_cost(data.get("provider"),
+                                 data.get("model"), usage)
+        if estimate is not None:
+            lines.append("- Cost: %s estimated (from recorded usage "
+                         "at list prices)" % _format_usd(estimate))
+        else:
+            lines.append("- Cost: not recorded (no price table)")
     else:
         lines.append("- Cost: not recorded")
     lines.append("")
@@ -15993,6 +16910,198 @@ CONFIG_PROVIDERS = {"anthropic", "openai", "openai-compatible", "compatible",
                     "cerebras", "iteracompute"}
 
 
+def _usage_int(value):
+    """A usage count as a non-negative int; unusable values count as 0."""
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+# Built-in price table (issue #35): USD per 1M tokens, from each
+# provider's published list prices. Every figure is an ESTIMATE —
+# providers change prices, and the table is overridable per model in
+# .hukix.json (see "pricing" in CONFIG_KEYS). "*" is a
+# provider-wide rate (local runtimes cost nothing, whatever model is
+# loaded). A provider/model with no entry here has no price: the cost
+# is reported as unknown, never invented.
+DEFAULT_PRICES = {
+    "anthropic": {
+        "claude-opus-4-5": {"input": 5.0, "output": 25.0, "cached_input": 0.50},
+        "claude-opus-4-1": {"input": 15.0, "output": 75.0, "cached_input": 1.50},
+        "claude-sonnet-4-5": {"input": 3.0, "output": 15.0, "cached_input": 0.30},
+        "claude-sonnet-4": {"input": 3.0, "output": 15.0, "cached_input": 0.30},
+        "claude-haiku-4-5": {"input": 1.0, "output": 5.0, "cached_input": 0.10},
+        "claude-haiku-3-5": {"input": 0.80, "output": 4.0, "cached_input": 0.08},
+    },
+    "openai": {
+        "gpt-4.1": {"input": 2.0, "output": 8.0, "cached_input": 0.50},
+        "gpt-4.1-mini": {"input": 0.40, "output": 1.60, "cached_input": 0.10},
+        "gpt-4.1-nano": {"input": 0.10, "output": 0.40, "cached_input": 0.025},
+        "gpt-4o": {"input": 2.50, "output": 10.0, "cached_input": 1.25},
+        "gpt-4o-mini": {"input": 0.15, "output": 0.60, "cached_input": 0.075},
+        "gpt-5": {"input": 1.25, "output": 10.0, "cached_input": 0.125},
+        "gpt-5-mini": {"input": 0.25, "output": 2.0, "cached_input": 0.025},
+        "o3": {"input": 2.0, "output": 8.0, "cached_input": 0.50},
+        "o4-mini": {"input": 1.10, "output": 4.40, "cached_input": 0.275},
+    },
+    "gemini": {
+        "gemini-3-flash-preview": {"input": 0.50, "output": 3.0, "cached_input": 0.05},
+        "gemini-2.5-pro": {"input": 1.25, "output": 10.0, "cached_input": 0.125},
+        "gemini-2.5-flash": {"input": 0.30, "output": 2.50, "cached_input": 0.03},
+        "gemini-2.0-flash": {"input": 0.10, "output": 0.40, "cached_input": 0.025},
+    },
+    "groq": {
+        "openai/gpt-oss-120b": {"input": 0.15, "output": 0.75, "cached_input": 0.15},
+        "llama-3.3-70b-versatile": {"input": 0.59, "output": 0.79, "cached_input": 0.59},
+        "qwen-qwq-32b": {"input": 0.29, "output": 0.39, "cached_input": 0.29},
+    },
+    "moonshot": {
+        "kimi-k3": {"input": 0.60, "output": 2.50, "cached_input": 0.15},
+        "kimi-k2-0711-preview": {"input": 0.60, "output": 2.50, "cached_input": 0.15},
+    },
+    "mistral": {
+        "codestral-latest": {"input": 0.20, "output": 0.60, "cached_input": 0.20},
+        "mistral-large-latest": {"input": 2.0, "output": 6.0, "cached_input": 2.0},
+        "mistral-medium-latest": {"input": 0.40, "output": 2.0, "cached_input": 0.40},
+        "mistral-small-latest": {"input": 0.10, "output": 0.30, "cached_input": 0.10},
+    },
+    "ollama": {"*": {"input": 0.0, "output": 0.0, "cached_input": 0.0}},
+    "lmstudio": {"*": {"input": 0.0, "output": 0.0, "cached_input": 0.0}},
+    "llamacpp": {"*": {"input": 0.0, "output": 0.0, "cached_input": 0.0}},
+    "vllm": {"*": {"input": 0.0, "output": 0.0, "cached_input": 0.0}},
+}
+
+
+def _parse_rates(rates):
+    """(input, output, cached_input) USD per 1M tokens, or None when
+    the rates object is malformed. A missing cached_input rate bills
+    cached tokens at the full input rate (the conservative reading)."""
+    if not isinstance(rates, dict):
+        return None
+    try:
+        in_rate = float(rates.get("input"))
+        out_rate = float(rates.get("output"))
+        cached_rate = float(rates.get("cached_input", in_rate))
+    except (TypeError, ValueError):
+        return None
+    if min(in_rate, out_rate, cached_rate) < 0:
+        return None
+    return (in_rate, out_rate, cached_rate)
+
+
+def _price_for(provider_name, model, pricing=None):
+    """(input, output, cached_input) USD per 1M tokens for a
+    provider/model, or None when no price is known. Config overrides
+    ("pricing" in .hukix.json) win over the built-in table; their
+    keys are "provider/model" for one model or "provider" for every
+    model of a provider. A dated model id prices as its undated form
+    ("claude-sonnet-4-5-20250929" as "claude-sonnet-4-5"); OpenRouter
+    ":free" models cost nothing. Anything else unknown stays unknown
+    — never priced by guessing."""
+    provider_name = (provider_name or "").strip().lower()
+    model = (model or "").strip()
+    overrides = pricing if isinstance(pricing, dict) else {}
+    for key in ("%s/%s" % (provider_name, model), provider_name):
+        parsed = _parse_rates(overrides.get(key))
+        if parsed is not None:
+            return parsed
+    table = DEFAULT_PRICES.get(provider_name) or {}
+    for candidate in (model, re.sub(r"-\d{8}$", "", model)):
+        parsed = _parse_rates(table.get(candidate))
+        if parsed is not None:
+            return parsed
+    parsed = _parse_rates(table.get("*"))
+    if parsed is not None:
+        return parsed
+    if provider_name == "openrouter" and model.endswith(":free"):
+        return (0.0, 0.0, 0.0)
+    return None
+
+
+def estimate_cost(provider_name, model, usage, pricing=None):
+    """Estimated USD cost of one usage dict, or None when the
+    provider/model has no price. Cached input tokens are billed at
+    the cached rate, not the full input rate — they arrive inside
+    `input` for every provider, so they are subtracted from the
+    full-price count first (and clamped to it, in case a provider
+    ever reports more cached than input tokens)."""
+    rates = _price_for(provider_name, model, pricing)
+    if rates is None or not isinstance(usage, dict):
+        return None
+    in_rate, out_rate, cached_rate = rates
+    input_n = _usage_int(usage.get("input"))
+    output_n = _usage_int(usage.get("output"))
+    cached_n = min(_usage_int(usage.get("cached_input")), input_n)
+    return ((input_n - cached_n) * in_rate + cached_n * cached_rate
+            + output_n * out_rate) / 1_000_000
+
+
+def _format_usd(cost):
+    """$X with 4 decimals under $1 (fractions of a cent matter at
+    these volumes), 2 decimals at $1 and above."""
+    if cost is None:
+        return "unknown"
+    if abs(cost) >= 1:
+        return "$%.2f" % cost
+    return "$%.4f" % cost
+
+
+def _cost_suffix(cost, unpriced):
+    """The cost half of a usage line: always labelled an estimate,
+    and honest about unpriced usage instead of inventing a figure."""
+    if unpriced:
+        if cost:
+            return " · est. cost %s+ (some usage unpriced)" % _format_usd(cost)
+        return " · est. cost unknown (some usage unpriced)"
+    return " · est. cost %s" % _format_usd(cost or 0.0)
+
+
+def _turn_usage_delta(ctx, start):
+    """This turn's usage as a dict, from session-counter deltas over
+    ``start`` (a snapshot taken at the turn's start). The
+    "cached_input" key appears only when cached tokens were spent,
+    matching the provider usage shape."""
+    usage = {"input": getattr(ctx, "usage_input", 0) - start[0],
+             "output": getattr(ctx, "usage_output", 0) - start[1]}
+    cached = getattr(ctx, "usage_cached_input", 0) - start[2]
+    if cached:
+        usage["cached_input"] = cached
+    return usage
+
+
+def _turn_usage_line(ctx, start):
+    """Per-turn line (issue #35): tokens and estimated cost side by
+    side, the dollars always labelled an estimate. The delta covers
+    the turn's own calls plus compaction calls and sub-agent spend
+    inside the turn, so the line prices the whole turn."""
+    turn = _turn_usage_delta(ctx, start)
+    inside = "tokens: %d in" % turn["input"]
+    if turn.get("cached_input"):
+        inside += " (%d cached)" % turn["cached_input"]
+    inside += " / %d out" % turn["output"]
+    cost = (getattr(ctx, "usage_cost_usd", None) or 0.0) - (start[3] or 0.0)
+    unpriced = getattr(ctx, "usage_unpriced", 0) - start[4]
+    return "[%s%s]" % (inside, _cost_suffix(cost, unpriced > 0))
+
+
+def session_usage_line(ctx):
+    """Session totals line (issue #35): tokens and estimated cost
+    side by side, or None when nothing was spent yet."""
+    in_n = getattr(ctx, "usage_input", 0)
+    out_n = getattr(ctx, "usage_output", 0)
+    if not in_n and not out_n:
+        return None
+    inside = "Session: %d in" % in_n
+    cached_n = getattr(ctx, "usage_cached_input", 0)
+    if cached_n:
+        inside += " (%d cached)" % cached_n
+    inside += " / %d out" % out_n
+    return inside + _cost_suffix(getattr(ctx, "usage_cost_usd", None),
+                                getattr(ctx, "usage_unpriced", 0) > 0)
+
+
+
 def _config_value_summary(value):
     if isinstance(value, bool):
         return "boolean %r" % value
@@ -16234,6 +17343,48 @@ def validate_config_data(data, path=".hukix.json"):
         value = data["run_before_ship_command"]
         if not isinstance(value, str) or not value.strip():
             error("run_before_ship_command", "a non-empty string", value)
+    if "pricing" in data:
+        # Issue #35: per-model price overrides, USD per 1M tokens.
+        # Keys are "provider/model" for one model or "provider" for
+        # every model of a provider; rates are non-negative numbers.
+        value = data["pricing"]
+        if not isinstance(value, dict):
+            error("pricing",
+                  "an object mapping \"provider/model\" or \"provider\" to "
+                  "per-1M-token USD rates", value)
+        else:
+            for key, rates in value.items():
+                if not isinstance(key, str) or not key.strip():
+                    error("pricing", "string keys", key)
+                    continue
+                provider_part = key.split("/", 1)[0].strip().lower()
+                if provider_part not in CONFIG_PROVIDERS:
+                    warnings.append(
+                        "%s: pricing.%s: unknown provider %r"
+                        % (path, key, provider_part))
+                if not isinstance(rates, dict):
+                    error("pricing.%s" % key,
+                          "an object with input/output/cached_input USD "
+                          "rates per 1M tokens", rates)
+                    continue
+                unknown_rates = sorted(set(rates)
+                                       - {"input", "output", "cached_input"})
+                if unknown_rates:
+                    warnings.append(
+                        "%s: pricing.%s: unknown rate(s): %s"
+                        % (path, key, ", ".join(unknown_rates)))
+                for rate_key in ("input", "output", "cached_input"):
+                    if rate_key not in rates:
+                        if rate_key != "cached_input":
+                            error("pricing.%s.%s" % (key, rate_key),
+                                  "a non-negative number", rates.get(rate_key))
+                        continue
+                    rate = rates[rate_key]
+                    if (isinstance(rate, bool)
+                            or not isinstance(rate, (int, float))
+                            or rate < 0):
+                        error("pricing.%s.%s" % (key, rate_key),
+                              "a non-negative number", rate)
     if "hooks" in data:
         value = data["hooks"]
         if not isinstance(value, dict):
@@ -17006,6 +18157,7 @@ REPL_COMMANDS = [
                      "(with `code`, copy the last fenced code block)"),
     ("/rewind [id]", "list conversation checkpoints, or rewind messages and files to one"),
     ("/compact [focus]", "summarise old context, keeping a structured state block (task, files, decisions, errors, todos)"),
+    ("/cost", "show session token usage and estimated cost"),
     ("/skills", "list skills and their source"),
     ("/agents", "list sub-agent definitions and their source"),
     ("/memory", "list auto-memory facts and their origin"),
@@ -17355,6 +18507,16 @@ def handle_repl_command(line, session, input_fn=None):
                   % (len(session.messages), saved_messages, saved_tokens))
         else:
             print("Nothing to compact yet.")
+        return True
+    if line == "/cost":
+        # Issue #35: session totals so far — tokens and estimated
+        # cost side by side, including sub-agent and compaction spend
+        # already rolled into the session totals.
+        summary = session_usage_line(ctx)
+        if summary is None:
+            print("No usage recorded yet this session.")
+        else:
+            print(summary)
         return True
     if line == "/copy" or line.startswith("/copy "):
         arg = line[len("/copy"):].strip()
@@ -19093,6 +20255,7 @@ def main(argv=None):
                       cfg.get("shell_env_allowlist") or [])
                   + list(ns.allow_shell_env),
                   no_network=bool(ns.no_network or cfg.get("no_network")),
+                  pricing=cfg.get("pricing") or {},
                   # Issue #349: --require-run-before-ship beats the
                   # require_run_before_ship config key; the ship
                   # command comes from run_before_ship_command.
@@ -19478,11 +20641,17 @@ def main(argv=None):
         except (EOFError, KeyboardInterrupt):
             print()
             finish_background_tasks(ctx)
+            summary = session_usage_line(ctx)
+            if summary is not None:
+                print(summary)
             return 0
         if not line:
             continue
         result = handle_repl_command(line, session)
         if result == "exit":
+            summary = session_usage_line(ctx)
+            if summary is not None:
+                print(summary)
             return 0
         if result is True:
             continue

@@ -182,6 +182,7 @@ session itself.
 | `/copy [code]` | Copy the last assistant response (plain text) to the clipboard using the OSC 52 terminal escape, which also works over SSH. With `code`, copy the last fenced code block instead; if there is none, print a message and copy nothing. Your terminal must allow OSC 52 clipboard writes. |
 | `/rewind [id]` | List conversation checkpoints, or rewind messages and files to one. |
 | `/compact [focus]` | Summarise old context into a short summary plus a structured state block (task, files read/changed, decisions, errors, todos) merged from live agent state. |
+| `/cost` | Show session token usage and estimated cost so far. |
 | `/skills` | List project skills. |
 | `/agents` | List sub-agent definitions (`.hukix/agents/*.md`, user-level `~/.hukix/agents/*.md`; legacy `.hukix/agents/` also works) with their tool restrictions and source. |
 | `/memory` | List auto-memory facts (`.hukix/memory.md`) and their origin. |
@@ -224,8 +225,8 @@ from the model reaches git except the validated `count`) in the
 project root with the scrubbed environment, with optional index locks
 and `core.fsmonitor` turned off, so a call never writes to the
 repository. Outside a git repository it returns a clear error. It is
-read-only, so it stays available in plan mode and to the
-read-only sub-agent roles.
+read-only, so it stays available in plan mode and to the read-only
+sub-agent roles.
 
 The `run_before_ship` tool executes generated code before the work is
 declared done (issue #349). With no `command` argument it uses the
@@ -243,6 +244,23 @@ code changes and no successful run since is held back with a gate
 message (at most twice, then the turn finishes with an unverified
 warning). It is a write-class tool: blocked in plan mode and
 unavailable to the read-only sub-agent roles.
+
+The `read_pdf` tool extracts the text of a local PDF (a spec, an
+invoice, a paper) without adding a dependency. It reads the objects
+of the file (including compressed object streams), inflates
+FlateDecode streams with `zlib` (ASCII85 and ASCIIHex too), and
+decodes the text-showing operators (`Tj`, `TJ`, `'`, `"`) of each
+page through the font's `ToUnicode` CMap, or its single-byte
+encoding when there is none. The result is the page count and one
+`--- page N ---` section per page; `start_page`/`end_page` pick a
+range, at most 50 pages come back per call, and the usual tool-result
+size bound applies. The path is confined to the project root like
+`read_file`, and files over 20 MB are refused. An encrypted PDF, a
+stream filter it does not support, a PDF with only scanned images,
+or fonts with no Unicode mapping produce an error that names the
+limitation, never undecoded bytes presented as text. It is
+read-only, so it stays available in plan mode and to the read-only
+sub-agent roles.
 
 ## Configuration file (`.hukix.json`)
 
@@ -292,6 +310,7 @@ A malformed `.mcp.json` is warned about and ignored at startup
 rather than failing the session; `hukix config validate` reports
 its errors, and `hukix doctor` fails its Config check on them.
 | `require_prior_read` | boolean | `true` | Require a file to be read before it can be edited. |
+| `pricing` | object mapping `"provider/model"` or `"provider"` to `{input, output, cached_input}` USD rates per 1M tokens | built-in price table | Override the per-model prices used for cost estimates (see Cost estimates below). Rates are non-negative numbers; `cached_input` is optional and defaults to the `input` rate. |
 
 ## Environment variables
 
@@ -410,9 +429,43 @@ same way the terminal display strips them.
 
 Sessions saved before provider/model/usage were recorded export with
 `unknown` / `not recorded` header fields. Token totals are reported
-as recorded; the header also shows the estimated session spend in USD
-when the session recorded one (priced from the token usage), and
-`not recorded` for sessions saved before that.
+as recorded, with the estimated cost next to them (see Cost estimates
+below); a provider/model with no known price exports `not recorded`
+for the cost instead of an invented figure.
+
+## Cost estimates
+
+Every turn prints its token usage with the estimated cost next to
+it, for example `[tokens: 1234 in (89 cached) / 567 out · est. cost
+$0.0123]`; `/cost` shows the running session totals in the same
+form, and the session summary printed on exit does too. The dollar
+figure is always labelled an estimate: it comes from a small
+built-in price table of per-provider/model list prices (USD per 1M
+tokens — see `hukix.py`, `DEFAULT_PRICES`), and providers change
+prices, so treat it as a budgeting aid, not a bill. Cached input
+tokens are billed at the cheaper cached rate, not the full input
+rate. Costs accumulate across compaction (the summariser call is
+counted) and sub-agent runs (a child's spend rolls into the parent
+session total), and are saved with the session, so `/export` and
+`hukix sessions export` show the recorded estimate in the
+transcript header. Local providers (`ollama`, `lmstudio`,
+`llamacpp`, `vllm`) are priced at $0. A provider/model with no
+known price reports `est. cost unknown (some usage unpriced)`
+instead of an invented figure, and a session mixing priced and
+unpriced usage shows the priced part with a `+` and the same note.
+
+Override prices in `.hukix.json` with the `pricing` key — one
+entry per model (`"provider/model"`) or per provider (every model
+of that provider):
+
+```json
+{
+  "pricing": {
+    "anthropic/claude-sonnet-4-5": {"input": 3.0, "output": 15.0, "cached_input": 0.30},
+    "openai": {"input": 2.0, "output": 8.0, "cached_input": 0.50}
+  }
+}
+```
 
 ## Session search
 

@@ -154,10 +154,11 @@ A whole repository of skills and commands can be installed as a pack with `hukix
 own, see [docs/writing-skills.md](docs/writing-skills.md), which
 explains the SKILL.md format, when the model loads a skill versus when
 you run a slash command, how to test a skill locally, and common
-mistakes; three worked examples (`release-notes`, `test-writing`,
+mistakes; four worked examples (`release-notes`, `test-writing`,
 `backend-patterns`, the ECC backend-patterns skill adapted for
-Hukix's Flask, FastAPI, Express and Next.js scaffolds) ship in the
-repo. Sub-agent definitions are the same idea for reusable
+Hukix's Flask, FastAPI, Express and Next.js scaffolds, and
+`change-impact`) ship in the repo. Sub-agent definitions are the
+same idea for reusable
 agent roles. Three built-in roles ship with the agent — `explore`
 (read-only search that reports back with file:line findings), `plan`
 (read-only, produces a numbered step plan) and `general` (full
@@ -192,8 +193,8 @@ session would load. Project memory is hierarchical: a user-level file
 project, then one memory file per parent directory from the filesystem
 root down to the project root, nearer directories later so they win on
 conflicts; the loaded set and order show in the startup banner, in
-`/doctor`, and in verbose output. Each file is injected into every session.
-A memory file can split instructions across focused files with
+`/doctor`, and in verbose output. Each file is injected into every
+session. A memory file can split instructions across focused files with
 an `@path` line (e.g. `@testing.md`), resolved relative to the memory
 file; import cycles are reported and missing files warn instead of
 crashing.
@@ -261,6 +262,7 @@ a `.vsix`; settings and the command list are in
 | Tool | What it does |
 |---|---|
 | `read_file` / `read_many_files` / `view_image` / `write_file` / `edit_file` / `delete_file` / `move_file` | File work, confined to the project root; deletes and moves are undoable. `read_file` renders a Jupyter notebook (`.ipynb`) cell by cell, summarising cell outputs instead of dumping them. `read_many_files` reads several files (each optionally a line range) in one call, with a per-file error section for missing or unreadable files. `view_image` shows a local image (png/jpg/gif/webp) to the model for visual verification of a site it built |
+| `read_pdf` | Extract the text of a local PDF page by page with the standard library only (Flate, ASCII85 and ASCIIHex streams, object streams, `ToUnicode` CMaps), confined to the project root like `read_file`; at most 50 pages per call, with `start_page`/`end_page` for a range. Encrypted PDFs, scanned images and fonts without a Unicode mapping get an error that says so instead of garbled text |
 | `remember` | Save one distilled project fact to auto-memory (`.hukix/memory.md`, plain Markdown) so later sessions load it into context; secret-looking facts are refused, and `/memory` lists facts with their origin |
 | `list_files` / `grep` | Project navigation and regex search; `list_files` takes an optional glob pattern (e.g. `src/**/*.py`) and respects `.gitignore` unless `include_ignored` is set |
 | `repo_digest` | Pack a directory into one prompt-ready text digest: summary (files, bytes, estimated tokens), directory tree, then delimited file contents. Respects `.gitignore`, skips binary and secret-looking files (`.env`, `*.pem`, `*.key`) by name, and stops at a `max_chars` budget naming the files left out. Optional glob `pattern` |
@@ -370,7 +372,12 @@ on stdin). `docs/hooks.md` documents the event contract, which events
 can block, and three complete, tested recipes in `examples/hooks/`
 (dangerous-command validator, auto-format on edit, scan on write). Run
 `hukix config validate` to check that file without starting a
-session; invalid values fail before provider or MCP startup. It also declares
+session; invalid values fail before provider or MCP startup. Every
+turn prints its token usage with the estimated USD cost next to it
+(`[tokens: 1234 in / 567 out · est. cost $0.0123]`); `/cost` shows
+the session totals, costs accumulate across compaction and sub-agent
+runs, and `pricing` in `.hukix.json` overrides the built-in
+per-model price table (docs/cli-reference.md). It also declares
 MCP servers (`mcp_servers`: a stdio `command` with env, or a remote
 `url` with `transport` (`streamable-http`, default, or legacy `sse`)
 and optional `headers`; plus an optional per-call `timeout` in
@@ -398,18 +405,18 @@ commands with their declared arguments; when a server publishes a
 new resource or prompt it notifies the client and the listings
 refresh without a restart. a crashed stdio server is restarted once
 automatically, and a server that crashes again is marked down and its
-tools withdrawn, with its stderr kept in a per-server temp log. A remote server that fails to connect or answers non-200 at startup is
+tools withdrawn, with its stderr kept in a per-server temp log. A
+remote server that fails to connect or answers non-200 at startup is
 skipped with a per-server error naming the URL and the status. Long sessions
 are protected by a context guard that trims stale tool output instead
-of dropping messages, and provider calls retry with backoff on 429/5xx.
-Oversized tool results (over `max_tool_output_chars` in
-`.hukix.json`, default 8000 chars) are spilled in full to a file under
-the session directory, with only the head and tail kept in the
-transcript. The guard's budget follows the provider: 150k tokens for
-hosted models, 24k for the local presets (Ollama, LM Studio, llama.cpp,
-vLLM). If your local model is configured with a larger context, set
-`HUKIX_CONTEXT_BUDGET` to its token count; `HUKIX_DEBUG=1` prints the
-budget in force.
+of dropping messages, and provider calls retry with backoff on
+429/5xx. Oversized tool results (over `max_tool_output_chars` in
+`.hukix.json`, default 8000 chars) are spilled in full to a file
+under the session directory, with only the head and tail kept in the
+transcript. The guard's budget follows the provider: 150k tokens for hosted
+models, 24k for the local presets (Ollama, LM Studio, llama.cpp, vLLM).
+If your local model is configured with a larger context, set `HUKIX_CONTEXT_BUDGET`
+to its token count; `HUKIX_DEBUG=1` prints the budget in force.
 
 ## The family
 
@@ -424,10 +431,24 @@ budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 865 tests, no network or API key —
-                                     # a scripted mock provider drives the
-                                     # real loop and tools end to end
+python3 -m unittest tests.selftest   # full selftest, no network or
+                                     # API key — a scripted mock provider
+                                     # drives the real loop end to end
 ```
+
+Task-success evals live in [`evals/`](evals/README.md): five small
+self-contained tasks (fix-the-bug, add-a-function, rename-across-files,
+write-a-test, follow-the-spec), each with an instruction, a fixture
+project and a checker that a no-op agent cannot pass.
+`python3 evals/run_evals.py` runs the agent against each task in a temp
+copy and reports pass/fail per task.
+
+### Contributing
+
+Add a changelog fragment `changes/<name>.md` with your PR (see
+`changes/README.md` and `CONTRIBUTING.md`). Do not edit
+`CHANGELOG.md` and do not pin test counts in the README — shared
+lines like those made every merge conflict with every other open PR.
 
 ### Continuous integration
 
