@@ -24,6 +24,12 @@ Four complete examples ship in this repo, under `.hukix/skills/`:
   Next.js scaffolds Hukix ships, with a Hukix verification step
   (project tests, endpoint error paths, `loophalt_scan`) instead
   of the ECC Node/Next-only examples.
+- `accessibility` — build or review web UI for keyboard,
+  screen-reader, contrast and form accessibility. Adapted for Hukix
+  from the ECC `accessibility` skill (affaan-m/ECC): semantic HTML
+  before ARIA, visible focus, labelled controls, announced errors and
+  contrast checks, verified with a keyboard-only pass and
+  `loophalt_scan`.
 - `change-impact` — perform evidence-based impact analysis for a
   Hukix change before and after it: blast radius, rollback and
   post-change alignment.
