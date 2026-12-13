@@ -15,7 +15,40 @@
   enforces it: a turn that changed code without a successful run
   since the last change has its final answer held back (twice, then
   finished with an unverified warning) until the code actually runs.
-  Off by default. 12 new selftests (825 total).
+  Off by default. 12 new selftests.
+- New `repo_style` tool (fixes #345): samples the repo and returns a
+  short style summary inferring naming conventions, formatting, and
+  test placement from the existing code — layout and root files,
+  Python naming, `.editorconfig` / Black / Ruff / mypy config, test
+  placement, and CI workflows — with every fact verified on disk.
+  No summary when the repo is empty, and the summary is also loaded
+  into the system prompt. 6 new selftests.
+- Loop detection (fixes #7). The agent loop now counts identical
+  (tool, arguments) calls per run — arguments are canonicalised, so
+  dict key order does not disguise a repeat, and interleaving different
+  calls does not reset a count. The 3rd identical call still runs but
+  its result carries a system observation telling the model it is
+  looping and must change approach; the 5th is not executed and stops
+  the run with a clear message (outcome `loop_detected`, exit code 3
+  in one-shot mode). Sub-agent runs get their own counters, so a
+  child's repeats never count against the parent or a sibling.
+  7 new selftests.
+
+- `backend-patterns` skill adapted for Hukix (fixes #375): a third
+  worked example ships in `.hukix/skills/backend-patterns/`, adapted
+  from the ECC backend-patterns skill (affaan-m/ECC) for the Flask,
+  FastAPI, Express and Next.js scaffolds Hukix ships. It covers
+  resource-based API design with pagination and one JSON error
+  shape, handler/service/repository layering, boundary validation
+  with centralised errors, query discipline (needed columns only,
+  N+1 batch-fetch, indexes, parameterised queries, transactions),
+  per-resource auth checks, cache-aside with invalidation and
+  shared-store rate limiting, idempotent background jobs with
+  bounded backoff, and secret-free structured logging, ending with
+  a Hukix verification step (project tests, endpoint error paths,
+  `loophalt_scan`). `docs/writing-skills.md` and the README list it
+  alongside `release-notes` and `test-writing`, and the shipped-
+  examples selftests load it and run it through `use_skill`.
 
 - `.gitignore` leading-slash patterns now work: `/generated/` and
   `/root-only.txt` anchor to the project root (and `!/important.log`

@@ -112,9 +112,10 @@ session id; `--json` is an alias), or `stream-json` (newline-delimited
 JSON events — `turn_start`, `tool_call`, `tool_result`, and a final
 `result` — flushed as they happen). Exit codes for one-shot runs
 (0 completed, 1 provider error, 3 step/budget/
-token cap, 130 interrupted), the structured stop reasons every run ends
-with (`completed`, `step_cap`, `provider_error`, `interrupted`,
-`malformed_call`, `budget_cap`, `token_limit` — surfaced verbatim in
+token/loop cap, 130 interrupted), the structured stop reasons every
+run ends with (`completed`, `step_cap`, `provider_error`,
+`interrupted`, `malformed_call`, `budget_cap`, `token_limit`,
+`loop_detected` — surfaced verbatim in
 `--json` as `stop_reason`, in automation run logs and in detached run
 records), and the exact `--output-format` / `--json` shapes are documented in
 [docs/cli-reference.md](docs/cli-reference.md); `hukix --help` lists them too.
@@ -153,8 +154,10 @@ A whole repository of skills and commands can be installed as a pack with `hukix
 own, see [docs/writing-skills.md](docs/writing-skills.md), which
 explains the SKILL.md format, when the model loads a skill versus when
 you run a slash command, how to test a skill locally, and common
-mistakes; two worked examples (`release-notes`, `test-writing`) ship
-in the repo. Sub-agent definitions are the same idea for reusable
+mistakes; three worked examples (`release-notes`, `test-writing`,
+`backend-patterns`, the ECC backend-patterns skill adapted for
+Hukix's Flask, FastAPI, Express and Next.js scaffolds) ship in the
+repo. Sub-agent definitions are the same idea for reusable
 agent roles. Three built-in roles ship with the agent — `explore`
 (read-only search that reports back with file:line findings), `plan`
 (read-only, produces a numbered step plan) and `general` (full
@@ -194,6 +197,22 @@ session. A memory file can split instructions across focused files with
 an `@path` line (e.g. `@testing.md`), resolved relative to the memory
 file; import cycles are reported and missing files warn instead of
 crashing.
+Put the project's hard intent in `INTENT.md` in the project root and
+Hukix loads it into every session like a memory file. Its
+machine-readable rules also power the intent drift alarm: bullets
+under a `Do not touch` heading are path globs the agent must not
+change, and bullets under `Must keep` must hold after a change
+(`src/auth.py contains "require_login"`,
+`src/auth.py must not contain "debug_bypass"`, `LICENSE exists`; a
+bare path under `Must keep` means the file must exist). The same
+rules can be written anywhere with `- forbid: <glob>` or
+`- require: <rule>`. After a file write, edit, delete or move that
+conflicts with a rule, the tool result carries an `[intent drift
+alarm]` note and the same warning is printed. The change is kept:
+fix it, or update `INTENT.md` if the intent has changed. Editing
+`INTENT.md` itself never alarms, prose in it is loaded for the model
+but ignored by the checker, and `hukix doctor` re-checks the
+`Must keep` rules against the files on disk when `INTENT.md` exists.
 `--system-prompt` / `--system-prompt-file` replace the built-in base
 prompt, and `--append-system-prompt` / `--append-system-prompt-file`
 append extra instructions; the effective prompt is always composed in
@@ -246,6 +265,7 @@ a `.vsix`; settings and the command list are in
 | `list_files` / `grep` | Project navigation and regex search; `list_files` takes an optional glob pattern (e.g. `src/**/*.py`) and respects `.gitignore` unless `include_ignored` is set |
 | `repo_digest` | Pack a directory into one prompt-ready text digest: summary (files, bytes, estimated tokens), directory tree, then delimited file contents. Respects `.gitignore`, skips binary and secret-looking files (`.env`, `*.pem`, `*.key`) by name, and stops at a `max_chars` budget naming the files left out. Optional glob `pattern` |
 | `repo_diagram` | Draw a Mermaid architecture diagram from the real import graph (Python `ast`, JS/TS import/require scan), grouped by top-level directory, capped at `max_components` components (default 34). Every node links to a real file/directory path, validated before rendering; paste the output into any Mermaid renderer unchanged |
+| `repo_style` | Sample the repo and return a short style summary inferring naming conventions, formatting, and test placement from the existing code: layout and root files, Python naming (snake_case/mixedCase functions, UPPER_SNAKE_CASE constants), formatting config (`.editorconfig`, Black/Ruff/mypy), test placement, and CI workflows, all verified on disk. No summary when the repo is empty; the summary is also loaded into the system prompt |
 | `repo_wiki` | Generate the repo wiki: index the tree, manifests, entry points and per-directory summaries, cached under `.hukix/wiki/` keyed by git HEAD, and write an overview plus one page per top-level module (with a mermaid architecture diagram from the import graph). Steering in `.hukix/wiki.json` excludes paths and forces top-level pages. Action `ask` answers a question over the index, citing real file paths; an answer with no matching source is labelled inference |
 | `setup_manual` | Derive a per-OS setup runbook from the repo's own evidence files only (README, CONTRIBUTING, manifests, Dockerfile, `.env.example`, lockfiles): licence, runtimes with versions, package manager, databases/services, required env var names (never values), ordered setup steps for the current OS, and the repo's documented commands quoted with secrets redacted. Unknowns are stated, never guessed; read-only, writes and runs nothing |
 | `search_code` | Regex search via ripgrep (pure-Python fallback); file:line matches with one line of context, optional glob, respects `.gitignore`, capped at 100 matches |
@@ -382,7 +402,7 @@ to its token count; `HUKIX_DEBUG=1` prints the budget in force.
 ## The family
 
 - **[loophalt/loophalt](https://github.com/loophalt/loophalt)** — the
-  security scanner (127 checks), standalone, GitHub Action, MCP server
+  security scanner (134 checks), standalone, GitHub Action, MCP server
 - **[loophalt/mergegate](https://github.com/loophalt/mergegate)** — PR
   triage for maintainers: slop scoring, duplicate-PR detection
 - **[loophalt/seo-agent-tools](https://github.com/loophalt/seo-agent-tools)**
@@ -392,7 +412,7 @@ to its token count; `HUKIX_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 825 tests, no network or API key —
+python3 -m unittest tests.selftest   # 851 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```
