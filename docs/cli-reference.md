@@ -18,7 +18,8 @@ hukix --automate "check PRs every 15m"      # design + save an automation
 hukix --run-automations                     # run every due automation once (for cron)
 hukix run --detach "refactor the auth module" # start a task in the background and return its run id (see below)
 hukix runs list                             # list detached background runs (logs / attach / stop)
-hukix config validate                       # check .hukix.json without starting a session
+hukix config validate                       # check every config layer without starting a session
+hukix config show                           # print the effective config with each value's source layer
 hukix doctor                                  # run the setup checkup without starting a session (see below)
 hukix wiki [build|ask|status]               # generate the repo wiki: overview + one page per top-level module under .hukix/wiki/ (ask takes a question; see below)
 hukix sessions export my-session            # render a saved session as Markdown (see below)
@@ -56,7 +57,7 @@ interactive session.
 | `--provider` | one of `anthropic`, `openai`, `openai-compatible`, `compatible`, `gemini`, `moonshot`, `groq`, `openrouter`, `mistral`, `deepseek`, `cerebras`, `fireworks`, `iteracompute`, `ollama`, `lmstudio`, `llamacpp`, `vllm` | auto-detected from the API keys present | Select the model provider. Overrides the `provider` config key and `HUKIX_PROVIDER`. |
 | `--model` | model name | provider default (see docs/providers.md) | Select the model. Overrides the `model` config key and `HUKIX_MODEL`. |
 | `--small-model` | model name | the main model | Cheap model for compaction summaries and sub-agent turns (see docs/providers.md). Overrides the `small_model` config key and `HUKIX_SMALL_MODEL`. |
-| `--cwd` | path | `.` (current directory) | Project root the agent works in. Also accepted by `hukix config validate`. |
+| `--cwd` | path | `.` (current directory) | Project root the agent works in. Also accepted by `hukix config validate` and `hukix config show`. |
 | `--yes` | — | off | Auto-approve shell commands instead of asking. Same effect as `auto_yes: true` in `.hukix.json`. |
 | `--no-network` | — | off | Block outbound network access for shell commands, hooks and the web tools (`read_url`, `web_search`, `site_info`, `make_audio` are refused; remote MCP servers are skipped). Shell commands run in a fresh network namespace (`unshare -n`, falling back to `unshare -rn`) on Linux or under a `sandbox-exec` profile denying network operations on macOS; where neither works (e.g. Windows, or Linux without usable unshare) shell commands are **refused** rather than run online. The model provider call itself is not blocked — pair with a local preset (Ollama, LM Studio, llama.cpp, vLLM) for a fully offline run. Same effect as `no_network: true` in `.hukix.json`. |
 | `--allow-shell-env` | environment variable `NAME` | — | Let child processes (shell commands, hooks, …) see the named environment variable even though its name looks secret. Repeatable; adds to `shell_env_allowlist` in `.hukix.json`. By default, secret-looking variables (names containing a `KEY` / `TOKEN` / `SECRET` / `PASSWORD` / … word, plus known names like `DATABASE_URL`) are scrubbed from every child process environment. |
@@ -89,7 +90,8 @@ interactive session.
 
 | Subcommand | Flags | Effect |
 |------------|-------|--------|
-| `hukix config validate` | `--cwd PATH` (default `.`) | Validate `<cwd>/.hukix.json` and a project `<cwd>/.mcp.json` (when present) without starting a session. Exit 0 when the config is valid (or no config file exists — defaults are valid); exit 2 when validation errors are found. Unknown keys warn but do not fail. |
+| `hukix config validate` | `--cwd PATH` (default `.`) | Validate every config layer (see Configuration file below) and a project `<cwd>/.mcp.json` (when present) without starting a session. Exit 0 when the config is valid (or no config file exists — defaults are valid); exit 2 when validation errors are found. Unknown keys warn but do not fail. |
+| `hukix config show` | `--cwd PATH` (default `.`) | Print the effective config with each value's source layer annotated (`user`, `project`, `project-local` — or several, when a list or dict was merged from more than one layer). Exit 2 when any layer is invalid. |
 | `hukix doctor` | `--cwd PATH` (default `.`) | Run the setup checkup without starting a session (see Doctor below). Exit 0 when every check passes (warnings allowed); exit 1 when any check fails, so it can gate scripts. |
 | `hukix wiki [build\|ask\|status]` | `--cwd PATH` (default `.`) | Generate the repo wiki (issue #299): index the tree, manifests, entry points and per-directory summaries, cached under `.hukix/wiki/` keyed by git HEAD, and write `.hukix/wiki/overview.md` plus `.hukix/wiki/modules/<module>.md` (one page per top-level module, with a mermaid architecture diagram from the import graph). Steering in `.hukix/wiki.json` excludes paths (`exclude` globs) and forces top-level pages (`top_level` paths). `ask <question>` answers from the index, citing real file paths (and lines for symbols); an answer with no matching source is labelled inference. `status` reports whether the cached index matches the current HEAD. Exit 0 on success, 2 for a usage error. |
 | `hukix run <task...>` | `--detach`, `--cwd PATH` (default `.`) | Run one task: in the foreground exactly like a bare one-shot prompt, or detached in the background with `--detach` (see Detached background runs below). Exit 2 when no provider can be built. |
@@ -255,9 +257,21 @@ sub-agent roles.
 
 ## Configuration file (`.hukix.json`)
 
-Read from the project root (`--cwd`). Unknown keys warn; malformed
-values are an error (exit 2) before any provider startup. Check a
-file with `hukix config validate`.
+Three layers load in precedence order — user, project, project-local —
+and merge into one effective config. Later layers override scalars;
+lists concatenate (duplicates removed) and dicts merge key-wise.
+
+| Layer | File | Committed? |
+|-------|------|-----------|
+| `user` | `~/.hukix/config.json` | personal defaults for every project |
+| `project` | `<root>/.hukix.json` | yes — checked-in project settings |
+| `project-local` | `<root>/.hukix.local.json` | no — personal per-project overrides, gitignored |
+
+CLI flags (`--provider`, `--model`, …) override all layers for that
+run. `hukix config show` prints the effective config with each
+value's source layer annotated; `hukix config validate` checks every
+layer. Unknown keys warn; malformed values are an error (exit 2)
+before any provider startup.
 
 | Key | Type | Default | Effect |
 |-----|------|---------|--------|
@@ -546,7 +560,7 @@ clone's `origin` remote.
 `hukix doctor` (or `/doctor` inside a session) turns setup problems
 into a checklist with fixes, without starting a session:
 
-- **Config** — `.hukix.json` (and a project `.mcp.json`, when
+- **Config** — every config layer (and a project `.mcp.json`, when
   present) parses and its values validate (malformed JSON or an
   invalid value fails with the same errors as
   `hukix config validate`).
