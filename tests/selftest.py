@@ -5684,8 +5684,10 @@ class TestSkills(unittest.TestCase):
         self.assertIn("backend-patterns", skills)
         self.assertIn("accessibility", skills)
         self.assertIn("self-teacher", skills)
+        self.assertIn("api-connector-builder", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
-                     "accessibility", "self-teacher"):
+                     "accessibility", "self-teacher",
+                     "api-connector-builder"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -5715,6 +5717,24 @@ class TestSkills(unittest.TestCase):
         self.assertIn("loophalt_scan", a11y_body)
         self.assertLessEqual(len(a11y_body), 16000)
         self.assertIn("log_error", skills["self-teacher"]["body"])
+        api_body = skills["api-connector-builder"]["body"]
+        self.assertIn("make_provider", api_body)
+        self.assertLessEqual(len(api_body), 16000)
+
+    def test_shipped_api_connector_builder_is_hukix_native(self):
+        # Adapted from ECC (fixes #406): the shipped skill must name
+        # Hukix's own integration surfaces, not ECC's generic
+        # provider/connector/TypeScript-plugin shapes.
+        skills = la.load_skills(REPO_ROOT)
+        body = skills["api-connector-builder"]["body"]
+        for needle in ("make_provider", "CONFIG_PROVIDERS",
+                       "PROVIDER_KEY_ENVS", "docs/providers.md",
+                       "mcp__<server>__<tool>", "TOOL_SPECS",
+                       "hukix config validate",
+                       "hukix plugins validate", "tests/selftest.py"):
+            self.assertIn(needle, body, needle)
+        self.assertNotIn("backend-patterns", body)
+        self.assertNotIn("src/integrations", body)
 
     def test_shipped_examples_usable_via_use_skill(self):
         ctx = la.Context(self.tmp, print_fn=lambda s: None)
@@ -5732,13 +5752,17 @@ class TestSkills(unittest.TestCase):
         out = la.run_tool(ctx, "use_skill", {"name": "self-teacher"})
         self.assertIn("log_error", out)
         self.assertIn("diary weekly", out)
+        out = la.run_tool(ctx, "use_skill",
+                          {"name": "api-connector-builder"})
+        self.assertIn("make_provider", out)
     def test_guide_exists_and_matches_examples(self):
         guide = REPO_ROOT / "docs" / "writing-skills.md"
         self.assertTrue(guide.is_file())
         text = guide.read_text(encoding="utf-8")
         lowered = text.lower()
         for needle in ("release-notes", "test-writing", "backend-patterns",
-                       "change-impact", "frontmatter",
+                       "change-impact", "api-connector-builder",
+                       "frontmatter",
                        "slash command", "common mistakes", "16,000"):
             self.assertIn(needle, lowered, needle)
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
