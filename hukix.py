@@ -517,6 +517,20 @@ TOOL_SPECS = [
         },
         "required": [],
     }, {
+        "name": "dream",
+        "description": ("Build the nightly repo improvement list (Dreaming "
+                        "Agent, issue #361): stale TODO/FIXME/HACK/XXX "
+                        "markers, Python modules no test file mentions, and "
+                        "files over 500 lines, ranked markers first. "
+                        "Deterministic and read-only — the same scan every "
+                        "run, so a cron job can point at it. The report "
+                        "file DREAMING.md is never scanned."),
+        "properties": {
+            "path": {"type": "string", "description": "Directory relative to the project root (default: .)"},
+            "limit": {"type": "integer", "description": "How many candidates to show (default: 10)"},
+        },
+        "required": [],
+    }, {
         "name": "repo_wiki",
         "description": ("Build the repo wiki (issue #299): index the tree, manifests, "
                         "entry points and per-directory summaries, cached under "
@@ -4996,6 +5010,168 @@ def tool_ownership_map(ctx, path="."):
         if markers:
             summary += " " + " | ".join(markers)
         lines.append("- " + summary)
+    return "\n".join(lines)
+
+
+# Dreaming Agent (issue #361): a deterministic nightly repo improvement
+# list. No model, no network — the same scan every run, so a cron job can
+# point at `hukix dream --output DREAMING.md` and the list only changes
+# when the tree does.
+_DREAM_MARKER_RANK = {"FIXME": 0, "TODO": 1, "HACK": 2, "XXX": 3}
+_DREAM_MARKER_RE = re.compile(r"\b(TODO|FIXME|HACK|XXX)\b", re.IGNORECASE)
+# A comment token before the marker: `#` (but not an issue reference
+# like #361), `//` (but not the slashes in a URL like https://...),
+# or `/*`.
+_DREAM_COMMENT_RE = re.compile(r"#(?!\d)|(?<!:)//|/\*")
+_DREAM_MARKER_LINE_START_RE = re.compile(
+    r"^\s*(?:[-*+>]|\d+[.)])?\s*$")
+_DREAM_OVERSIZED_LINES = 500
+
+
+def _dream_text_files(root, base):
+    """Text files under base, honouring .gitignore and skipping noise dirs.
+
+    Returns [(rel_posix_path, Path)] sorted by path. Binary, unreadable
+    and over-1-MB files are skipped, as is the report file DREAMING.md
+    itself, so writing the report and re-running never re-lists its own
+    quoted markers.
+    """
+    rules = _gitignore_rules(root)
+    skip_dirs = _SKIP_DIRS | {".hukix"}
+    found = []
+    for dp, dns, fns in os.walk(base):
+        rel_dir = Path(dp).relative_to(root).as_posix()
+        dns[:] = [d for d in dns
+                  if d not in skip_dirs
+                  and not _is_ignored(
+                      (rel_dir + "/" + d) if rel_dir != "." else d,
+                      True, rules)]
+        for fn in sorted(fns):
+            p = Path(dp) / fn
+            if p.name == "DREAMING.md":
+                continue
+            rel = p.relative_to(root).as_posix()
+            if _is_ignored(rel, False, rules):
+                continue
+            try:
+                if p.stat().st_size > 1024 * 1024:
+                    continue
+                p.read_text(encoding="utf-8", errors="strict")
+            except (OSError, UnicodeDecodeError):
+                continue
+            found.append((rel, p))
+    return found
+
+
+def _dream_candidates(root, base):
+    """Ranked improvement candidates for the tree under base.
+
+    Returns (items, n_markers, n_untested, n_oversized) where items is a
+    list of (kind, title) sorted markers first (FIXME, TODO, HACK, XXX,
+    then path and line), untested Python modules next (by path), and
+    oversized files last (largest first).
+    """
+    files = _dream_text_files(root, base)
+    markers = []
+    oversized = []
+    for rel, p in files:
+        try:
+            text = p.read_text(encoding="utf-8", errors="strict")
+        except (OSError, UnicodeDecodeError):
+            continue
+        lines = text.splitlines()
+        if len(lines) > _DREAM_OVERSIZED_LINES:
+            oversized.append((rel, len(lines)))
+        for i, line in enumerate(lines, 1):
+            # A marker only counts in a comment (a comment token before
+            # it on the line) or at the start of a line (after an optional
+            # list marker) — the word inside code, a string, a docstring
+            # or mid-prose is not a stale marker, and the dream's own
+            # source must not flag itself.
+            for m in _DREAM_MARKER_RE.finditer(line):
+                before = line[:m.start()]
+                if (_DREAM_COMMENT_RE.search(before)
+                        or _DREAM_MARKER_LINE_START_RE.match(before)):
+                    kind = m.group(1).upper()
+                    markers.append((_DREAM_MARKER_RANK[kind], rel, i, kind,
+                                    line.strip()[:120]))
+                    break
+    # Untested modules: a .py file outside tests/ whose stem no test file
+    # mentions. The test corpus is every text file under tests/.
+    test_blob = ""
+    if (root / "tests").is_dir():
+        for rel, p in files:
+            if rel.startswith("tests/"):
+                try:
+                    test_blob += p.read_text(encoding="utf-8",
+                                             errors="strict") + "\n"
+                except (OSError, UnicodeDecodeError):
+                    continue
+    untested = []
+    for rel, p in files:
+        if p.suffix != ".py" or rel.startswith("tests/"):
+            continue
+        if p.name == "__init__.py":
+            continue
+        if not re.search(r"\b" + re.escape(p.stem) + r"\b", test_blob):
+            untested.append(rel)
+    out = []
+    for _rank, rel, line_no, kind, snippet in sorted(markers):
+        out.append(("marker",
+                    "%s:%d — %s: %s" % (rel, line_no, kind, snippet)))
+    for rel in sorted(untested):
+        out.append(("untested",
+                    "%s — Python module no test file mentions" % rel))
+    for rel, n in sorted(oversized, key=lambda t: (-t[1], t[0])):
+        out.append(("oversized",
+                    "%s — %d lines, consider splitting it" % (rel, n)))
+    return out, len(markers), len(untested), len(oversized)
+
+
+def tool_dream(ctx, path=".", limit=10):
+    """Build the nightly improvement list for a project directory.
+
+    Deterministic and read-only: stale TODO/FIXME/HACK/XXX markers (in a
+    comment, or at the start of a line), Python modules no test file
+    mentions, and files over 500 lines, ranked markers first, then
+    untested modules, then oversized files.
+    Returns a Markdown report (top `limit` items), or a clean-tree
+    message when there is nothing to improve.
+    """
+    try:
+        cap = int(limit) if limit is not None else 10
+    except (TypeError, ValueError):
+        raise ToolError("limit must be an integer")
+    if cap < 1:
+        raise ToolError("limit must be at least 1")
+    base = _resolve(ctx, path)
+    if not base.is_dir():
+        raise ToolError("not a directory: %s" % path)
+    rel = base.relative_to(ctx.root).as_posix()
+    candidates, n_markers, n_untested, n_oversized = _dream_candidates(
+        ctx.root, base)
+    if not candidates:
+        return ("Dreaming Agent — no improvement candidates in %s. "
+                "The tree is clean; sleep well." % (rel or "."))
+    shown = candidates[:cap]
+
+    def _plural(n, word):
+        return "%d %s%s" % (n, word, "" if n == 1 else "s")
+
+    lines = [
+        "# Dreaming Agent — nightly improvement list for %s" % (rel or "."),
+        "%s (%s, %s, %s); showing top %d."
+        % (_plural(len(candidates), "candidate"),
+           _plural(n_markers, "marker"),
+           _plural(n_untested, "untested module"),
+           _plural(n_oversized, "oversized file"), len(shown)),
+        "",
+    ]
+    for i, (kind, title) in enumerate(shown, 1):
+        lines.append("## %d. [%s] %s" % (i, kind, title))
+    lines.append("")
+    lines.append("Fix the top items first, then run the dream again — the "
+                 "list is rebuilt from the tree on every run.")
     return "\n".join(lines)
 
 
@@ -10435,6 +10611,7 @@ TOOL_FUNCS = {
     "ownership_map": tool_ownership_map,
     "repo_wiki": tool_repo_wiki,
     "repo_style": tool_repo_style,
+    "dream": tool_dream,
     "setup_manual": tool_setup_manual,
     "explain_error": tool_explain_error,
     "grep": tool_grep,
@@ -10481,8 +10658,8 @@ WRITE_TOOLS = {"write_file", "edit_file", "delete_file", "move_file", "remember"
 # a selftest pins READ_ONLY_TOOLS and WRITE_TOOLS disjoint.
 READ_ONLY_TOOLS = frozenset({
     "read_file", "read_many_files", "view_image", "read_pdf", "list_files",
-    "repo_digest", "repo_diagram", "ownership_map", "setup_manual",
-    "explain_error", "grep",
+    "repo_digest", "repo_diagram", "ownership_map", "dream",
+    "setup_manual", "explain_error", "grep",
     "search_code", "lsp", "task_output", "read_url", "web_search", "site_info",
     "site_check", "loophalt_scan", "use_skill", "list_automations", "cost_lens",
     "git_info",
@@ -20292,6 +20469,30 @@ def run_doctor_command(cwd, print_fn=print):
     return EXIT_DOCTOR_FAILED if doctor_failed(checks) else EXIT_OK
 
 
+def run_dream_command(cwd, path=".", limit=10, output=None, print_fn=print):
+    """`hukix dream`: the nightly improvement list without a session.
+
+    Prints the Markdown report; with --output also writes it to that
+    file (the nightly file is DREAMING.md — the dream scan never lists
+    it). Exit 0 on success, 2 on a bad path or limit.
+    """
+    ctx = Context(cwd, print_fn=lambda *a: None)
+    try:
+        report = tool_dream(ctx, path=path, limit=limit)
+    except ToolError as e:
+        print("error: %s" % e, file=sys.stderr)
+        return 2
+    if output:
+        target = Path(output)
+        if not target.is_absolute():
+            target = Path(ctx.root) / target
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(report + "\n", encoding="utf-8")
+        print_fn("Wrote %s" % target)
+    print_fn(report)
+    return EXIT_OK
+
+
 def run_wiki_command(action, question, cwd, print_fn=print):
     """`hukix wiki`: the repo_wiki tool without starting a session.
 
@@ -21210,6 +21411,27 @@ def _build_doctor_parser():
     doctor_ap.add_argument("--cwd", default=".",
                            help="project root (default: current directory)")
     return doctor_ap
+
+
+def _build_dream_parser():
+    dream_ap = argparse.ArgumentParser(
+        prog="hukix dream",
+        description="Build the nightly repo improvement list (Dreaming "
+                    "Agent, issue #361): stale TODO/FIXME/HACK/XXX markers, "
+                    "Python modules no test file mentions, and files over "
+                    "500 lines, ranked markers first. Deterministic and "
+                    "read-only — point cron at it with --output DREAMING.md.")
+    dream_ap.add_argument("--cwd", default=".",
+                          help="project root (default: current directory)")
+    dream_ap.add_argument("--path", default=".",
+                          help="directory to scan, relative to the project "
+                               "root (default: .)")
+    dream_ap.add_argument("--limit", type=int, default=10,
+                          help="how many candidates to show (default: 10)")
+    dream_ap.add_argument("--output", default=None,
+                          help="also write the Markdown report to this file "
+                               "(default: print only)")
+    return dream_ap
 
 
 def _build_wiki_parser():
@@ -22416,6 +22638,11 @@ def main(argv=None):
     if args[:1] == ["doctor"]:
         doctor_ns = _build_doctor_parser().parse_args(args[1:])
         return run_doctor_command(doctor_ns.cwd)
+    if args[:1] == ["dream"]:
+        dream_ns = _build_dream_parser().parse_args(args[1:])
+        return run_dream_command(dream_ns.cwd, path=dream_ns.path,
+                                 limit=dream_ns.limit,
+                                 output=dream_ns.output)
     if args[:1] == ["wiki"]:
         wiki_ns = _build_wiki_parser().parse_args(args[1:])
         if wiki_ns.action == "ask" and not wiki_ns.question:
