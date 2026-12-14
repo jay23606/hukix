@@ -52,6 +52,10 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   without leaking internals, both keep the site frame and return
   honest status codes (no soft-404s), with the 500 logged with
   context server-side.
+- `sitemap-care` — create, fix or review a site's XML sitemap:
+  only canonical indexable URLs, `lastmod` only on real change,
+  split past 50k URLs, submit in Search Console and watch coverage
+  after big changes, validated URL-by-URL against the live site.
 - `python-testing` — write Python tests that catch regressions,
   Hukix selftests first: match the project's runner (unittest here,
   pytest where the project already uses it), drive real entry
