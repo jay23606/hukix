@@ -18739,5 +18739,17 @@ class TestDryRun(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertTrue(seen["ctx"].dry_run)
 
+
+class TestBusinessShopsSkillsBatch(unittest.TestCase):
+    def test_batch_lists_fifty_unique_skills(self):
+        text = (REPO_ROOT / "docs/business-shops-skills-batch.md").read_text(encoding="utf-8")
+        rows = re.findall(r"^\| (\d+) \| `([a-z0-9-]+)` \|", text, re.M)
+        self.assertEqual([int(num) for num, _name in rows],
+                         list(range(1, 51)))
+        self.assertEqual(len({name for _num, name in rows}), 50)
+        guide = (REPO_ROOT / "docs" / "writing-skills.md").read_text(
+            encoding="utf-8")
+        self.assertIn("business-shops-skills-batch.md", guide)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
