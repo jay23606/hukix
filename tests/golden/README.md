@@ -22,7 +22,12 @@ format down in the selftest instead.
   arguments) that must surface as `args_error`, never execute.
 - `expected.json` — the golden payloads. Generated, but committed
   and reviewed like code.
-- `regen.py` — regenerates `expected.json` from the fixtures.
+- `scaffold_templates.json` — golden manifest of every scaffold
+  template (issue #382): the exact file set each template writes
+  under a fixed project name, with a SHA-256 per file. Checked by
+  the scaffold tests in `tests/selftest.py`, mutation check included.
+- `regen.py` — regenerates `expected.json` from the fixtures and
+  `scaffold_templates.json` from the live templates.
 
 ## Running
 
@@ -39,7 +44,7 @@ python3 -m unittest tests.selftest
 python3 tests/golden/regen.py
 ```
 
-Review the `expected.json` diff before committing — it is the
+Review the `expected.json` / `scaffold_templates.json` diff before committing — it is the
 record of what the wire-format change actually was. A diff you did
 not intend is a regression the suite just caught.
 
