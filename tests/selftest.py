@@ -2845,6 +2845,37 @@ class TestV03Features(unittest.TestCase):
         self.assertTrue(idx.is_file())
         self.assertIn("My Bakery", idx.read_text(encoding="utf-8"))
 
+    def test_scaffold_django(self):
+        # Issue #313: django template writes the full runnable set,
+        # substitutes the name and leaves no placeholders behind.
+        out = la.run_tool(self.ctx, "scaffold_project",
+                          {"template": "django", "name": "My Shop"})
+        self.assertIn("Scaffolded", out)
+        root = Path(self.tmp) / "my-shop"
+        for rel in ("manage.py", "config/settings.py", "config/urls.py",
+                    "config/wsgi.py", "home/views.py",
+                    "home/templates/home/index.html", "requirements.txt",
+                    ".gitignore", "README.md"):
+            self.assertTrue((root / rel).is_file(), rel)
+            self.assertNotIn("{{NAME", (root / rel).read_text(
+                encoding="utf-8"), rel)
+        settings = (root / "config/settings.py").read_text(encoding="utf-8")
+        self.assertIn('os.getenv("DJANGO_SECRET_KEY"', settings)
+        self.assertIn('os.getenv("DJANGO_DEBUG"', settings)
+        index = (root / "home/templates/home/index.html").read_text(
+            encoding="utf-8")
+        self.assertIn("<title>My Shop</title>", index)
+        self.assertIn('name="description"', index)
+        self.assertIn('rel="canonical"', index)
+
+    def test_django_template_registered(self):
+        spec = [t for t in la.all_tool_specs()
+                if t["name"] == "scaffold_project"][0]
+        enum = spec["input_schema"]["properties"]["template"]["enum"]
+        self.assertIn("django", enum)
+        self.assertIn("django", la.TEMPLATES)
+
+
     def test_scaffold_refuses_nonempty(self):
         la.run_tool(self.ctx, "scaffold_project", {"template": "flask", "name": "App One"})
         out = la.run_tool(self.ctx, "scaffold_project", {"template": "flask", "name": "App One"})
