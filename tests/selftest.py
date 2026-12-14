@@ -6719,6 +6719,23 @@ class TestSkills(unittest.TestCase):
             self.assertIn(needle, body, needle)
         self.assertNotIn("backend-patterns", body)
         self.assertNotIn("src/integrations", body)
+        # The safety contract from the parallel #435 version is
+        # folded into the merged skill, not shipped as a second
+        # copy: contract-first, least-privilege secrets, bounded
+        # retries/pagination, hermetic tests, harmless live read.
+        for needle in ("official documentation or OpenAPI",
+                       "least-privilege scopes",
+                       "never hide a write",
+                       "different host with",
+                       "credentials attached",
+                       "read the state back first",
+                       "malformed JSON",
+                       "fake `urlopen`",
+                       "harmless",
+                       "authenticated read",
+                       "changes/"):
+            self.assertIn(needle, body, needle)
+        self.assertNotIn("api_key =", body.lower())
 
     def test_shipped_examples_usable_via_use_skill(self):
         ctx = la.Context(self.tmp, print_fn=lambda s: None)
@@ -6743,6 +6760,8 @@ class TestSkills(unittest.TestCase):
         out = la.run_tool(ctx, "use_skill",
                           {"name": "api-connector-builder"})
         self.assertIn("make_provider", out)
+        self.assertIn("Retry-After", out)
+        self.assertIn("authenticated read", out)
         out = la.run_tool(ctx, "use_skill", {"name": "agent-self-evaluation"})
         self.assertIn("references/evaluation-criteria.md", out)
         out = la.run_tool(ctx, "use_skill",
