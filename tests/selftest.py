@@ -6813,11 +6813,12 @@ class TestSkills(unittest.TestCase):
         self.assertIn("agent-self-evaluation", skills)
         self.assertIn("detail-team-process", skills)
         self.assertIn("browser-qa", skills)
+        self.assertIn("ssl-check", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
                      "accessibility", "agent-security-hardening",
                      "self-teacher", "api-connector-builder",
                      "agent-self-evaluation", "detail-team-process",
-                     "browser-qa"):
+                     "browser-qa", "ssl-check"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -6877,6 +6878,13 @@ class TestSkills(unittest.TestCase):
         self.assertIn("375px", bqa_body)
         self.assertIn("loophalt_scan", bqa_body)
         self.assertLessEqual(len(bqa_body), 16000)
+        ssl_body = skills["ssl-check"]["body"]
+        self.assertIn("30 days", ssl_body)
+        self.assertIn("14 days", ssl_body)
+        self.assertIn("intermediate", ssl_body)
+        self.assertIn("days-to-expiry", ssl_body)
+        self.assertIn("When NOT to use", ssl_body)
+        self.assertLessEqual(len(ssl_body), 16000)
 
     def test_shipped_api_connector_builder_is_hukix_native(self):
         # Adapted from ECC (fixes #406): the shipped skill must name
