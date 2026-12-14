@@ -15156,6 +15156,178 @@ class TestStaleWriteProtection(unittest.TestCase):
         self.assertTrue(self.write("y", path="pkg/a.txt").startswith("wrote "))
 
 
+class TestWriteFileWhyHeader(unittest.TestCase):
+    """Issue #403: one-line Why purpose headers for new files."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=lambda text: None)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write(self, path, content, **args):
+        return la.run_tool(self.ctx, "write_file",
+                           {"path": path, "content": content, **args})
+
+    def read(self, path):
+        return (self.root / path).read_text(encoding="utf-8")
+
+    def test_python_header_and_spec(self):
+        result = self.write("app.py", "x = 1\n",
+                            purpose="entry point for the demo")
+        self.assertEqual(self.read("app.py"),
+                         "# Why: entry point for the demo\nx = 1\n")
+        self.assertIn("added one-line Why header", result)
+        spec = {s["name"]: s for s in la.TOOL_SPECS}["write_file"]
+        self.assertEqual(spec["properties"]["purpose"]["type"], "string")
+        self.assertNotIn("purpose", spec["required"])
+        self.assertIn("purpose", spec["description"])
+
+    def test_comment_syntax_per_file_type(self):
+        cases = [
+            ("a.js", "const x = 1;\n", "// Why: does a thing\n"),
+            ("a.ts", "const x = 1;\n", "// Why: does a thing\n"),
+            ("a.go", "package a\n", "// Why: does a thing\n"),
+            ("a.rs", "fn main() {}\n", "// Why: does a thing\n"),
+            ("a.sh", "echo hi\n", "# Why: does a thing\n"),
+            ("a.yml", "key: value\n", "# Why: does a thing\n"),
+            ("a.toml", "key = 1\n", "# Why: does a thing\n"),
+            ("a.md", "# Title\n", "<!-- Why: does a thing -->\n"),
+            ("a.html", "<p>hi</p>\n", "<!-- Why: does a thing -->\n"),
+            ("a.css", "p { color: red; }\n", "/* Why: does a thing */\n"),
+            ("a.sql", "select 1;\n", "-- Why: does a thing\n"),
+            ("Makefile", "all:\n\techo hi\n", "# Why: does a thing\n"),
+        ]
+        for path, content, header in cases:
+            with self.subTest(path=path):
+                result = self.write(path, content,
+                                    purpose="does a thing")
+                self.assertEqual(self.read(path), header + content)
+                self.assertIn("added one-line Why header", result)
+
+    def test_shebang_stays_first(self):
+        self.write("run.sh", "#!/bin/sh\necho hi\n",
+                   purpose="runs the thing")
+        self.assertEqual(
+            self.read("run.sh"),
+            "#!/bin/sh\n# Why: runs the thing\necho hi\n")
+        self.write("tool.py", "#!/usr/bin/env python3\nx = 1\n",
+                   purpose="a tool")
+        self.assertEqual(
+            self.read("tool.py"),
+            "#!/usr/bin/env python3\n# Why: a tool\nx = 1\n")
+
+    def test_encoding_cookie_stays_in_first_two_lines(self):
+        self.write("a.py", "# -*- coding: utf-8 -*-\nx = 1\n",
+                   purpose="a module")
+        self.assertEqual(
+            self.read("a.py"),
+            "# -*- coding: utf-8 -*-\n# Why: a module\nx = 1\n")
+        self.write("b.py",
+                   "#!/usr/bin/env python3\n# coding: utf-8\nx = 1\n",
+                   purpose="a module")
+        self.assertEqual(
+            self.read("b.py"),
+            "#!/usr/bin/env python3\n# coding: utf-8\n"
+            "# Why: a module\nx = 1\n")
+
+    def test_xml_doctype_php_and_front_matter_stay_first(self):
+        self.write("a.xml", '<?xml version="1.0"?>\n<root/>\n',
+                   purpose="the data")
+        self.assertEqual(
+            self.read("a.xml"),
+            '<?xml version="1.0"?>\n<!-- Why: the data -->\n<root/>\n')
+        self.write("a.html", "<!DOCTYPE html>\n<p>hi</p>\n",
+                   purpose="the page")
+        self.assertEqual(
+            self.read("a.html"),
+            "<!DOCTYPE html>\n<!-- Why: the page -->\n<p>hi</p>\n")
+        self.write("a.php", "<?php\necho 1;\n", purpose="the endpoint")
+        self.assertEqual(self.read("a.php"),
+                         "<?php\n// Why: the endpoint\necho 1;\n")
+        self.write("post.md", "---\ntitle: Hi\n---\n\nBody\n",
+                   purpose="the post")
+        self.assertEqual(
+            self.read("post.md"),
+            "---\ntitle: Hi\n---\n<!-- Why: the post -->\n\nBody\n")
+
+    def test_no_safe_comment_syntax_is_skipped_unchanged(self):
+        cases = [("data.json", '{"a": 1}\n'),
+                 ("notes.txt", "plain text\n"),
+                 ("package-lock.json", '{"lockfileVersion": 3}\n'),
+                 ("Cargo.lock", '[[package]]\nname = "x"\n'),
+                 ("app.min.js", "var x=1;\n"),
+                 ("page.php", "<p>no opening tag</p>\n"),
+                 ("mystery.zzz", "???\n")]
+        for path, content in cases:
+            with self.subTest(path=path):
+                result = self.write(path, content, purpose="a purpose")
+                self.assertEqual(self.read(path), content)
+                self.assertIn("Why header skipped", result)
+
+    def test_existing_header_is_not_duplicated(self):
+        content = "# Why: already explained\nx = 1\n"
+        result = self.write("a.py", content, purpose="a new purpose")
+        self.assertEqual(self.read("a.py"), content)
+        self.assertIn("already has one", result)
+        content = "#!/bin/sh\n# Why: already explained\necho hi\n"
+        self.write("a.sh", content, purpose="a new purpose")
+        self.assertEqual(self.read("a.sh"), content)
+
+    def test_purpose_is_collapsed_and_capped(self):
+        self.write("a.py", "x = 1\n",
+                   purpose="Why: first line\n  second\tline  ")
+        self.assertEqual(self.read("a.py"),
+                         "# Why: first line second line\nx = 1\n")
+        self.write("b.py", "x = 1\n", purpose="word " * 100)
+        header = self.read("b.py").splitlines()[0]
+        self.assertTrue(header.startswith("# Why: "))
+        self.assertLessEqual(len(header) - len("# Why: "),
+                             la._WHY_HEADER_MAX_CHARS)
+        self.assertTrue(header.endswith("..."))
+
+    def test_purpose_cannot_close_its_own_comment(self):
+        self.write("a.css", "p {}\n", purpose="ends */ early")
+        self.assertEqual(self.read("a.css"),
+                         "/* Why: ends * / early */\np {}\n")
+        self.write("a.md", "Body\n", purpose="ends --> early")
+        self.assertEqual(self.read("a.md"),
+                         "<!-- Why: ends - -> early -->\nBody\n")
+
+    def test_overwrite_never_injects(self):
+        (self.root / "a.py").write_text("x = 1\n", encoding="utf-8")
+        la.run_tool(self.ctx, "read_file", {"path": "a.py"})
+        result = self.write("a.py", "x = 2\n", purpose="changed")
+        self.assertEqual(self.read("a.py"), "x = 2\n")
+        self.assertIn("only added to new files", result)
+
+    def test_no_purpose_is_byte_identical(self):
+        result = self.write("a.py", "x = 1")
+        self.assertEqual((self.root / "a.py").read_bytes(), b"x = 1")
+        self.assertEqual(result, "wrote a.py (5 bytes)")
+        result = self.write("b.py", "x = 1\n", purpose="   ")
+        self.assertEqual(self.read("b.py"), "x = 1\n")
+        self.assertNotIn("Why", result)
+
+    def test_non_string_purpose_is_reported_not_fatal(self):
+        result = self.write("a.py", "x = 1\n", purpose=42)
+        self.assertEqual(self.read("a.py"), "x = 1\n")
+        self.assertIn("purpose must be a string", result)
+
+    def test_dry_run_preview_shows_the_header(self):
+        ctx = la.Context(self.root, auto_yes=True, dry_run=True,
+                         print_fn=lambda text: None)
+        result = la.run_tool(ctx, "write_file",
+                             {"path": "new.py", "content": "x = 1\n",
+                              "purpose": "a preview"})
+        self.assertIn("+# Why: a preview", result)
+        self.assertIn("added one-line Why header", result)
+        self.assertFalse((self.root / "new.py").exists())
+
+
 class TestWindowsSupport(unittest.TestCase):
     """Windows support: PowerShell shell tool and path handling (#98).
 
