@@ -23,6 +23,22 @@
   a UTF-8 BOM (e.g. a config saved by a Windows editor) was rejected
   — it now loads like plain UTF-8.
 
+- One-Line Why file purpose headers (fixes #403): `write_file` takes
+  an optional one-line `purpose` when creating a new file and
+  prepends it as a `Why: ...` comment header in the file's own
+  comment syntax (`#` for Python/shell/YAML/TOML, `//` for
+  JS/TS/Go/Rust and friends, `<!-- -->` for Markdown/HTML/XML,
+  `/* */` for CSS, `--` for SQL). Shebangs, PEP 263 encoding
+  cookies, XML declarations, HTML doctypes, PHP opening tags and
+  Markdown front matter keep their first-line place, a file that
+  already has a Why header never gets a second one, and the purpose
+  is collapsed to one capped line that cannot close its own
+  comment. Files with no safe comment syntax (JSON, plain text,
+  lockfiles, minified bundles, unknown extensions) are written
+  unchanged, overwriting an existing file never injects a header,
+  and the tool result (and the dry-run preview) says whether the
+  header was added or why it was skipped. 13 new selftests.
+
 - Honest-agent mistake log (fixes #366): tool errors, non-zero shell
   exits and scan/check findings are now admitted openly in the
   user-visible log the moment they happen (`(mistake: <tool>: ...)`),
