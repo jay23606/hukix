@@ -18,6 +18,20 @@
     "sitemap.xml": "0893eba97ce6a2d7200d044fbd8f834a8d81b683e221d8d8258d30cd691a5029",
     "styles.css": "666bcf20b69e77e0b456bce93c7f1713b9b075e278e33baf11c297826d35b60a"
   },
+  "django": {
+    ".gitignore": "95d4775f1b16a1c91c46dff7f2cf212682e03fa9abb53bbd376f41fd63678570",
+    "README.md": "2306b9a4627414903c5f307c850d26f2df5e980e5b7dd5b0db84e21e819306df",
+    "config/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "config/settings.py": "8a56a0a71d14fa0532df5645360208dc7152e60a5862359ab3e5788f198cd429",
+    "config/urls.py": "50314ff5415a9a775326c3a7b4158843b5fd1abcac4538687991b9ec43426031",
+    "config/wsgi.py": "eb7f8735b681c167c367035512691ea8a41bf6986db9fc43c28c51f3841ecac4",
+    "home/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "home/apps.py": "e70c1e04cbcd3edde26bf92d4640a9cd0b28d5cab7923bee1ac0a38e7de3aa21",
+    "home/templates/home/index.html": "6f9ab0a97c75546eaf790f872b583ef2a71e44ccac972e46f8355ed280e3920c",
+    "home/views.py": "d226619341fd7a48a7ed2bf6a02f37fec881dd32ab890a790f484b7c01e4e577",
+    "manage.py": "ab8febcfe6987ed5782ce7ee85444c99facd341614e194c2e3a682262715c57a",
+    "requirements.txt": "7bac978766c2a1b3756eda585cfa2d9461141cfc5e25bd0fff18ec4b4423868a"
+  },
   "docs": {
     "README.md": "7c3190d6c758733f91185a0f1ff633b87c46607036b09d56534453a1ed05d6b2",
     "configuration.html": "064f6bee963e4bcc18c00a6c9b3f9924798cbb2d36fe4ad9ec651e7d00f1cd8e",
