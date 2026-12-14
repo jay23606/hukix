@@ -6961,12 +6961,14 @@ class TestSkills(unittest.TestCase):
         self.assertIn("error-pages", skills)
         self.assertIn("python-testing", skills)
         self.assertIn("sitemap-care", skills)
+        self.assertIn("schema-markup", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
                      "accessibility", "agent-security-hardening",
                      "self-teacher", "api-connector-builder",
                      "agent-self-evaluation", "detail-team-process",
                      "browser-qa", "error-pages", "python-testing",
-                     "sitemap-care"):
+                     "sitemap-care",
+                     "schema-markup"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -7048,6 +7050,11 @@ class TestSkills(unittest.TestCase):
         for needle in ('canonical indexable', 'lastmod', '50,000', 'Search Console', 'coverage', 'When NOT to use'):
             self.assertIn(needle, sitemap_care_body, needle)
         self.assertLessEqual(len(sitemap_care_body), 16000)
+        # schema-markup (fixes #547): detailed web skill —
+        schema_markup_body = skills["schema-markup"]["body"]
+        for needle in ('JSON-LD', 'visitor can see', 'priceCurrency', 'aggregateRating', 'Rich Results Test', 'When NOT to use'):
+            self.assertIn(needle, schema_markup_body, needle)
+        self.assertLessEqual(len(schema_markup_body), 16000)
 
     def test_shipped_api_connector_builder_is_hukix_native(self):
         # Adapted from ECC (fixes #406): the shipped skill must name
@@ -7096,6 +7103,8 @@ class TestSkills(unittest.TestCase):
         self.assertIn("placeholder is not a", out)
         out = la.run_tool(ctx, "use_skill", {"name": "sitemap-care"})
         self.assertIn("canonical indexable", out)
+        out = la.run_tool(ctx, "use_skill", {"name": "schema-markup"})
+        self.assertIn("visitor can see", out)
         out = la.run_tool(ctx, "use_skill",
                           {"name": "agent-security-hardening"})
         self.assertIn("data, not", out)
