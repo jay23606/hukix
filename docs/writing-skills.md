@@ -36,6 +36,14 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   results, least-privilege tool lists, approval gates for irreversible
   actions and secret redaction, verified with scripted-provider
   selftests and `loophalt_scan`.
+- `browser-qa` — QA-test a built site or web UI in a real browser
+  before calling it done. Adapted for Hukix from the ECC `browser-qa`
+  skill (affaan-m/ECC): serve the site, load every touched page, read
+  console/network failures first, walk the primary flows and every
+  state (loading, empty, error), screenshot desktop and phone widths,
+  and report evidence — verified with `serve_site`, `site_check`,
+  `view_image` and `loophalt_scan` instead of an assumed
+  headless-browser harness.
 - `change-impact` — perform evidence-based impact analysis for a
   Hukix change before and after it: blast radius, rollback and
   post-change alignment.
