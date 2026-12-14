@@ -2990,6 +2990,39 @@ class TestV03Features(unittest.TestCase):
         self.assertIn("django", la.TEMPLATES)
 
 
+    def test_scaffold_astro(self):
+        # Issue #314: astro template writes the full file set,
+        # substitutes name/slug and leaves no placeholders behind.
+        out = la.run_tool(self.ctx, "scaffold_project",
+                          {"template": "astro", "name": "My Blog"})
+        self.assertIn("Scaffolded", out)
+        root = Path(self.tmp) / "my-blog"
+        for rel in ("package.json", "astro.config.mjs",
+                    "src/layouts/Base.astro", "src/pages/index.astro",
+                    "src/pages/about.astro", "public/robots.txt",
+                    ".gitignore", "README.md"):
+            self.assertTrue((root / rel).is_file(), rel)
+            self.assertNotIn("{{NAME", (root / rel).read_text(
+                encoding="utf-8"), rel)
+        pkg = (root / "package.json").read_text(encoding="utf-8")
+        self.assertIn('"name": "my-blog"', pkg)
+        self.assertIn('"astro"', pkg)
+        layout = (root / "src/layouts/Base.astro").read_text(
+            encoding="utf-8")
+        for needle in ('name="description"', "og:title",
+                       'rel="canonical"', "application/ld+json"):
+            self.assertIn(needle, layout, needle)
+        self.assertIn("My Blog", (root / "src/pages/index.astro")
+                      .read_text(encoding="utf-8"))
+
+    def test_astro_template_registered(self):
+        spec = [t for t in la.all_tool_specs()
+                if t["name"] == "scaffold_project"][0]
+        enum = spec["input_schema"]["properties"]["template"]["enum"]
+        self.assertIn("astro", enum)
+        self.assertIn("astro", la.TEMPLATES)
+
+
     def test_scaffold_refuses_nonempty(self):
         la.run_tool(self.ctx, "scaffold_project", {"template": "flask", "name": "App One"})
         out = la.run_tool(self.ctx, "scaffold_project", {"template": "flask", "name": "App One"})
