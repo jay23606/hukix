@@ -56,6 +56,10 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   only canonical indexable URLs, `lastmod` only on real change,
   split past 50k URLs, submit in Search Console and watch coverage
   after big changes, validated URL-by-URL against the live site.
+- `schema-markup` — add or review structured data (JSON-LD) on a
+  site's pages: the type that matches the page, only what a visitor
+  can see, prices/availability kept in sync, no invented reviews,
+  validated with a rich-results test against the rendered page.
 - `python-testing` — write Python tests that catch regressions,
   Hukix selftests first: match the project's runner (unittest here,
   pytest where the project already uses it), drive real entry
