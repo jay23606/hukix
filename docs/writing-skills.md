@@ -47,6 +47,10 @@ Complete examples ship in this repo, under `.hukix/skills/`:
 - `change-impact` — perform evidence-based impact analysis for a
   Hukix change before and after it: blast radius, rollback and
   post-change alignment.
+- `ssl-check` — check TLS certificate expiry for every hostname
+  (including `www`, `mail` and `staging`), verify the full chain,
+  confirm renewal automation actually runs and reloads, and alert
+  at 30/14/3 days with a per-hostname report.
 - `api-connector-builder` — add an API connector or provider by
   matching the host repo's existing integration pattern (adapted
   from ECC for Hukix's provider, MCP, tool and plugin surfaces).
