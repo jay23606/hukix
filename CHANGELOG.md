@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Config loading edge cases (fixes #357): 21 new selftests cover
+  non-object top levels, empty/whitespace-only files, trailing data,
+  duplicate keys, unknown keys (sorted warning, dropped on merge),
+  bool/int confusion in both directions, numeric boundaries, wrong
+  types for known keys, errors accumulating across keys and layers,
+  and merge details (scalar source reset, empty-list sources,
+  shallow dict merge). The new tests exposed three loader bugs, all
+  fixed in `_read_config_path`: a config file with invalid UTF-8
+  crashed with an uncaught `UnicodeDecodeError` instead of the usual
+  error naming the file; `NaN`/`Infinity` (not valid JSON, and a NaN
+  budget would silently disable its comparisons) were accepted; and
+  a UTF-8 BOM (e.g. a config saved by a Windows editor) was rejected
+  — it now loads like plain UTF-8.
+
 - Honest-agent mistake log (fixes #366): tool errors, non-zero shell
   exits and scan/check findings are now admitted openly in the
   user-visible log the moment they happen (`(mistake: <tool>: ...)`),
