@@ -456,6 +456,34 @@ TOOL_SPECS = [
         "required": ["category", "summary"],
     },
     {
+        "name": "decision_log",
+        "description": ("Record and search the project's big choices in the "
+                        "decision log (.hukix/decisions.md, plain Markdown), "
+                        "so a later session can find why something was chosen "
+                        "instead of re-litigating it. action 'record' saves "
+                        "one decision: title (the choice, one line), "
+                        "rationale (why), optional area (e.g. storage, auth) "
+                        "and alternatives considered. action 'search' finds "
+                        "past decisions whose title, rationale, area or "
+                        "alternatives contain the query (case-insensitive). "
+                        "action 'list' shows the most recent decisions. "
+                        "Use it for choices a future session might otherwise "
+                        "undo by accident, not for routine edits. Never "
+                        "record secrets: flagged text is refused."),
+        "properties": {
+            "action": {"type": "string",
+                       "enum": ["record", "search", "list"],
+                       "description": "What to do (default 'list')"},
+            "title": {"type": "string", "description": "record: the choice made, in one line"},
+            "rationale": {"type": "string", "description": "record: why this choice, in one line"},
+            "area": {"type": "string", "description": "record: area the decision belongs to (e.g. storage, auth)"},
+            "alternatives": {"type": "string", "description": "record: alternatives considered and why they lost, in one line"},
+            "query": {"type": "string", "description": "search: text to look for in past decisions"},
+            "limit": {"type": "integer", "description": "search/list: most entries to return (default 20, max 100)"},
+        },
+        "required": [],
+    },
+    {
         "name": "list_files",
         "description": ("List the files in a project directory (recursive, skipping .git, node_modules, "
                         "__pycache__ and other noise). Respects .gitignore by default. "
@@ -3944,6 +3972,235 @@ def tool_log_error(ctx, category, summary, lesson=None):
     return outcome
 
 
+# --------------------------------------------------------------------------
+# Decision log (issue #351): searchable record of big choices
+#
+# Auto-memory stores facts and the error diary stores mistakes; neither
+# records why a big choice was made, so a later session can undo it by
+# accident and re-litigate the trade-off from scratch. The decision log
+# (.hukix/decisions.md) is the same plain-Markdown style:
+#
+#   - 2026-12-13 [storage] SQLite over Postgres — single-file deploy, no server to run (alternatives: Postgres needs a hosted instance) (source: session last)
+#
+# The decision_log tool records one choice (title + rationale, optional
+# area and alternatives) and searches or lists past ones, so "why did we
+# pick X?" is answered from the record instead of guessed. Secrets are
+# handled exactly as in auto-memory: flagged text is refused.
+# --------------------------------------------------------------------------
+
+DECISION_LOG_REL = Path(".hukix") / "decisions.md"
+DECISION_LOG_MAX_ENTRIES = 500
+DECISION_LOG_MAX_TITLE_CHARS = 200
+DECISION_LOG_MAX_RATIONALE_CHARS = 400
+DECISION_LOG_MAX_ALTERNATIVES_CHARS = 300
+_DECISION_LOG_LINE_RE = re.compile(
+    r"^-\s+(?P<date>\d{4}-\d{2}-\d{2})\s+\[(?P<area>[^\]]+)\]\s+"
+    r"(?P<title>.+?)(?:\s+\u2014\s+(?P<rationale>.+?))?"
+    r"(?:\s+\(alternatives:\s*(?P<alternatives>[^)]*)\))?"
+    r"(?:\s+\(source:\s*(?P<source>[^)]*)\))?\s*$")
+
+
+def _decision_log_file(root):
+    return Path(root) / DECISION_LOG_REL
+
+
+def _decision_check_no_secrets(*texts):
+    for text in texts:
+        if text and (_AUTO_MEMORY_DENY_RE.search(text)
+                     or _redact_secrets(text) != text):
+            raise ToolError(
+                "refusing to record that in the decision log: it looks "
+                "like it contains a secret, and secrets are never "
+                "stored there")
+
+
+def parse_decision_log(text):
+    """Entries from decision-log Markdown: [{date, area, title,
+    rationale, alternatives, source}, ...].
+
+    Lines the recorder wrote carry their date and area; a plain bullet
+    added by hand still counts, as a general entry with no date, so
+    editing the file by hand never breaks search.
+    """
+    entries = []
+    for line in (text or "").splitlines():
+        line = line.strip()
+        match = _DECISION_LOG_LINE_RE.match(line)
+        if match:
+            entries.append({
+                "date": match.group("date"),
+                "area": _normalise_error_category(match.group("area")),
+                "title": match.group("title").strip(),
+                "rationale": (match.group("rationale") or "").strip(),
+                "alternatives": (match.group("alternatives") or "").strip(),
+                "source": (match.group("source") or "").strip(),
+            })
+        elif line.startswith("- ") and line[2:].strip():
+            entries.append({"date": "", "area": "general",
+                            "title": line[2:].strip(), "rationale": "",
+                            "alternatives": "", "source": ""})
+    return entries
+
+
+def load_decision_log(root):
+    """Stored decision-log entries for a project ([] when none)."""
+    try:
+        text = _decision_log_file(root).read_text(
+            encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    return parse_decision_log(text)
+
+
+def record_decision(root, title, rationale, area=None, alternatives=None,
+                    source=None, when=None, checkpoint_fn=None):
+    """Append one entry to .hukix/decisions.md; returns the entry.
+
+    An identical decision (same day, area and title) is returned
+    unchanged instead of stored twice, matching the error diary's
+    manual-record dedupe.
+    """
+    title = _diary_clean_text(title)
+    rationale = _diary_clean_text(rationale)
+    alternatives = _diary_clean_text(alternatives)
+    if not title:
+        raise ToolError("decision log needs a non-empty title: the "
+                        "choice that was made")
+    if not rationale:
+        raise ToolError("decision log needs a rationale: why this "
+                        "choice, so a later session does not undo it "
+                        "by accident")
+    if len(title) > DECISION_LOG_MAX_TITLE_CHARS:
+        raise ToolError("decision title is too long (%d chars; at most "
+                        "%d) — distil it to one line"
+                        % (len(title), DECISION_LOG_MAX_TITLE_CHARS))
+    if len(rationale) > DECISION_LOG_MAX_RATIONALE_CHARS:
+        raise ToolError("decision rationale is too long (%d chars; at "
+                        "most %d) — distil it to one line"
+                        % (len(rationale),
+                           DECISION_LOG_MAX_RATIONALE_CHARS))
+    if len(alternatives) > DECISION_LOG_MAX_ALTERNATIVES_CHARS:
+        raise ToolError("decision alternatives are too long (%d chars; "
+                        "at most %d) — distil them to one line"
+                        % (len(alternatives),
+                           DECISION_LOG_MAX_ALTERNATIVES_CHARS))
+    area = _normalise_error_category(area)
+    origin = _diary_clean_text(source)
+    _decision_check_no_secrets(title, rationale, alternatives, area,
+                               origin)
+    date = _error_diary_date(when)
+    entry = {"date": date, "area": area, "title": title,
+             "rationale": rationale, "alternatives": alternatives,
+             "source": origin}
+    path = _decision_log_file(root)
+    existing = load_decision_log(root)
+    for old in existing:
+        if (old["date"] == date and old["area"] == area
+                and old["title"].lower() == title.lower()):
+            return old
+    if len(existing) >= DECISION_LOG_MAX_ENTRIES:
+        raise ToolError("decision log is full (%d entries in %s) — "
+                        "delete stale lines there first"
+                        % (len(existing), DECISION_LOG_REL))
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        text = ""
+    if not text.strip():
+        text = ("# Decision log\n\n"
+                "<!-- Big choices and why they were made, in date "
+                "order. Search them with the decision_log tool before "
+                "re-litigating a trade-off. -->\n")
+    if not text.endswith("\n"):
+        text += "\n"
+    line = "- %s [%s] %s \u2014 %s" % (date, area, title, rationale)
+    if alternatives:
+        line += " (alternatives: %s)" % alternatives
+    if origin:
+        line += " (source: %s)" % origin
+    if checkpoint_fn is not None:
+        checkpoint_fn(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write_text(path, text + line + "\n")
+    return entry
+
+
+def search_decisions(entries, query):
+    """Entries whose title, rationale, area or alternatives contain
+    the query (case-insensitive), newest first."""
+    needle = _diary_clean_text(query).lower()
+    if not needle:
+        raise ToolError("decision log search needs a non-empty query")
+    hits = [entry for entry in entries
+            if needle in " ".join((entry["title"], entry["rationale"],
+                                   entry["area"],
+                                   entry["alternatives"])).lower()]
+    return list(reversed(hits))
+
+
+def _format_decision(entry):
+    line = "- %s [%s] %s" % (entry["date"] or "undated", entry["area"],
+                             entry["title"])
+    if entry["rationale"]:
+        line += " \u2014 %s" % entry["rationale"]
+    if entry["alternatives"]:
+        line += " (alternatives: %s)" % entry["alternatives"]
+    if entry["source"]:
+        line += " (source: %s)" % entry["source"]
+    return line
+
+
+def tool_decision_log(ctx, action="list", title=None, rationale=None,
+                      area=None, alternatives=None, query=None,
+                      limit=None):
+    """Record, search or list big choices (issue #351)."""
+    action = str(action or "list").strip().lower()
+    try:
+        limit = int(limit) if limit is not None else 20
+    except (TypeError, ValueError):
+        raise ToolError("decision log limit must be an integer")
+    limit = max(1, min(limit, 100))
+    if action == "record":
+        origin = ("session %s" % ctx.session_name
+                  if getattr(ctx, "session_name", None)
+                  else "current session")
+        entry = record_decision(
+            ctx.root, title, rationale, area=area,
+            alternatives=alternatives, source=origin,
+            checkpoint_fn=ctx.checkpoint)
+        return "recorded in %s: [%s] %s \u2014 %s" % (
+            DECISION_LOG_REL, entry["area"], entry["title"],
+            entry["rationale"])
+    if action in ("search", "list"):
+        if action == "search" and not _diary_clean_text(query):
+            raise ToolError("decision log search needs a non-empty query")
+        entries = load_decision_log(ctx.root)
+        if not entries:
+            return ("No decisions recorded yet (%s). Record one with "
+                    "decision_log action 'record'." % DECISION_LOG_REL)
+        if action == "search":
+            hits = search_decisions(entries, query)
+            if not hits:
+                return ("No decision in %s matches %r."
+                        % (DECISION_LOG_REL, _diary_clean_text(query)))
+            shown = hits[:limit]
+            head = "%d decision(s) matching %r in %s:" % (
+                len(hits), _diary_clean_text(query), DECISION_LOG_REL)
+        else:
+            shown = list(reversed(entries))[:limit]
+            head = "%d decision(s) in %s, newest first:" % (
+                len(entries), DECISION_LOG_REL)
+        lines = [head] + [_format_decision(entry) for entry in shown]
+        if len(shown) < (len(hits) if action == "search"
+                         else len(entries)):
+            lines.append("... (%d more not shown; raise limit)"
+                         % ((len(hits) if action == "search"
+                             else len(entries)) - len(shown)))
+        return "\n".join(lines)
+    raise ToolError("decision_log action must be 'record', 'search' or "
+                    "'list', got %r" % (action,))
+
+
 def _record_tool_error(ctx, tool_name, result):
     """Best-effort automatic diary entry for a failed tool call.
 
@@ -3952,7 +4209,7 @@ def _record_tool_error(ctx, tool_name, result):
     """
     if getattr(ctx, "_diary_recording", False):
         return
-    if tool_name in ("log_error", "remember"):
+    if tool_name in ("log_error", "remember", "decision_log"):
         return  # the diary/auto-memory writers are not diary material
     root = getattr(ctx, "root", None)
     if root is None:
@@ -10946,6 +11203,7 @@ TOOL_FUNCS = {
     "move_file": tool_move_file,
     "remember": tool_remember,
     "log_error": tool_log_error,
+    "decision_log": tool_decision_log,
     "list_files": tool_list_files,
     "repo_digest": tool_repo_digest,
     "repo_diagram": tool_repo_diagram,
@@ -10985,7 +11243,7 @@ TOOL_FUNCS = {
 }
 
 WRITE_TOOLS = {"write_file", "edit_file", "delete_file", "move_file", "remember",
-               "log_error",
+               "log_error", "decision_log",
                "run_shell", "shell_session", "write_stdin",
                "scaffold_project", "make_audio", "make_video", "make_automation",
                "remove_automation", "repo_wiki"}
@@ -11276,6 +11534,12 @@ def _dry_run_preview(ctx, name, args):
     if name == "remember":
         fact = _redact_secrets(str(args.get("fact", "")))[:200]
         return ("dry-run: would remember %r — nothing saved" % fact)
+    if name == "decision_log":
+        if str(args.get("action") or "list").strip().lower() == "record":
+            title = _redact_secrets(str(args.get("title", "")))[:200]
+            return ("dry-run: would record decision %r — nothing saved"
+                    % title)
+        return ("dry-run: would read the decision log — nothing changed")
     return ("dry-run: would run %s — not executed in dry-run mode"
             % _describe_call(name, args))
 
