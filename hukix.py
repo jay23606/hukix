@@ -386,10 +386,11 @@ TOOL_SPECS = [
     },
     {
         "name": "write_file",
-        "description": "Create a file, or completely overwrite an existing one, with the given content. Parent directories are created as needed. Overwriting an existing file requires having read it in this session first (prior-read rule); creating a new file does not. A file that changed or was deleted since you read it is refused.",
+        "description": "Create a file, or completely overwrite an existing one, with the given content. Parent directories are created as needed. Overwriting an existing file requires having read it in this session first (prior-read rule); creating a new file does not. A file that changed or was deleted since you read it is refused. When creating a NEW file, pass purpose: a one-line statement of why the file exists. It is prepended as a 'Why: ...' comment header in the file's comment syntax (skipped, and reported, for files with no safe comment syntax such as JSON or lockfiles, and never added when overwriting an existing file). Do not also write the header into content yourself.",
         "properties": {
             "path": {"type": "string", "description": "Path relative to the project root"},
             "content": {"type": "string", "description": "Full file content"},
+            "purpose": {"type": "string", "description": "One line saying why this file exists; for a new file it becomes a 'Why: ...' comment header at the top (ignored when overwriting)"},
             "force": {"type": "boolean", "description": "Overwrite even if the file changed or was deleted since it was read (does not waive the prior-read rule)"},
         },
         "required": ["path", "content"],
@@ -3228,15 +3229,154 @@ def _show_blast_radius(ctx, p, display_path):
     return preview
 
 
-def tool_write_file(ctx, path, content, force=False):
+# One-Line Why (issue #403): a new file may carry a one-line purpose
+# header in its own comment syntax, so a reader opening the file later
+# learns why it exists without digging through history. Only file types
+# with a comment syntax that is safe at the very top of the file are
+# listed; anything else (JSON, plain text, lockfiles, minified bundles,
+# unknown extensions) is written unchanged and the result says so.
+_WHY_HEADER_MAX_CHARS = 160
+_WHY_HASH_EXTS = frozenset({
+    ".py", ".pyw", ".sh", ".bash", ".zsh", ".rb", ".pl", ".pm", ".r",
+    ".yml", ".yaml", ".toml", ".ini", ".cfg", ".conf", ".ps1", ".tf",
+    ".tfvars", ".ex", ".exs", ".jl", ".nim", ".cr",
+})
+_WHY_SLASH_EXTS = frozenset({
+    ".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx",
+    ".go", ".rs", ".java", ".c", ".h", ".cpp", ".cc", ".cxx", ".hpp",
+    ".cs", ".php", ".swift", ".kt", ".kts", ".scala", ".dart",
+    ".groovy", ".zig", ".proto",
+})
+_WHY_HTML_EXTS = frozenset({".md", ".markdown", ".html", ".htm",
+                            ".xml", ".svg"})
+_WHY_BLOCK_EXTS = frozenset({".css", ".scss", ".less"})
+_WHY_DASH_EXTS = frozenset({".sql", ".lua", ".hs", ".elm"})
+_WHY_HASH_NAMES = frozenset({"makefile", "dockerfile", ".gitignore",
+                             ".dockerignore", ".gitattributes"})
+_WHY_LOCK_NAMES = frozenset({
+    "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "cargo.lock",
+    "poetry.lock", "pipfile.lock", "gemfile.lock", "composer.lock",
+    "go.sum", "flake.lock",
+})
+_WHY_EXISTING_RE = re.compile(
+    r"^\s*(?:#|//|--|/\*|<!--)\s*why\s*:", re.IGNORECASE)
+# PEP 263 encoding cookie: only honoured on the first or second line.
+_WHY_CODING_RE = re.compile(r"^[ \t\f]*#.*?coding[:=][ \t]*[-\w.]+")
+
+
+def _why_comment_style(path):
+    """(prefix, suffix) comment markers for path, or None if unsafe."""
+    name = Path(path).name.lower()
+    if (name in _WHY_LOCK_NAMES or name.endswith(".lock")
+            or name.endswith((".min.js", ".min.css", ".map"))):
+        return None
+    if name in _WHY_HASH_NAMES:
+        return ("# Why: ", "")
+    suffix = Path(path).suffix.lower()
+    if suffix in _WHY_HASH_EXTS:
+        return ("# Why: ", "")
+    if suffix in _WHY_SLASH_EXTS:
+        return ("// Why: ", "")
+    if suffix in _WHY_HTML_EXTS:
+        return ("<!-- Why: ", " -->")
+    if suffix in _WHY_BLOCK_EXTS:
+        return ("/* Why: ", " */")
+    if suffix in _WHY_DASH_EXTS:
+        return ("-- Why: ", "")
+    return None
+
+
+def _why_header(content, path, purpose):
+    """Prepend a one-line Why header for a NEW file (issue #403).
+
+    Returns (content, note): note is None when no purpose was given,
+    otherwise it says whether the header was added or why it was
+    skipped. Lines that must stay first — a shebang, a PEP 263
+    encoding cookie, an XML declaration, an HTML doctype, a PHP
+    opening tag, Markdown front matter — keep their place and the
+    header goes immediately after them. Content that already starts
+    with a Why header is left alone (idempotent).
+    """
+    if purpose is None or (isinstance(purpose, str)
+                            and not purpose.strip()):
+        return content, None
+    if not isinstance(purpose, str):
+        return content, "Why header skipped: purpose must be a string"
+    # Collapse to one line, drop a redundant leading "Why:", and cap
+    # the length so the header stays one readable line.
+    text = " ".join(purpose.split())
+    text = re.sub(r"^why\s*:\s*", "", text, flags=re.IGNORECASE)
+    if not text:
+        return content, None
+    if len(text) > _WHY_HEADER_MAX_CHARS:
+        text = text[:_WHY_HEADER_MAX_CHARS - 3].rstrip() + "..."
+    style = _why_comment_style(path)
+    if style is None:
+        return content, ("Why header skipped: no safe comment syntax "
+                         "for this file type")
+    prefix, suffix = style
+    # A purpose must not be able to close its own comment early.
+    if suffix == " */":
+        text = text.replace("*/", "* /")
+    elif suffix == " -->":
+        text = text.replace("--", "- -")
+    bom = "\ufeff" if content.startswith("\ufeff") else ""
+    body = content[len(bom):]
+    suffix_ext = Path(path).suffix.lower()
+    if suffix_ext == ".php" and not body.lstrip().startswith("<?php"):
+        # Without an opening tag the header would be page output.
+        return content, ("Why header skipped: PHP file has no "
+                         "<?php opening tag")
+    lines = body.splitlines(keepends=True)
+    idx = 0
+    if lines and lines[0].startswith("#!"):
+        idx = 1
+    if suffix_ext == ".py":
+        for i in range(min(2, len(lines))):
+            if _WHY_CODING_RE.match(lines[i]):
+                idx = max(idx, i + 1)
+    if suffix_ext in (".md", ".markdown") and lines \
+            and lines[0].strip() == "---":
+        # YAML front matter must open the file; go after its close.
+        for i in range(1, len(lines)):
+            if lines[i].strip() in ("---", "..."):
+                idx = max(idx, i + 1)
+                break
+    elif idx < len(lines):
+        first = lines[idx].lstrip()
+        if first.startswith(("<?xml", "<?php")) \
+                or first.lower().startswith("<!doctype"):
+            idx += 1
+    if idx < len(lines) and _WHY_EXISTING_RE.match(lines[idx]):
+        return content, "Why header skipped: file already has one"
+    head = "".join(lines[:idx])
+    if head and not head.endswith("\n"):
+        head += "\n"
+    header = prefix + text + suffix + "\n"
+    return bom + head + header + "".join(lines[idx:]), \
+        "added one-line Why header"
+
+
+def tool_write_file(ctx, path, content, force=False, purpose=None):
     p = _resolve(ctx, path)
     # Overwriting an existing file is an edit: it needs a prior read, and
     # a file deleted since it was read is not silently recreated. Creating
     # a brand-new file is unaffected.
     ctx.check_prior_read(p, path, force)
+    is_new = not p.is_file()
     # Blast Radius (issue #344): overwriting a shared file previews its
     # importers first; creating a new file has none by definition.
     preview = _show_blast_radius(ctx, p, path) if p.is_file() else ""
+    # One-Line Why (issue #403): the header is only for new files.
+    # Overwriting never injects one — the existing file's own header
+    # (or deliberate lack of one) is the author's, not ours to rewrite.
+    note = None
+    if is_new:
+        content, note = _why_header(content, path, purpose)
+    elif purpose is not None and (not isinstance(purpose, str)
+                                  or purpose.strip()):
+        note = ("Why header skipped: headers are only added to "
+                "new files")
     ctx.checkpoint(p)
     p.parent.mkdir(parents=True, exist_ok=True)
     _atomic_write_text(p, content)
@@ -3245,6 +3385,8 @@ def tool_write_file(ctx, path, content, force=False):
     written = content.replace("\n", os.linesep).encode("utf-8")
     ctx.note_read(p, ctx._file_stamp(p, hashlib.sha256(written).hexdigest()))
     result = "wrote %s (%d bytes)" % (path, len(content.encode("utf-8")))
+    if note:
+        result += "; " + note
     return result + ("\n" + preview if preview else "")
 
 
@@ -11700,8 +11842,19 @@ def _dry_run_preview(ctx, name, args):
         p = _resolve(ctx, path)
         old = _dry_run_read_text(p) if p.is_file() else None
         kind = "overwrite" if p.is_file() else "create"
+        # Preview the Why header (issue #403) exactly as a real write
+        # would add it, so the diff is what would land on disk.
+        note = None
+        if kind == "create":
+            content, note = _why_header(content, path,
+                                        args.get("purpose"))
+        elif args.get("purpose"):
+            note = ("Why header skipped: headers are only added to "
+                    "new files")
         head = ("dry-run: would %s %s (%d bytes) — nothing written"
                 % (kind, path, len(content.encode("utf-8"))))
+        if note:
+            head += "; " + note
         if old is None and p.is_file():
             return head + "\n(existing file is not UTF-8 text; no diff)"
         diff = _dry_run_diff(old or "", content, path)
