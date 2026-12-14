@@ -772,13 +772,13 @@ TOOL_SPECS = [
         "description": ("Start a new website/app from a built-in template: 'html' (static site), "
                         "'portfolio', 'blog', 'dashboard', 'docs' (static, SEO-ready), "
                         "'flask', 'fastapi', 'express', 'nextjs', 'vite-react' (Vite + React "
-                        "SPA), 'sveltekit' (SvelteKit SSR), 'django'. Writes a complete runnable "
+                        "SPA), 'sveltekit' (SvelteKit SSR), 'django', 'astro'. Writes a complete runnable "
                         "project skeleton into a new directory. Use this FIRST when the user asks "
                         "for a new website or app, then customise the files."),
         "input_schema": {
             "type": "object",
             "properties": {
-                "template": {"type": "string", "enum": ["html", "portfolio", "blog", "dashboard", "docs", "flask", "fastapi", "express", "nextjs", "vite-react", "sveltekit", "django"]},
+                "template": {"type": "string", "enum": ["html", "portfolio", "blog", "dashboard", "docs", "flask", "fastapi", "express", "nextjs", "vite-react", "sveltekit", "django", "astro"]},
                 "name": {"type": "string", "description": "Project name, e.g. 'Sunrise Bakery'"},
                 "directory": {"type": "string", "description": "Target directory (default: slug of the name)"},
             },
@@ -8352,6 +8352,68 @@ def index(request):
         "README.md": "# {{NAME}}\n\nDjango app scaffolded by Hukix.\n\n```bash\npip install -r requirements.txt\npython manage.py migrate\npython manage.py runserver\n```\n\nSet `DJANGO_SECRET_KEY` and `DJANGO_DEBUG=0` in the environment before deploying.\n",
     }
 
+def _t_astro(name):
+    return {
+        "package.json": """{
+  "name": "{{NAME_SLUG}}",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": { "dev": "astro dev", "build": "astro build", "preview": "astro preview" },
+  "dependencies": { "astro": "^5.0.0" }
+}
+""",
+        "astro.config.mjs": """import { defineConfig } from "astro/config";
+
+// Set `site` to your production URL so canonical links and the
+// sitemap point at the real origin.
+export default defineConfig({ site: "https://example.com" });
+""",
+        "src/layouts/Base.astro": """---
+const { title, description } = Astro.props;
+const canonical = new URL(Astro.url.pathname, Astro.site);
+---
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title}</title>
+<meta name="description" content={description}>
+<meta property="og:title" content={title}>
+<meta property="og:description" content={description}>
+<meta property="og:type" content="website">
+<link rel="canonical" href={canonical}>
+<script type="application/ld+json" set:html={JSON.stringify({
+  "@context": "https://schema.org", "@type": "WebSite", "name": "{{NAME}}",
+})}></script>
+</head>
+<body><main><slot /></main></body>
+</html>
+""",
+        "src/pages/index.astro": """---
+import Base from "../layouts/Base.astro";
+---
+<Base title="{{NAME}}" description="{{NAME}} — built with Astro and Hukix.">
+  <h1>{{NAME}}</h1>
+  <p>Your Astro site is running — edit <code>src/pages/index.astro</code> to make it yours.</p>
+  <p><a href="/about/">About</a></p>
+</Base>
+""",
+        "src/pages/about.astro": """---
+import Base from "../layouts/Base.astro";
+---
+<Base title="About — {{NAME}}" description="About {{NAME}}.">
+  <h1>About {{NAME}}</h1>
+  <p>Tell visitors who you are and what you do.</p>
+  <p><a href="/">Home</a></p>
+</Base>
+""",
+        "public/robots.txt": "User-agent: *\nAllow: /\nSitemap: /sitemap-index.xml\n",
+        ".gitignore": "node_modules/\ndist/\n.astro/\n",
+        "README.md": "# {{NAME}}\n\nAstro site scaffolded by Hukix (zero JS by default, SEO-ready layout).\n\n```bash\nnpm install\nnpm run dev\n```\n\nBefore deploying, set `site` in `astro.config.mjs` to your production URL; add `@astrojs/sitemap` for a generated sitemap (robots.txt already points at `/sitemap-index.xml`).\n",
+    }
+
 
 
 def _seo_head(title, description, canonical="/", og_type="website", css="styles.css"):
@@ -8678,6 +8740,7 @@ TEMPLATES = {
     "vite-react": _t_vite_react,
     "sveltekit": _t_sveltekit,
     "django": _t_django,
+    "astro": _t_astro,
 }
 
 
