@@ -216,3 +216,9 @@ on its name, description and key steps, so a bad edit fails loudly.
 - **Secrets in a skill.** Skills are plain text in the repo, loaded
   into the model context. Never put keys, tokens or credentials in
   one — reference the environment variable or config file instead.
+
+## Skill batch catalogues
+
+- [Business and shops skills batch](business-shops-skills-batch.md) —
+  the next 50 business/shops skills to detail, each with its trigger
+  and verification step (#405).
