@@ -203,7 +203,7 @@ session itself.
 | `/cost` | Show session token usage and estimated cost so far. |
 | `/skills` | List project skills. |
 | `/agents` | List sub-agent definitions (`.hukix/agents/*.md`, user-level `~/.hukix/agents/*.md`; legacy `.hukix/agents/` also works) with their tool restrictions and source. |
-| `/memory` | List auto-memory facts (`.hukix/memory.md`) and their origin. |
+| `/memory` | List auto-memory facts and their origin, project scope (`.hukix/memory.md`) and user scope (`~/.hukix/memory.md`, loaded in every project). |
 | `/diary [weekly\|add <category> <summary>]` | List the error diary; with `weekly`, run the weekly review and promote recurring lessons to auto-memory; with `add`, record one error under a category. |
 | `/intent [edit]` | Show the project intent (`INTENT.md`, or `.hukix/INTENT.md`), loaded into the system context on session start; `edit` opens it in `$VISUAL`/`$EDITOR`, creating a template first when missing. |
 | `/init` | Scan the project (layout, stack signals, test/build commands, conventions found in existing config) and draft a starter memory file. Shows the draft and writes `HUKIX.md` only after confirmation; when a memory file already exists, proposes additions to it instead of overwriting. See Project memory and `/init` below. |
