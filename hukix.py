@@ -287,7 +287,7 @@ UNTRUSTED_CLOSE = "[/untrusted external content]"
 # Built-in tools whose results come from outside the project. MCP tool
 # results (mcp__<server>__<tool>, including any resource content a server
 # returns through them) are wrapped too.
-UNTRUSTED_TOOLS = {"read_url", "web_search", "site_info"}
+UNTRUSTED_TOOLS = {"read_url", "web_search", "site_info", "browser_qa"}
 
 
 def wrap_untrusted_content(source, content):
@@ -811,6 +811,31 @@ TOOL_SPECS = [
             "path": {"type": "string", "description": "Directory to check, relative to the project root (default: the root)"},
         },
         "required": [],
+    },
+    {
+        "name": "browser_qa",
+        "description": ("Drive a real headless browser (Chrome/Chromium, found on PATH or via "
+                        "HUKIX_BROWSER) for QA of a page you built or are checking: action 'dom' "
+                        "loads the URL, lets its JavaScript run, and returns the rendered title, "
+                        "visible text, links and form/button counts; action 'screenshot' saves a "
+                        "PNG inside the project (default .hukix/browser/qa.png) so view_image can "
+                        "inspect it. The URL may be http(s) (a local dev server on loopback is "
+                        "allowed; other private addresses are refused) or a project-relative "
+                        ".html file. Use it after serve_site to prove the page actually renders, "
+                        "not just that the HTML file exists. Needs Chrome or Chromium installed; "
+                        "without one it returns a clear error naming what to install."),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "http(s) URL (loopback dev servers allowed) or a project-relative .html path"},
+                "action": {"type": "string", "description": "'dom' (default) or 'screenshot'"},
+                "path": {"type": "string", "description": "Screenshot destination inside the project (default .hukix/browser/qa.png)"},
+                "width": {"type": "integer", "description": "Viewport width in px (default 1280, 200-4000)"},
+                "height": {"type": "integer", "description": "Viewport height in px (default 800, 200-4000)"},
+                "wait_ms": {"type": "integer", "description": "Virtual time budget in ms for JS to settle (default 5000, max 30000)"},
+            },
+            "required": ["url"],
+        },
     },
     {
         "name": "serve_site",
@@ -8905,6 +8930,199 @@ def _shell_argv(command, is_windows=None):
     return None, command
 
 
+# Browser QA (issue #354): drive an installed Chrome/Chromium headless
+# with the standard library only — no Playwright/Selenium dependency.
+# The browser binary is found on PATH (or HUKIX_BROWSER); each call is
+# one short-lived headless run with an isolated temporary profile, so
+# no cookies or state leak between calls or into the user's browser.
+_BROWSER_CANDIDATES = (
+    "chromium", "chromium-browser", "google-chrome", "google-chrome-stable",
+    "chrome", "microsoft-edge", "brave-browser",
+)
+_BROWSER_MAC_PATHS = (
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+)
+
+
+def _find_browser(env=None):
+    """Path to a Chrome/Chromium-family binary, or None.
+
+    HUKIX_BROWSER wins when set (an explicit path or a name on PATH);
+    a set-but-missing override returns None rather than silently using
+    a different browser than the user named.
+    """
+    env = os.environ if env is None else env
+    override = (env.get("HUKIX_BROWSER") or "").strip()
+    if override:
+        return shutil.which(override) or (
+            override if os.path.isfile(override) and os.access(override, os.X_OK)
+            else None)
+    for name in _BROWSER_CANDIDATES:
+        found = shutil.which(name)
+        if found:
+            return found
+    for path in _BROWSER_MAC_PATHS:
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def _browser_qa_target(ctx, url):
+    """Validate a browser_qa target; return the URL to hand the browser.
+
+    http(s) URLs are allowed for public hosts and for loopback (the
+    local dev server serve_site just started is the main QA target),
+    but every other non-public address — RFC 1918, link-local
+    including the cloud-metadata address — is refused, resolving the
+    hostname first so a public-looking name cannot point inside.
+    A project-relative .html path is confined to the root like every
+    other file tool and handed over as a file:// URL.
+    """
+    from urllib.parse import urlparse
+    url = (url or "").strip()
+    if not url:
+        raise ToolError("browser_qa needs a url")
+    if re.match(r"^https?://", url):
+        parsed = urlparse(url)
+        host = parsed.hostname
+        if not host:
+            raise ToolError("cannot open %r: no host in URL" % url)
+        try:
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        except ValueError:
+            raise ToolError("cannot open %r: invalid port" % url)
+        try:
+            infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
+        except socket.gaierror as e:
+            raise ToolError("cannot resolve %s: %s" % (host, e))
+        for _family, _type, _proto, _canon, sockaddr in infos:
+            ip = ipaddress.ip_address(sockaddr[0])
+            if not (ip.is_global or ip.is_loopback):
+                raise ToolError(
+                    "refusing to open %s: %s resolves to non-public "
+                    "address %s (only public hosts and loopback dev "
+                    "servers are allowed)" % (url, host, ip))
+        return url
+    if "://" in url:
+        raise ToolError("browser_qa only opens http(s) URLs or a "
+                        "project .html file: %r" % url)
+    target = _resolve(ctx, url)
+    if target.suffix.lower() not in (".html", ".htm"):
+        raise ToolError("browser_qa file target must be an .html file: %s" % url)
+    if not target.is_file():
+        raise ToolError("browser_qa file not found: %s" % url)
+    return target.as_uri()
+
+
+def _browser_qa_argv(browser, action, target_url, profile_dir,
+                     width, height, wait_ms, screenshot_path=None):
+    """Headless Chrome argv for one QA run (pure; unit-tested)."""
+    argv = [browser, "--headless=new", "--disable-gpu", "--no-first-run",
+            "--disable-extensions", "--mute-audio",
+            "--user-data-dir=%s" % profile_dir,
+            "--window-size=%d,%d" % (width, height),
+            "--virtual-time-budget=%d" % wait_ms]
+    if action == "screenshot":
+        argv.append("--screenshot=%s" % screenshot_path)
+    else:
+        argv.append("--dump-dom")
+    argv.append(target_url)
+    return argv
+
+
+def _browser_qa_summary(dom_html):
+    """(title, text, links, counts) from a rendered DOM dump."""
+    title, text, links = _TextExtractor().extract(dom_html)
+    counts = {
+        "forms": len(re.findall(r"<form[\s>]", dom_html, re.I)),
+        "buttons": len(re.findall(r"<button[\s>]", dom_html, re.I)),
+        "inputs": len(re.findall(r"<input[\s>]", dom_html, re.I)),
+        "images": len(re.findall(r"<img[\s>]", dom_html, re.I)),
+    }
+    return title, text, links, counts
+
+
+def tool_browser_qa(ctx, url, action="dom", path=None, width=1280,
+                    height=800, wait_ms=5000):
+    """Drive a real headless browser for QA (issue #354).
+
+    action 'dom' returns the rendered page (title, visible text,
+    links, form/button/input/image counts) after its JavaScript has
+    run; action 'screenshot' saves a PNG inside the project for
+    view_image. One isolated-profile headless run per call, standard
+    library only; needs Chrome/Chromium installed.
+    """
+    action = (action or "dom").strip().lower()
+    if action not in ("dom", "screenshot"):
+        raise ToolError("browser_qa action must be 'dom' or 'screenshot', "
+                        "not %r" % action)
+    try:
+        width = max(200, min(4000, int(width)))
+        height = max(200, min(4000, int(height)))
+        wait_ms = max(0, min(30000, int(wait_ms)))
+    except (TypeError, ValueError):
+        raise ToolError("browser_qa width/height/wait_ms must be integers")
+    target_url = _browser_qa_target(ctx, url)
+    if target_url.startswith(("http://", "https://")):
+        _require_network(ctx, "browser_qa")
+    browser = _find_browser()
+    if not browser:
+        raise ToolError(
+            "browser_qa needs Chrome or Chromium installed (none found "
+            "on PATH); install one or point HUKIX_BROWSER at the binary")
+    screenshot_path = None
+    if action == "screenshot":
+        rel = path or ".hukix/browser/qa.png"
+        screenshot_path = _resolve(ctx, rel)
+        if screenshot_path.suffix.lower() != ".png":
+            raise ToolError("browser_qa screenshot path must end in .png: %s" % rel)
+        screenshot_path.parent.mkdir(parents=True, exist_ok=True)
+    profile_dir = tempfile.mkdtemp(prefix="hukix-browser-")
+    try:
+        argv = _browser_qa_argv(browser, action, target_url, profile_dir,
+                                width, height, wait_ms,
+                                str(screenshot_path) if screenshot_path else None)
+        try:
+            proc = subprocess.run(argv, capture_output=True, text=True,
+                                  timeout=60, env=_child_env(ctx))
+        except subprocess.TimeoutExpired:
+            raise ToolError("browser_qa timed out after 60s opening %s" % url)
+        except OSError as e:
+            raise ToolError("browser_qa could not start %s: %s" % (browser, e))
+    finally:
+        shutil.rmtree(profile_dir, ignore_errors=True)
+    if action == "screenshot":
+        if not screenshot_path.is_file() or screenshot_path.stat().st_size == 0:
+            detail = (proc.stderr or "").strip().splitlines()
+            raise ToolError("browser_qa screenshot failed for %s%s"
+                            % (url, (": " + detail[-1][:200]) if detail else ""))
+        rel = screenshot_path.relative_to(ctx.root)
+        return ("Screenshot of %s saved to %s (%d bytes, %dx%d). "
+                "Use view_image on it to inspect the rendered page."
+                % (url, rel, screenshot_path.stat().st_size, width, height))
+    dom = proc.stdout or ""
+    if not dom.strip():
+        detail = (proc.stderr or "").strip().splitlines()
+        raise ToolError("browser_qa got no rendered DOM for %s%s"
+                        % (url, (": " + detail[-1][:200]) if detail else ""))
+    title, text, links, counts = _browser_qa_summary(dom)
+    lines = ["Browser QA (rendered DOM): %s" % url]
+    if title:
+        lines.append("Title: %s" % title)
+    lines.append("Forms: %d · buttons: %d · inputs: %d · images: %d"
+                 % (counts["forms"], counts["buttons"],
+                    counts["inputs"], counts["images"]))
+    if links:
+        lines.append("Links on page: %s" % ", ".join(links[:20]))
+    body = text[:8000]
+    if len(text) > 8000:
+        body += "\n[page text truncated at 8000 chars]"
+    return "\n".join(lines) + "\n\n" + body
+
+
 def _shell_first_word(command, is_windows=False):
     """First shell word of command, or None when it cannot be parsed.
 
@@ -11226,6 +11444,7 @@ TOOL_FUNCS = {
     "web_search": tool_web_search,
     "site_info": tool_site_info,
     "site_check": tool_site_check,
+    "browser_qa": tool_browser_qa,
     "serve_site": tool_serve_site,
     "cost_lens": tool_cost_lens,
     "todo_write": tool_todo_write,
@@ -11246,6 +11465,7 @@ WRITE_TOOLS = {"write_file", "edit_file", "delete_file", "move_file", "remember"
                "log_error", "decision_log",
                "run_shell", "shell_session", "write_stdin",
                "scaffold_project", "make_audio", "make_video", "make_automation",
+               "browser_qa",
                "remove_automation", "repo_wiki"}
 
 # The read-only tool surface (issue #61): tools that inspect without
