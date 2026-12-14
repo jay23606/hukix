@@ -6814,11 +6814,12 @@ class TestSkills(unittest.TestCase):
         self.assertIn("detail-team-process", skills)
         self.assertIn("browser-qa", skills)
         self.assertIn("error-pages", skills)
+        self.assertIn("python-testing", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
                      "accessibility", "agent-security-hardening",
                      "self-teacher", "api-connector-builder",
                      "agent-self-evaluation", "detail-team-process",
-                     "browser-qa", "error-pages"):
+                     "browser-qa", "error-pages", "python-testing"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -6884,6 +6885,17 @@ class TestSkills(unittest.TestCase):
         self.assertIn("search box", ep_body)
         self.assertIn("When NOT to use", ep_body)
         self.assertLessEqual(len(ep_body), 16000)
+        # python-testing (fixes #510): adapted from ECC, rewritten
+        # for the Hukix selftest gate — runner choice, boundary-only
+        # mocking, parametrised cases, behaviour names, and the
+        # deliberately-broken-assertion proof check.
+        pt_body = skills["python-testing"]["body"]
+        for needle in ("ECC", "tests/selftest.py", "unittest",
+                       "pytest", "ScriptedProvider", "subTest",
+                       "parametrize", "When NOT to use",
+                       "deliberately break", "loophalt_scan"):
+            self.assertIn(needle, pt_body, needle)
+        self.assertLessEqual(len(pt_body), 16000)
 
     def test_shipped_api_connector_builder_is_hukix_native(self):
         # Adapted from ECC (fixes #406): the shipped skill must name
@@ -6951,6 +6963,9 @@ class TestSkills(unittest.TestCase):
         out = la.run_tool(ctx, "use_skill", {"name": "browser-qa"})
         self.assertIn("serve_site", out)
         self.assertIn("Report evidence, not vibes", out)
+        out = la.run_tool(ctx, "use_skill", {"name": "python-testing"})
+        self.assertIn("tests/selftest.py", out)
+        self.assertIn("When NOT to use", out)
 
     def test_agent_self_evaluation_skill_files(self):
         # The adapted ECC agent-self-evaluation skill ships with its
