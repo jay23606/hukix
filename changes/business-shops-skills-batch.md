@@ -1,0 +1,1 @@
+- Business and shops skills batch catalogue (fixes #405): `docs/business-shops-skills-batch.md` details the next 50 skills with triggers and verification steps, linked from the writing-skills guide and guarded by a selftest that counts 50 unique entries.
