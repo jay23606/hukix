@@ -16923,6 +16923,111 @@ class TestErrorDiary(unittest.TestCase):
         self.assertIn("plan mode", result)
         self.assertEqual(la.load_error_diary(self.root), [])
 
+class TestDecisionLog(unittest.TestCase):
+    """Decision Log (issue #351): searchable record of big choices."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ctx = la.Context(self.root)
+        self.ctx.session_name = "last"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_record_and_search_round_trip(self):
+        result = la.tool_decision_log(
+            self.ctx, "record", title="SQLite over Postgres",
+            rationale="single-file deploy, no server to run",
+            area="Storage",
+            alternatives="Postgres needs a hosted instance")
+        self.assertIn("recorded in .hukix/decisions.md", result)
+        entries = la.load_decision_log(self.root)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["area"], "storage")
+        self.assertEqual(entries[0]["title"], "SQLite over Postgres")
+        self.assertEqual(entries[0]["rationale"],
+                         "single-file deploy, no server to run")
+        self.assertEqual(entries[0]["alternatives"],
+                         "Postgres needs a hosted instance")
+        self.assertEqual(entries[0]["source"], "session last")
+        self.assertEqual(entries[0]["date"],
+                         datetime.now().strftime("%Y-%m-%d"))
+        # Search hits title, rationale, area and alternatives alike,
+        # case-insensitively.
+        for query in ("sqlite", "SINGLE-FILE", "storage", "hosted"):
+            out = la.tool_decision_log(self.ctx, "search", query=query)
+            self.assertIn("SQLite over Postgres", out, query)
+        out = la.tool_decision_log(self.ctx, "search", query="mysql")
+        self.assertIn("No decision", out)
+
+    def test_list_newest_first_and_limit(self):
+        for title in ("First choice", "Second choice", "Third choice"):
+            la.record_decision(self.root, title, "because reasons",
+                               when="2026-12-13")
+        out = la.tool_decision_log(self.ctx, "list", limit=2)
+        self.assertLess(out.index("Third choice"),
+                        out.index("Second choice"))
+        self.assertNotIn("First choice", out)
+        self.assertIn("1 more not shown", out)
+
+    def test_empty_log_and_bad_action(self):
+        out = la.tool_decision_log(self.ctx, "list")
+        self.assertIn("No decisions recorded yet", out)
+        with self.assertRaises(la.ToolError):
+            la.tool_decision_log(self.ctx, "delete")
+        with self.assertRaises(la.ToolError):
+            la.tool_decision_log(self.ctx, "search", query="  ")
+
+    def test_validation_and_duplicate_not_stored_twice(self):
+        kwargs = dict(title="Use stdlib only",
+                      rationale="zero-dependency install",
+                      when="2026-12-13")
+        first = la.record_decision(self.root, **kwargs)
+        again = la.record_decision(self.root, **kwargs)
+        self.assertEqual(first, again)
+        self.assertEqual(len(la.load_decision_log(self.root)), 1)
+        with self.assertRaises(la.ToolError):
+            la.record_decision(self.root, "  ", "why")
+        with self.assertRaises(la.ToolError):
+            la.record_decision(self.root, "A choice", "  ")
+        with self.assertRaises(la.ToolError):
+            la.record_decision(self.root, "x" * 201, "why")
+        with self.assertRaises(la.ToolError):
+            la.record_decision(self.root, "A choice", "x" * 401)
+
+    def test_secrets_refused(self):
+        for rationale in ("password is hunter2hunter2",
+                          "key token=ghp_" + "a" * 36):
+            with self.assertRaises(la.ToolError, msg=rationale):
+                la.tool_decision_log(
+                    self.ctx, "record", title="A choice",
+                    rationale=rationale)
+        self.assertEqual(la.load_decision_log(self.root), [])
+        self.assertFalse(
+            (self.root / ".hukix" / "decisions.md").exists())
+
+    def test_parse_handwritten_plain_bullet(self):
+        store = self.root / ".hukix" / "decisions.md"
+        store.parent.mkdir(parents=True)
+        store.write_text(
+            "# notes\n\n- picked tabs over spaces long ago\n",
+            encoding="utf-8")
+        entries = la.load_decision_log(self.root)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["area"], "general")
+        self.assertEqual(entries[0]["date"], "")
+        out = la.tool_decision_log(self.ctx, "search", query="tabs")
+        self.assertIn("picked tabs over spaces", out)
+
+    def test_tool_registered_as_write_tool(self):
+        self.assertIn("decision_log", la.TOOL_FUNCS)
+        self.assertIn("decision_log", la.WRITE_TOOLS)
+        self.assertNotIn("decision_log", la.READ_ONLY_TOOLS)
+        spec = [t for t in la.TOOL_SPECS if t["name"] == "decision_log"]
+        self.assertEqual(len(spec), 1)
+
+
 class TestFolderTrust(unittest.TestCase):
     """Folder trust (issue #86): first-run prompt, remembered trust,
     the untrusted path, and `hukix trust`."""
