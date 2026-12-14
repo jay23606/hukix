@@ -1,4 +1,14 @@
 {
+  "astro": {
+    ".gitignore": "c760594e89b7b78ec030eb86107c075f9d8177fa7987881c04ff6ea47d5d40cc",
+    "README.md": "c4ded8202ed1ab80eb7d9b80ba38130129d4affb5dc97b600626abecb4ab3c60",
+    "astro.config.mjs": "798588989ee6c06dff6d284a53901e260829c9b4f5ea7ed4bc37981a465cde3b",
+    "package.json": "9e8f43e87be1d6af0fd2e76f89919a43384138d0d324ea94e278f56e5a1b2aa7",
+    "public/robots.txt": "be612ab780f6f6222b859a5b35e41c30b76f5c2bf308c1a663440c93ad2f0f82",
+    "src/layouts/Base.astro": "95e0b9380e97f9e1f954852bd5e379c8661bbd05aacfeb885f188683fc697c3e",
+    "src/pages/about.astro": "13858371ed392070ea1cb867bd7dd49cc31397eaff419565480b1ac2304d54da",
+    "src/pages/index.astro": "40d6391a76da5cc5ccb3732b79f0d129d25cd3d2f492b9af6c97a550d23e9c52"
+  },
   "blog": {
     "README.md": "8317c08dbeea541286e76c134b01ca50e3c58ed700ca27363fcfef79eacdac85",
     "about.html": "cb42369e55332f53b1deffe339a958e44719b4342cc61b56def2663caa4006c5",
