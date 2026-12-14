@@ -47,6 +47,11 @@ Complete examples ship in this repo, under `.hukix/skills/`:
 - `change-impact` — perform evidence-based impact analysis for a
   Hukix change before and after it: blast radius, rollback and
   post-change alignment.
+- `error-pages` — add or review a site's 404/500 pages: the 404
+  explains and offers search/home/popular pages, the 500 apologises
+  without leaking internals, both keep the site frame and return
+  honest status codes (no soft-404s), with the 500 logged with
+  context server-side.
 - `api-connector-builder` — add an API connector or provider by
   matching the host repo's existing integration pattern (adapted
   from ECC for Hukix's provider, MCP, tool and plugin surfaces).
