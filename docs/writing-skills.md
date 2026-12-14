@@ -52,6 +52,13 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   without leaking internals, both keep the site frame and return
   honest status codes (no soft-404s), with the 500 logged with
   context server-side.
+- `python-testing` — write Python tests that catch regressions,
+  Hukix selftests first: match the project's runner (unittest here,
+  pytest where the project already uses it), drive real entry
+  points, mock only the boundary (provider, HTTP), parametrise
+  provider/tool cases, name tests after behaviour, and prove each
+  new test can fail. Adapted for Hukix from the ECC
+  `python-testing` skill (affaan-m/ECC), rewritten from scratch.
 - `api-connector-builder` — add an API connector or provider by
   matching the host repo's existing integration pattern (adapted
   from ECC for Hukix's provider, MCP, tool and plugin surfaces).
