@@ -3052,6 +3052,49 @@ class TestV03Features(unittest.TestCase):
                           {"template": "sveltekit", "name": "My App"})
         self.assertIn("refusing to overwrite", out)
 
+    def _scaffold_manifest(self):
+        manifest = {}
+        for name in sorted(la.TEMPLATES):
+            out = la.run_tool(self.ctx, "scaffold_project",
+                              {"template": name, "name": "Golden Site",
+                               "directory": name})
+            self.assertIn("Scaffolded", out, name)
+            root = Path(self.tmp) / name
+            manifest[name] = {
+                str(page.relative_to(root)): hashlib.sha256(
+                    page.read_bytes()).hexdigest()
+                for page in sorted(root.rglob("*")) if page.is_file()}
+        return manifest
+
+    def test_scaffold_templates_match_golden(self):
+        # Issue #382: every scaffold template's file set and content
+        # are pinned by tests/golden/scaffold_templates.json; an
+        # intentional template change regenerates it with
+        # python3 tests/golden/regen.py and reviews the diff.
+        golden = json.loads(
+            (REPO_ROOT / "tests" / "golden" /
+             "scaffold_templates.json").read_text(encoding="utf-8"))
+        self.assertEqual(sorted(golden), sorted(la.TEMPLATES))
+        self.assertEqual(
+            self._scaffold_manifest(), golden,
+            "scaffold templates drifted from their golden; if the "
+            "change is intentional, run: "
+            "python3 tests/golden/regen.py")
+
+    def test_scaffold_golden_mutation_is_caught(self):
+        # Issue #382 mutation check: a tampered golden hash must not
+        # compare equal to the live scaffold, or the golden has
+        # stopped guarding the templates.
+        golden = json.loads(
+            (REPO_ROOT / "tests" / "golden" /
+             "scaffold_templates.json").read_text(encoding="utf-8"))
+        live = self._scaffold_manifest()
+        name = sorted(golden)[0]
+        rel = sorted(golden[name])[0]
+        golden[name][rel] = "0" * 64
+        self.assertNotEqual(live, golden)
+
+
     def test_binary_read_guard(self):
         p = Path(self.tmp) / "blob.bin"
         p.write_bytes(b"\x00\x01\x02binary")
