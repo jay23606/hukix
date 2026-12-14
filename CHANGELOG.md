@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- `ssl-check` skill (fixes #545): new shipped skill at
+  `.hukix/skills/ssl-check/SKILL.md` covering per-hostname TLS
+  expiry checks (including `www`, `mail` and `staging`), full-chain
+  verification, renewal-automation checks, and 30/14/3-day alerts
+  with a per-hostname report; registered in
+  `docs/writing-skills.md` and asserted by the shipped-examples
+  selftest.
+
 - Golden-file tests for scaffold templates (fixes #382):
   `tests/golden/scaffold_templates.json` pins every template's exact
   file set and per-file SHA-256 under a fixed project name, checked
