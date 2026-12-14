@@ -15048,6 +15048,78 @@ class TestCodeWeather(unittest.TestCase):
                       self._run("/weather ../elsewhere"))
 
 
+class TestCodeGuardian(unittest.TestCase):
+    """Issue #368: /guardian — warn before outsiders touch sensitive
+    code: sensitive files are flagged and checked against CODEOWNERS."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=lambda s: None)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _run(self, line):
+        provider = ScriptedProvider([])
+        provider.model = "mock-model"
+        session = la.ReplSession(provider, self.ctx, [], {}, {},
+                                 max_steps=40)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertTrue(la.handle_repl_command(line, session))
+        return buf.getvalue()
+
+    def _write(self, rel, text="x = 1\n"):
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def test_guardian_warns_about_unguarded_sensitive_files(self):
+        self._write("src/auth.py")
+        self._write("src/payments.py")
+        self._write("src/author.py")       # not sensitive: whole tokens
+        self._write(".env", "KEY=value\n")
+        out = self._run("/guardian")
+        self.assertIn("3 sensitive file(s)", out)
+        self.assertIn("3 unguarded", out)
+        self.assertIn("UNGUARDED  src/auth.py (authentication)", out)
+        self.assertIn("src/payments.py (payments)", out)
+        self.assertIn(".env (environment secrets)", out)
+        self.assertNotIn("author.py", out)
+        self.assertIn("no CODEOWNERS file found", out)
+
+    def test_guardian_reports_codeowners_coverage(self):
+        self._write("src/auth.py")
+        self._write("src/secrets.py")
+        self._write(".github/CODEOWNERS",
+                    "# owners\nsrc/auth.py @alice @bob\n"
+                    "src/secrets.py\n")
+        out = self._run("/guardian")
+        self.assertIn("2 sensitive file(s)", out)
+        self.assertIn("1 guarded", out)
+        self.assertIn("1 unguarded", out)
+        self.assertIn("guarded    src/auth.py (authentication) "
+                      "— @alice @bob", out)
+        # A rule with no owners un-assigns: still unguarded.
+        self.assertIn("UNGUARDED  src/secrets.py (secrets)", out)
+        self.assertNotIn("no CODEOWNERS file found", out)
+
+    def test_guardian_scopes_and_clean_errors(self):
+        self._write("pkg/token_store.py")
+        self._write("node_modules/auth.js", "var x = 1;\n")
+        out = self._run("/guardian pkg")
+        self.assertIn("1 sensitive file(s)", out)
+        self.assertIn("pkg/token_store.py (tokens)", out)
+        self.assertNotIn("node_modules", out)
+        (self.root / "empty").mkdir()
+        self.assertIn("no sensitive files", self._run("/guardian empty"))
+        self.assertIn("no such path", self._run("/guardian missing"))
+        self.assertIn("outside the project",
+                      self._run("/guardian ../elsewhere"))
+
+
 @unittest.skipUnless(shutil.which("git"), "git not available")
 class TestBisectHelper(unittest.TestCase):
     """Issue #358: /bisect — time travel to the change that broke it."""
