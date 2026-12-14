@@ -908,6 +908,31 @@ TOOL_SPECS = [
         },
     },
     {
+        "name": "silent_helper",
+        "description": ("Quiet background error watch over the project's log files: "
+                        "scan *.log in the project root and logs/*.log (or explicit "
+                        "paths) for error/warning lines, fingerprint each distinct "
+                        "problem with timestamps/numbers/ids normalised away, and "
+                        "report ONLY problems not seen on earlier checks — one short "
+                        "'quiet' line when nothing new broke. action 'status' reports "
+                        "watched files, remembered problem count and last check "
+                        "without scanning; 'reset' forgets remembered problems so the "
+                        "next check reports everything present. Remembered "
+                        "fingerprints live in .hukix/silent-helper.json; quoted lines "
+                        "are redacted. Use it to check whether anything new has "
+                        "broken in the logs since the last check."),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["check", "status", "reset"],
+                           "description": "'check' (default), 'status' or 'reset'"},
+                "paths": {"type": "array", "items": {"type": "string"},
+                          "description": "Project-relative log files or directories to watch (default: *.log and logs/*.log)"},
+            },
+            "required": [],
+        },
+    },
+    {
         "name": "todo_write",
         "description": ("Record your visible plan for the current task: a list of steps with statuses "
                         "(pending / in_progress / done). Use it at the start of any multi-step task and "
@@ -9504,6 +9529,269 @@ def tool_cost_lens(ctx, feature, calls_per_day=100,
     return format_cost_lens(report)
 
 
+# Silent Helper (issue #363): a quiet background error watch over the
+# project's log files. Each check fingerprints the distinct problems
+# in the logs (timestamps/numbers/ids normalised away, so repeats of
+# the same problem collapse to one fingerprint), compares them with
+# the fingerprints remembered in .hukix/silent-helper.json, and
+# reports only what is new since the last check — silence means
+# nothing new broke. State is capped and quoted lines are redacted.
+SILENT_HELPER_REL = Path(".hukix") / "silent-helper.json"
+_SILENT_HELPER_MAX_SEEN = 500
+_SILENT_HELPER_MAX_BYTES = 512 * 1024
+_SILENT_HELPER_MAX_LINES = 5000
+_SILENT_HELPER_MAX_REPORT = 20
+_SILENT_HELPER_ERROR_RE = re.compile(
+    r"\b(?:\w*(?:error|exception)|critical|fatal|traceback|failed|"
+    r"failure|failures|panic|panicked)\b", re.IGNORECASE)
+_SILENT_HELPER_WARN_RE = re.compile(r"\b(?:warning|warnings|warn)\b",
+                                    re.IGNORECASE)
+_SILENT_HELPER_NEGATION_RE = re.compile(
+    r"\b(?:no|0|zero|without)\s+(?:\w+\s+)?(?:errors?|warnings?|"
+    r"failures?)\b|\b(?:errors?|warnings?|failures?)\s*[:=]?\s*0\b|"
+    r"\berror[- ]free\b", re.IGNORECASE)
+_SILENT_HELPER_TOKEN_RE = re.compile(r"[A-Za-z0-9_\-]{32,}")
+
+
+def _silent_helper_fingerprint(line):
+    """Stable fingerprint of one log line: timestamps, dates, times,
+    numbers, hex/uuid ids and long tokens are normalised away so the
+    same problem logged again (new time, new id) collapses to the
+    fingerprint already remembered."""
+    text = str(line or "").lower()
+    text = re.sub(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-"
+                  r"[0-9a-f]{12}\b", "#", text)
+    text = re.sub(r"\d{4}-\d{2}-\d{2}[t ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?"
+                  r"(?:z|[+-]\d{2}:?\d{2})?", "#", text)
+    text = re.sub(r"\b\d{4}[-/]\d{1,2}[-/]\d{1,2}\b", "#", text)
+    text = re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d+)?\b", "#", text)
+    text = re.sub(r"\b0x[0-9a-f]+\b", "#", text)
+    text = re.sub(r"\b[0-9a-f]{16,}\b", "#", text)
+    text = _SILENT_HELPER_TOKEN_RE.sub("#", text)
+    text = re.sub(r"\d+(?:[.,]\d+)?", "#", text)
+    text = " ".join(text.split())
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
+
+
+def _silent_helper_classify(line):
+    """'error', 'warning', or None for one log line."""
+    text = str(line or "")
+    if _SILENT_HELPER_NEGATION_RE.search(text) and not re.search(
+            r"\b(?:critical|fatal|traceback|panic)\b", text,
+            re.IGNORECASE):
+        return None
+    if _SILENT_HELPER_ERROR_RE.search(text):
+        return "error"
+    if _SILENT_HELPER_WARN_RE.search(text):
+        return "warning"
+    return None
+
+
+def _silent_helper_files(root, paths=None, ctx=None):
+    """Log files to watch: explicit `paths` (files, or directories
+    scanned non-recursively for *.log), else *.log in the project
+    root and logs/*.log. Every path must stay inside the root."""
+    root = Path(root).resolve()
+    if paths is None:
+        found = sorted(root.glob("*.log"))
+        logs_dir = root / "logs"
+        if logs_dir.is_dir():
+            found += sorted(logs_dir.glob("*.log"))
+        return [p for p in found if p.is_file()]
+    if isinstance(paths, str):
+        paths = [paths]
+    if not isinstance(paths, (list, tuple)):
+        raise ToolError("silent_helper paths must be a list of paths")
+    files, seen = [], set()
+    for raw in paths:
+        if not isinstance(raw, str) or not raw.strip():
+            raise ToolError("silent_helper paths must be non-empty strings")
+        if ctx is not None:
+            p = _resolve(ctx, raw)
+        else:
+            p = (root / raw).resolve() if not os.path.isabs(raw) \
+                else Path(raw).resolve()
+            if not _within_root(root, p):
+                raise ToolError("path escapes the project root: %s" % raw)
+        if not p.exists():
+            raise ToolError("silent_helper: no such path: %s" % raw)
+        candidates = sorted(p.glob("*.log")) if p.is_dir() else [p]
+        for cand in candidates:
+            if cand.is_file() and cand not in seen:
+                seen.add(cand)
+                files.append(cand)
+    return files
+
+
+def _silent_helper_read_lines(path):
+    """(first_line_number, [lines]) for the tail of one log file,
+    capped at the last _SILENT_HELPER_MAX_BYTES / _MAX_LINES."""
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as f:
+            start = max(0, size - _SILENT_HELPER_MAX_BYTES)
+            first_line = 1
+            if start:
+                remaining = start
+                while remaining > 0:
+                    chunk = f.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    first_line += chunk.count(b"\n")
+                    remaining -= len(chunk)
+                f.seek(start)
+            data = f.read()
+    except OSError:
+        return 1, []
+    lines = data.decode("utf-8", errors="replace").splitlines()
+    if start and lines:
+        lines = lines[1:]  # first line is a partial tail fragment
+        first_line += 1
+    if len(lines) > _SILENT_HELPER_MAX_LINES:
+        first_line += len(lines) - _SILENT_HELPER_MAX_LINES
+        lines = lines[-_SILENT_HELPER_MAX_LINES:]
+    return first_line, lines
+
+
+def silent_helper_scan(root, paths=None, ctx=None):
+    """Scan watched logs; returns (files, problems) where problems
+    groups occurrences by fingerprint: [{fingerprint, level, file,
+    line, text, count}] in first-seen order, file project-relative
+    and text redacted/trimmed."""
+    root = Path(root).resolve()
+    files = _silent_helper_files(root, paths, ctx=ctx)
+    problems, by_fp = [], {}
+    for path in files:
+        try:
+            rel = str(path.relative_to(root))
+        except ValueError:
+            rel = path.name
+        first_line, lines = _silent_helper_read_lines(path)
+        for offset, raw in enumerate(lines):
+            level = _silent_helper_classify(raw)
+            if level is None:
+                continue
+            fp = _silent_helper_fingerprint(raw)
+            if fp in by_fp:
+                by_fp[fp]["count"] += 1
+                continue
+            text = _SILENT_HELPER_TOKEN_RE.sub(
+                "[redacted]", _redact_secrets(raw.strip()))
+            entry = {"fingerprint": fp, "level": level, "file": rel,
+                     "line": first_line + offset,
+                     "text": text[:160], "count": 1}
+            by_fp[fp] = entry
+            problems.append(entry)
+    return files, problems
+
+
+def _silent_helper_state_file(root):
+    return Path(root) / SILENT_HELPER_REL
+
+
+def _silent_helper_load_state(root):
+    """Remembered state ({last_check, watched, seen}); empty when the
+    file is missing or unreadable — a corrupt state file must never
+    break the watch, it just re-reports once."""
+    try:
+        data = json.loads(_silent_helper_state_file(root).read_text(
+            encoding="utf-8"))
+    except (OSError, ValueError):
+        data = None
+    if not isinstance(data, dict) or not isinstance(data.get("seen"), dict):
+        return {"last_check": None, "watched": [], "seen": {}}
+    return {"last_check": data.get("last_check"),
+            "watched": data.get("watched") or [],
+            "seen": data["seen"]}
+
+
+def _silent_helper_save_state(root, state):
+    seen = state.get("seen") or {}
+    if len(seen) > _SILENT_HELPER_MAX_SEEN:
+        oldest = sorted(seen.items(),
+                        key=lambda kv: str((kv[1] or {}).get(
+                            "last_seen") or ""))
+        state["seen"] = dict(oldest[-_SILENT_HELPER_MAX_SEEN:])
+    path = _silent_helper_state_file(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n",
+                    encoding="utf-8")
+
+
+def tool_silent_helper(ctx, action="check", paths=None):
+    """Quiet error watch over project logs (issue #363).
+
+    'check' (default) reports only problems not seen on earlier
+    checks and remembers everything currently present; 'status'
+    reports the watch without scanning; 'reset' forgets remembered
+    problems so the next check reports all of them again.
+    """
+    action = str(action or "check").strip().lower()
+    if action not in ("check", "status", "reset"):
+        raise ToolError("silent_helper action must be 'check', "
+                        "'status' or 'reset'")
+    root = Path(ctx.root).resolve()
+    if action == "reset":
+        try:
+            _silent_helper_state_file(root).unlink()
+        except OSError:
+            pass
+        return ("Silent Helper: remembered problems cleared — the "
+                "next check reports everything currently in the logs.")
+    state = _silent_helper_load_state(root)
+    if action == "status":
+        if paths is not None:
+            watched = [str(p.relative_to(root)) for p in
+                       _silent_helper_files(root, paths, ctx=ctx)]
+        elif state["watched"]:
+            watched = list(state["watched"])
+        else:
+            watched = [str(p.relative_to(root)) for p in
+                       _silent_helper_files(root)]
+        lines = ["Silent Helper status:",
+                 "  watched: %s" % (", ".join(watched) if watched
+                                    else "no log files found "
+                                         "(*.log, logs/*.log)"),
+                 "  remembered problems: %d" % len(state["seen"]),
+                 "  last check: %s" % (state["last_check"] or "never")]
+        return "\n".join(lines)
+    files, problems = silent_helper_scan(root, paths, ctx=ctx)
+    watched = [str(p.relative_to(root)) for p in files]
+    if not files:
+        return ("Silent Helper: quiet — no log files found "
+                "(*.log in the project root, logs/*.log); pass "
+                "paths to watch specific files.")
+    today = _error_diary_date()
+    new = [p for p in problems
+           if p["fingerprint"] not in state["seen"]]
+    for problem in problems:
+        entry = state["seen"].get(problem["fingerprint"]) or {}
+        entry["count"] = int(entry.get("count") or 0) + problem["count"]
+        entry["level"] = problem["level"]
+        entry["last_seen"] = today
+        state["seen"][problem["fingerprint"]] = entry
+    state["watched"] = watched
+    state["last_check"] = datetime.now().isoformat(timespec="seconds")
+    _silent_helper_save_state(root, state)
+    if not new:
+        return ("Silent Helper: quiet — no new errors in %d log "
+                "file(s)." % len(files))
+    new.sort(key=lambda p: (p["level"] != "error", p["file"],
+                            p["line"]))
+    lines = ["Silent Helper: %d new problem(s) in %d log file(s):"
+             % (len(new), len(files))]
+    for problem in new[:_SILENT_HELPER_MAX_REPORT]:
+        lines.append("  [%s] %s:%d %s%s"
+                     % (problem["level"], problem["file"],
+                        problem["line"], problem["text"],
+                        " (x%d)" % problem["count"]
+                        if problem["count"] > 1 else ""))
+    if len(new) > _SILENT_HELPER_MAX_REPORT:
+        lines.append("  +%d more new problem(s)"
+                     % (len(new) - _SILENT_HELPER_MAX_REPORT))
+    return "\n".join(lines)
+
+
 def _is_windows():
     """True on Windows, where there is no POSIX shell (issue #98)."""
     return os.name == "nt"
@@ -12048,6 +12336,7 @@ TOOL_FUNCS = {
     "browser_qa": tool_browser_qa,
     "serve_site": tool_serve_site,
     "cost_lens": tool_cost_lens,
+    "silent_helper": tool_silent_helper,
     "todo_write": tool_todo_write,
     "ask_user": tool_ask_user,
     "loophalt_scan": tool_loophalt_scan,
@@ -12066,7 +12355,7 @@ WRITE_TOOLS = {"write_file", "edit_file", "delete_file", "move_file", "remember"
                "log_error", "decision_log",
                "run_shell", "shell_session", "write_stdin",
                "scaffold_project", "make_audio", "make_video", "make_automation",
-               "browser_qa",
+               "browser_qa", "silent_helper",
                "remove_automation", "repo_wiki"}
 
 # The read-only tool surface (issue #61): tools that inspect without
