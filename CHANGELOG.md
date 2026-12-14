@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `error-pages` skill (fixes #540): new shipped skill at
+  `.hukix/skills/error-pages/SKILL.md` covering helpful 404 pages
+  (search/home/popular exits), leak-free 500 pages inside the site
+  frame, honest status codes instead of soft-404s, and server-side
+  500 logging with context; registered in `docs/writing-skills.md`
+  and asserted by the shipped-examples selftest.
+
 - Golden-file tests for scaffold templates (fixes #382):
   `tests/golden/scaffold_templates.json` pins every template's exact
   file set and per-file SHA-256 under a fixed project name, checked
