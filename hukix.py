@@ -21077,6 +21077,142 @@ def format_code_weather(root, target=""):
 
 
 # --------------------------------------------------------------------------
+# /guardian — warn before outsiders touch sensitive code (issue #368)
+# --------------------------------------------------------------------------
+
+# Path tokens (split on non-alphanumerics, so "author.py" does not
+# match "auth") that mark a file as sensitive, with the reason shown.
+_GUARDIAN_TOKENS = {
+    "auth": "authentication", "authentication": "authentication",
+    "authorization": "authorization", "oauth": "authentication",
+    "login": "authentication", "password": "passwords",
+    "passwords": "passwords", "secret": "secrets",
+    "secrets": "secrets", "token": "tokens", "tokens": "tokens",
+    "jwt": "tokens", "credential": "credentials",
+    "credentials": "credentials", "session": "sessions",
+    "sessions": "sessions", "permission": "permissions",
+    "permissions": "permissions", "payment": "payments",
+    "payments": "payments", "billing": "billing",
+    "crypto": "cryptography", "cryptography": "cryptography",
+    "keystore": "keys", "private": "keys",
+}
+_GUARDIAN_SUFFIXES = {".pem": "key material", ".key": "key material",
+                      ".p12": "key material", ".pfx": "key material"}
+_CODEOWNERS_PATHS = ("CODEOWNERS", ".github/CODEOWNERS",
+                     "docs/CODEOWNERS")
+
+
+def _guardian_reason(rel):
+    """Why a project-relative path counts as sensitive, or None."""
+    parts = rel.replace("\\", "/").split("/")
+    name = parts[-1].lower()
+    if name == ".env" or name.startswith(".env."):
+        return "environment secrets"
+    suffix = os.path.splitext(name)[1]
+    if suffix in _GUARDIAN_SUFFIXES:
+        return _GUARDIAN_SUFFIXES[suffix]
+    for part in parts:
+        for token in re.split(r"[^a-z0-9]+", part.lower()):
+            if token in _GUARDIAN_TOKENS:
+                return _GUARDIAN_TOKENS[token]
+    return None
+
+
+def _load_codeowners(root):
+    """CODEOWNERS rules as [(pattern, [owner, ...]), ...] in file order.
+
+    Checks the three locations GitHub reads. Blank lines and comments
+    are skipped; a rule with no owners is kept, because in CODEOWNERS
+    it deliberately un-assigns ownership for its pattern.
+    """
+    for rel in _CODEOWNERS_PATHS:
+        try:
+            text = (Path(root) / rel).read_text(
+                encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        rules = []
+        for line in text.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            fields = line.split()
+            rules.append((fields[0].lstrip("/"), fields[1:]))
+        return rules
+    return None
+
+
+def _codeowners_for(rules, rel):
+    """Owners for a path: the last matching CODEOWNERS rule wins."""
+    owners = []
+    for pattern, rule_owners in rules or []:
+        if _intent_path_matches(pattern, rel):
+            owners = rule_owners
+    return owners
+
+
+def format_code_guardian(root, target=""):
+    """The /guardian report (issue #368): sensitive code, guarded or not.
+
+    Walks ``target`` (default: the project root), skipping the usual
+    generated/vendored directories, flags files whose path marks them
+    sensitive (auth, secrets, payments, key material, .env), and
+    checks each against CODEOWNERS. A sensitive file with no owner is
+    the warning: an outsider's PR could touch it without anyone who
+    knows it being asked to review. Purely local and read-only.
+    """
+    root = Path(root).resolve()
+    start = (root / target).resolve() if target else root
+    try:
+        start.relative_to(root)
+    except ValueError:
+        return "error: %s is outside the project root" % target
+    if not start.exists():
+        return "error: no such path: %s" % target
+    if start.is_file():
+        candidates = [start]
+    else:
+        candidates = []
+        for dirpath, dirnames, filenames in os.walk(start):
+            dirnames[:] = [d for d in dirnames
+                           if d not in _SKIP_DIRS and d != ".hukix"]
+            for name in filenames:
+                candidates.append(Path(dirpath) / name)
+    rules = _load_codeowners(root)
+    guarded, unguarded = [], []
+    for path in candidates:
+        rel = str(path.relative_to(root)).replace("\\", "/")
+        reason = _guardian_reason(rel)
+        if reason is None:
+            continue
+        owners = _codeowners_for(rules, rel)
+        entry = (rel, reason, owners)
+        (guarded if owners else unguarded).append(entry)
+    total = len(guarded) + len(unguarded)
+    if not total:
+        return ("Code guardian: no sensitive files found under %s."
+                % (target or "."))
+    out = ["Code guardian for %s: %d sensitive file(s) — %d guarded "
+           "by CODEOWNERS, %d unguarded."
+           % (target or ".", total, len(guarded), len(unguarded))]
+    if rules is None:
+        out.append("warning: no CODEOWNERS file found (looked in %s) "
+                   "— nobody is asked to review sensitive changes."
+                   % ", ".join(_CODEOWNERS_PATHS))
+    for rel, reason, owners in sorted(unguarded):
+        out.append("  UNGUARDED  %s (%s) — no CODEOWNERS owner; an "
+                   "outsider could change it unreviewed"
+                   % (rel, reason))
+    for rel, reason, owners in sorted(guarded):
+        out.append("  guarded    %s (%s) — %s"
+                   % (rel, reason, " ".join(owners)))
+    if unguarded:
+        out.append("Add CODEOWNERS rules for the unguarded files "
+                   "before an outsider touches them.")
+    return "\n".join(out)
+
+
+# --------------------------------------------------------------------------
 # /bisect — time travel: find which change introduced a bug (issue #358)
 # --------------------------------------------------------------------------
 
@@ -22906,6 +23042,7 @@ REPL_COMMANDS = [
     ("/commit [hint]", "draft a commit message from the session diff and commit the session-changed files after confirmation"),
     ("/translate <file> <python|javascript|rust> [--write]", "translate a Python, JavaScript or Rust file to another of those languages, keeping the same intent (--write saves the sibling file, never overwriting)"),
     ("/weather [path]", "code weather: forecast risk per module (sunny/cloudy/rainy/stormy) from size, TODO/FIXME markers, long lines and branch density, riskiest first"),
+    ("/guardian [path]", "code guardian: list sensitive files (auth, secrets, payments, key material, .env) and warn about any with no CODEOWNERS owner an outsider could change unreviewed"),
     ("/bisect <good-ref> <bad-ref> [path]", "time travel: plan a git bisect between a known-good and a known-bad ref — candidate count, expected steps, the midpoint commit to test next, and the exact git bisect commands (optionally scoped to a path)"),
     ("/copy [code]", "copy the last response to the clipboard via OSC 52 "
                      "(with `code`, copy the last fenced code block)"),
@@ -23352,6 +23489,10 @@ def handle_repl_command(line, session, input_fn=None):
     if line == "/weather" or line.startswith("/weather "):
         print(format_code_weather(ctx.root,
                                   line[len("/weather"):].strip()))
+        return True
+    if line == "/guardian" or line.startswith("/guardian "):
+        print(format_code_guardian(ctx.root,
+                                   line[len("/guardian"):].strip()))
         return True
     if line == "/bisect" or line.startswith("/bisect "):
         parts = line[len("/bisect"):].strip().split()
