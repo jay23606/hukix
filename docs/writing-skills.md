@@ -222,3 +222,6 @@ on its name, description and key steps, so a bad edit fails loudly.
 - [Business and shops skills batch](business-shops-skills-batch.md) —
   the next 50 business/shops skills to detail, each with its trigger
   and verification step (#405).
+- [Web and APIs skills batch](web-apis-skills-batch.md) — the next 50
+  web/API skills from the 200 plan to detail, each with its trigger
+  and verification step (#398).
