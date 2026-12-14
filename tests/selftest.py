@@ -18557,6 +18557,101 @@ class TestCostLens(unittest.TestCase):
         self.assertNotIn("cost_lens", la.WRITE_TOOLS)
 
 
+class TestSilentHelper(unittest.TestCase):
+    # Issue #363: silent_helper is a quiet error watch over project
+    # logs — it reports only problems not seen on earlier checks.
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="hukix-silent-")
+        self.root = Path(self.tmp)
+        self.ctx = la.Context(self.tmp, print_fn=lambda text: None)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def write_log(self, rel, text):
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def test_fingerprint_collapses_timestamps_numbers_and_ids(self):
+        a = la._silent_helper_fingerprint(
+            "2026-12-14 10:00:01 ERROR request 42 failed for "
+            "user 1234567890abcdef1234567890abcdef")
+        b = la._silent_helper_fingerprint(
+            "2026-12-15 23:59:58 ERROR request 7 failed for "
+            "user abcdef1234567890abcdef1234567890")
+        self.assertEqual(a, b)
+        self.assertNotEqual(
+            a, la._silent_helper_fingerprint(
+                "2026-12-14 10:00:01 ERROR disk full"))
+
+    def test_check_reports_new_then_quiet_then_only_new(self):
+        log = self.write_log(
+            "app.log",
+            "2026-12-14 10:00:01 INFO started\n"
+            "2026-12-14 10:00:02 ERROR database connection failed\n"
+            "2026-12-14 10:00:03 ERROR database connection failed\n")
+        out = la.tool_silent_helper(self.ctx)
+        self.assertIn("1 new problem(s)", out)
+        self.assertIn("[error] app.log:2", out)
+        self.assertIn("(x2)", out)
+        out = la.tool_silent_helper(self.ctx)
+        self.assertIn("quiet — no new errors in 1 log file(s)", out)
+        with log.open("a", encoding="utf-8") as f:
+            f.write("2026-12-14 11:00:00 WARNING cache is nearly full\n")
+        out = la.tool_silent_helper(self.ctx)
+        self.assertIn("1 new problem(s)", out)
+        self.assertIn("[warning] app.log:4", out)
+        self.assertNotIn("database", out)
+
+    def test_classification_and_negation_guard(self):
+        self.assertEqual(la._silent_helper_classify(
+            "Traceback (most recent call last):"), "error")
+        self.assertEqual(la._silent_helper_classify(
+            "ValueError: bad input"), "error")
+        self.assertEqual(la._silent_helper_classify(
+            "WARN slow query"), "warning")
+        self.assertIsNone(la._silent_helper_classify(
+            "finished with 0 errors and no warnings"))
+        self.assertIsNone(la._silent_helper_classify(
+            "INFO all good, errors: 0"))
+
+    def test_status_and_reset(self):
+        self.write_log("logs/worker.log", "ERROR job exploded\n")
+        status = la.tool_silent_helper(self.ctx, action="status")
+        self.assertIn("logs/worker.log", status)
+        self.assertIn("remembered problems: 0", status)
+        self.assertIn("last check: never", status)
+        self.assertIn("1 new problem(s)", la.tool_silent_helper(self.ctx))
+        status = la.tool_silent_helper(self.ctx, action="status")
+        self.assertIn("remembered problems: 1", status)
+        self.assertNotIn("last check: never", status)
+        out = la.tool_silent_helper(self.ctx, action="reset")
+        self.assertIn("cleared", out)
+        self.assertIn("1 new problem(s)", la.tool_silent_helper(self.ctx))
+        with self.assertRaises(la.ToolError):
+            la.tool_silent_helper(self.ctx, action="shout")
+
+    def test_paths_validation_and_no_logs(self):
+        out = la.tool_silent_helper(self.ctx)
+        self.assertIn("quiet — no log files found", out)
+        with self.assertRaises(la.ToolError):
+            la.tool_silent_helper(self.ctx, paths=["../outside.log"])
+        with self.assertRaises(la.ToolError):
+            la.tool_silent_helper(self.ctx, paths=["missing.log"])
+        self.write_log("custom/output.txt", "FATAL it broke\n")
+        out = la.tool_silent_helper(self.ctx, paths=["custom/output.txt"])
+        self.assertIn("[error] custom/output.txt:1", out)
+
+    def test_tool_registration(self):
+        self.assertIn("silent_helper", la.TOOL_FUNCS)
+        self.assertIn("silent_helper",
+                      {s["name"] for s in la.TOOL_SPECS})
+        self.assertIn("silent_helper", la.WRITE_TOOLS)
+        self.assertNotIn("silent_helper", la.READ_ONLY_TOOLS)
+
+
 class TestCostAccounting(unittest.TestCase):
     # Issue #35: session cost accounting — a built-in price table
     # (overridable in config) converts usage to an estimated USD
