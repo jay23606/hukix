@@ -6693,10 +6693,12 @@ class TestSkills(unittest.TestCase):
         self.assertIn("api-connector-builder", skills)
         self.assertIn("agent-self-evaluation", skills)
         self.assertIn("detail-team-process", skills)
+        self.assertIn("browser-qa", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
                      "accessibility", "agent-security-hardening",
                      "self-teacher", "api-connector-builder",
-                     "agent-self-evaluation", "detail-team-process"):
+                     "agent-self-evaluation", "detail-team-process",
+                     "browser-qa"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -6747,6 +6749,15 @@ class TestSkills(unittest.TestCase):
         self.assertEqual(dtp_body.count("\n### "), 50)
         self.assertIn("loophalt_scan", dtp_body)
         self.assertLessEqual(len(dtp_body), 16000)
+        bqa_body = skills["browser-qa"]["body"]
+        self.assertIn("ECC", bqa_body)
+        self.assertIn("serve_site", bqa_body)
+        self.assertIn("site_check", bqa_body)
+        self.assertIn("view_image", bqa_body)
+        self.assertIn("console", bqa_body)
+        self.assertIn("375px", bqa_body)
+        self.assertIn("loophalt_scan", bqa_body)
+        self.assertLessEqual(len(bqa_body), 16000)
 
     def test_shipped_api_connector_builder_is_hukix_native(self):
         # Adapted from ECC (fixes #406): the shipped skill must name
@@ -6811,6 +6822,9 @@ class TestSkills(unittest.TestCase):
                           {"name": "detail-team-process"})
         self.assertIn("### 1. Standup facilitation", out)
         self.assertIn("### 50. Team working agreements", out)
+        out = la.run_tool(ctx, "use_skill", {"name": "browser-qa"})
+        self.assertIn("serve_site", out)
+        self.assertIn("Report evidence, not vibes", out)
 
     def test_agent_self_evaluation_skill_files(self):
         # The adapted ECC agent-self-evaluation skill ships with its
