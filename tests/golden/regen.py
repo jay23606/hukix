@@ -22,8 +22,10 @@ then review the expected.json diff before committing it — the diff
 is the record of what the wire format change actually was.
 """
 
+import hashlib
 import json
 import sys
+import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -90,7 +92,39 @@ def build_goldens():
     return {"convert": convert, "stream": stream, "chat": chat}
 
 
+def build_scaffold_goldens():
+    """Scaffold every template under a fixed name and hash the files.
+
+    Returns {template: {relative_path: sha256}} for
+    scaffold_templates.json (issue #382): any template edit — a file
+    added, dropped or changed — shows up as a golden diff.
+    """
+    manifest = {}
+    with tempfile.TemporaryDirectory() as tmp:
+        ctx = la.Context(tmp, auto_yes=True,
+                         input_fn=lambda prompt="": "y",
+                         print_fn=lambda *a: None)
+        for name in sorted(la.TEMPLATES):
+            out = la.run_tool(ctx, "scaffold_project",
+                              {"template": name, "name": "Golden Site",
+                               "directory": name})
+            if "Scaffolded" not in out:
+                raise RuntimeError("scaffold %s failed: %s" % (name, out))
+            root = Path(tmp) / name
+            manifest[name] = {
+                str(page.relative_to(root)): hashlib.sha256(
+                    page.read_bytes()).hexdigest()
+                for page in sorted(root.rglob("*")) if page.is_file()}
+    return manifest
+
+
 def main():
+    scaffold = GOLDEN_DIR / "scaffold_templates.json"
+    scaffold.write_text(
+        json.dumps(build_scaffold_goldens(), indent=2, sort_keys=True,
+                   ensure_ascii=False) + "\n",
+        encoding="utf-8")
+    print("wrote %s" % scaffold)
     goldens = build_goldens()
     out = GOLDEN_DIR / "expected.json"
     out.write_text(
