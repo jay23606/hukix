@@ -2083,6 +2083,120 @@ class TestSetupManual(unittest.TestCase):
         self.assertIn("escapes the project root", out)
 
 
+
+class TestProjectDetect(unittest.TestCase):
+    """project_detect: existing-project stack detection (#94)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=lambda s: None)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _write(self, name, text):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def test_registered_read_only(self):
+        self.assertIn("project_detect", la.TOOL_FUNCS)
+        names = [s["name"] for s in la.all_tool_specs()]
+        self.assertIn("project_detect", names)
+        self.assertIn("project_detect", la.READ_ONLY_TOOLS)
+        self.assertNotIn("project_detect", la.WRITE_TOOLS)
+
+    def test_nextjs_tailwind_real_commands(self):
+        self._write("package.json", json.dumps({
+            "name": "shop",
+            "scripts": {"build": "next build", "test": "vitest",
+                        "dev": "next dev"},
+            "dependencies": {"next": "^15.1.0", "react": "^19.0.0",
+                             "tailwindcss": "^4.0.0"}}))
+        self._write("package-lock.json", "{}")
+        out = la.tool_project_detect(self.ctx)
+        self.assertIn("Detected: Next.js 15 + Tailwind CSS"
+                      " — using npm run build", out)
+        self.assertIn("test: npm run test", out)
+        self.assertIn("dev: npm run dev", out)
+        self.assertEqual(self.ctx.project_stack["packages"][0]["stack"][0],
+                         "Next.js 15")
+
+    def test_python_fastapi_pytest(self):
+        self._write("pyproject.toml",
+                    '[project]\nname = "api"\n'
+                    'dependencies = ["fastapi", "pytest"]\n')
+        out = la.tool_project_detect(self.ctx)
+        self.assertIn("Detected: FastAPI", out)
+        self.assertIn("test: python3 -m pytest", out)
+
+    def test_go_and_rust_toolchain_commands(self):
+        self._write("go.mod", "module example.com/api\n\ngo 1.22\n")
+        out = la.tool_project_detect(self.ctx)
+        self.assertIn("Detected: Go", out)
+        self.assertIn("build: go build ./...", out)
+        self.assertIn("test: go test ./...", out)
+        (self.root / "go.mod").unlink()
+        self._write("Cargo.toml", '[package]\nname = "api"\n')
+        out = la.tool_project_detect(self.ctx)
+        self.assertIn("Detected: Rust", out)
+        self.assertIn("test: cargo test", out)
+
+    def test_monorepo_subpackages(self):
+        self._write("package.json", json.dumps({
+            "name": "mono", "workspaces": ["apps/*"],
+            "scripts": {"build": "turbo build"}}))
+        self._write("pnpm-workspace.yaml", "packages:\n  - apps/*\n")
+        self._write("apps/web/package.json", json.dumps({
+            "name": "web", "scripts": {"dev": "next dev"},
+            "dependencies": {"next": "14.2.0"}}))
+        self._write("apps/api/pyproject.toml",
+                    '[project]\nname = "api"\n'
+                    'dependencies = ["django"]\n')
+        self._write("apps/api/manage.py", "")
+        detected = la.detect_project(self.root)
+        self.assertTrue(detected["monorepo"])
+        by_path = {pkg["path"]: pkg for pkg in detected["packages"]}
+        self.assertEqual(by_path["apps/web"]["stack"][0], "Next.js 14")
+        self.assertIn("Django", by_path["apps/api"]["stack"])
+        self.assertEqual(by_path["apps/api"]["commands"]["dev"],
+                         "python3 manage.py runserver")
+        out = la.tool_project_detect(self.ctx)
+        self.assertIn("monorepo, 3 packages", out)
+
+    def test_config_correction_and_validation(self):
+        self._write("package.json", json.dumps({
+            "name": "x", "scripts": {"build": "vite build"},
+            "dependencies": {"vue": "^3.0.0"}}))
+        self._write(".hukix.json", json.dumps({"project": {
+            "stack": "Vue 3 + Vite (custom)",
+            "build_command": "make release",
+            "test_command": "make check"}}))
+        out = la.tool_project_detect(self.ctx)
+        self.assertIn("Detected: Vue 3 + Vite (custom)"
+                      " — using make release", out)
+        self.assertIn("test: make check", out)
+        self.assertIn("Corrected by", out)
+        _warnings, errors = la.validate_config_data(
+            {"project": {"build_command": 3}})
+        self.assertTrue(any("project.build_command" in e for e in errors))
+
+    def test_empty_dir_is_greenfield_and_escapes_refused(self):
+        out = la.tool_project_detect(self.ctx)
+        self.assertIn("No existing project detected", out)
+        out = la.run_tool(self.ctx, "project_detect", {"path": ".."})
+        self.assertIn("escapes the project root", out)
+
+    def test_system_prompt_records_detected_stack(self):
+        self._write("go.mod", "module example.com/api\n")
+        system = la.build_system_prompt(self.ctx)
+        self.assertIn("Existing project:", system)
+        self.assertIn("Detected: Go", system)
+        self.assertIsNotNone(self.ctx.project_stack)
+
+
 class TestExplainError(unittest.TestCase):
     """explain_error (Error Teacher mode, #350): explain why an error happened."""
 

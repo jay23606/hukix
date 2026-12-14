@@ -614,6 +614,24 @@ TOOL_SPECS = [
         "required": [],
     },
     {
+        "name": "project_detect",
+        "description": ("Detect an existing project's stack from its marker files "
+                        "(package.json, pyproject.toml, go.mod, Cargo.toml, "
+                        "framework configs) instead of assuming a greenfield "
+                        "scaffold: frameworks with major versions, package "
+                        "manager, monorepo subpackages, and the project's real "
+                        "build/test/dev/lint commands. Use it before planning "
+                        "work in an existing repo so the plan extends the stack "
+                        "that is actually there. A \"project\" object in "
+                        ".hukix.json (stack/build_command/test_command/"
+                        "dev_command/lint_command) corrects the detection. "
+                        "Read-only: writes and runs nothing."),
+        "properties": {
+            "path": {"type": "string", "description": "Directory relative to the project root (default: the root)"},
+        },
+        "required": [],
+    },
+    {
         "name": "explain_error",
         "description": ("Error Teacher mode: explain, in plain words, why an error "
                         "happened. Pass the error text (a traceback, build or test "
@@ -1365,6 +1383,11 @@ class Context:
         self.conversation_checkpoints = []
         self._conversation_checkpoint_seq = 0
         self.todos = []
+        # Existing-project detection (issue #94): the detected stack
+        # dict from detect_project, recorded once per session by
+        # build_system_prompt / the project_detect tool so planning
+        # extends the real stack instead of scaffold defaults.
+        self.project_stack = None
         # Name of the session this context belongs to, when known;
         # recorded as the origin of auto-memory facts (issue #50).
         self.session_name = None
@@ -5158,6 +5181,304 @@ def _setup_installer_step(os_name, runtime, version):
         if runtime == "Rust":
             return "winget install Rustlang.Rustup"
     return None
+
+
+
+# --------------------------------------------------------------------------
+# Existing-project detection (issue #94)
+#
+# The build pipeline used to assume an empty directory and a template.
+# detect_project reads only marker files (manifests, lockfiles,
+# framework configs) and reports the stack that is actually there —
+# frameworks with major versions, the package manager, monorepo
+# subpackages, and the project's real build/test/dev/lint commands —
+# so planning extends the existing project instead of scaffolding
+# greenfield. Nothing is guessed: a command is reported only when a
+# script/target declares it or the toolchain's own convention defines
+# it (cargo test, go test ./...). A "project" object in .hukix.json
+# corrects any field the markers got wrong.
+# --------------------------------------------------------------------------
+
+_DETECT_SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv",
+                     "target", "dist", "build", ".next", "vendor"}
+_DETECT_JS_FRAMEWORKS = (
+    ("next", "Next.js"), ("@angular/core", "Angular"),
+    ("@nestjs/core", "NestJS"), ("nuxt", "Nuxt"), ("svelte", "Svelte"),
+    ("vue", "Vue"), ("react", "React"), ("express", "Express"),
+    ("fastify", "Fastify"), ("vite", "Vite"),
+)
+_DETECT_PY_FRAMEWORKS = (
+    ("django", "Django"), ("fastapi", "FastAPI"), ("flask", "Flask"),
+    ("sqlalchemy", "SQLAlchemy"), ("celery", "Celery"),
+)
+
+
+def _detect_read(directory, name, cap=65536):
+    try:
+        return (directory / name).read_text(
+            encoding="utf-8", errors="replace")[:cap]
+    except OSError:
+        return ""
+
+
+def _detect_major(version):
+    match = re.search(r"(\d+)", str(version or ""))
+    return match.group(1) if match else None
+
+
+def _detect_package(directory, rel):
+    """One package's stack from its marker files, or None."""
+    markers = []
+    stack = []
+    commands = {}
+    manager = None
+
+    def has(name):
+        return (directory / name).is_file()
+
+    if has("package.json"):
+        markers.append("package.json")
+        try:
+            pkg = json.loads(_detect_read(directory, "package.json")) or {}
+        except ValueError:
+            pkg = {}
+        deps = {}
+        for key in ("dependencies", "devDependencies"):
+            if isinstance(pkg.get(key), dict):
+                deps.update(pkg[key])
+        for dep, label in _DETECT_JS_FRAMEWORKS:
+            if dep in deps:
+                major = _detect_major(deps[dep])
+                stack.append("%s %s" % (label, major) if major else label)
+                if label in ("Next.js", "Angular", "NestJS", "Nuxt"):
+                    break
+        if "tailwindcss" in deps or any(
+                has(name) for name in ("tailwind.config.js",
+                                       "tailwind.config.ts",
+                                       "tailwind.config.mjs")):
+            stack.append("Tailwind CSS")
+        if "typescript" in deps or has("tsconfig.json"):
+            stack.append("TypeScript")
+        if not stack:
+            stack.append("Node.js")
+        declared = str(pkg.get("packageManager") or "").split("@")[0]
+        for lock, mgr in (("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"),
+                          ("bun.lockb", "bun"), ("package-lock.json", "npm")):
+            if has(lock):
+                markers.append(lock)
+                manager = manager or mgr
+        manager = declared or manager or "npm"
+        scripts = pkg.get("scripts") if isinstance(
+            pkg.get("scripts"), dict) else {}
+        for kind, names in (("build", ("build",)),
+                            ("test", ("test",)),
+                            ("dev", ("dev", "start")),
+                            ("lint", ("lint", "typecheck"))):
+            for name in names:
+                if scripts.get(name):
+                    commands[kind] = "%s run %s" % (manager, name)
+                    break
+
+    py_markers = [name for name in ("pyproject.toml", "requirements.txt",
+                                    "setup.py", "Pipfile", "manage.py")
+                  if has(name)]
+    if py_markers:
+        markers += py_markers
+        text = "".join(_detect_read(directory, name)
+                       for name in py_markers).lower()
+        found = [label for dep, label in _DETECT_PY_FRAMEWORKS
+                 if dep in text]
+        stack += found or ["Python"]
+        manager = manager or ("pipenv" if has("Pipfile") else "pip")
+        if "pytest" in text or has("pytest.ini"):
+            commands.setdefault("test", "python3 -m pytest")
+        elif (directory / "tests").is_dir():
+            commands.setdefault(
+                "test", "python3 -m unittest discover -s tests")
+        if has("manage.py"):
+            commands.setdefault(
+                "dev", "python3 manage.py runserver")
+
+    if has("go.mod"):
+        markers.append("go.mod")
+        text = _detect_read(directory, "go.mod")
+        framework = next((label for dep, label in (
+            ("gin-gonic/gin", "Gin"), ("labstack/echo", "Echo"),
+            ("gofiber/fiber", "Fiber")) if dep in text), None)
+        stack.append(framework or "Go")
+        manager = manager or "go modules"
+        commands.setdefault("build", "go build ./...")
+        commands.setdefault("test", "go test ./...")
+
+    if has("Cargo.toml"):
+        markers.append("Cargo.toml")
+        text = _detect_read(directory, "Cargo.toml")
+        framework = next((label for dep, label in (
+            ("axum", "Axum"), ("actix-web", "Actix Web"),
+            ("rocket", "Rocket"), ("tauri", "Tauri")) if dep in text), None)
+        stack.append(framework or "Rust")
+        manager = manager or "cargo"
+        commands.setdefault("build", "cargo build")
+        commands.setdefault("test", "cargo test")
+
+    if has("Gemfile"):
+        markers.append("Gemfile")
+        text = _detect_read(directory, "Gemfile").lower()
+        stack.append("Rails" if "rails" in text else "Ruby")
+        manager = manager or "bundler"
+        if "rails" in text:
+            commands.setdefault("test", "bin/rails test")
+            commands.setdefault("dev", "bin/rails server")
+
+    if has("composer.json"):
+        markers.append("composer.json")
+        text = _detect_read(directory, "composer.json").lower()
+        stack.append("Laravel" if "laravel" in text else "PHP")
+        manager = manager or "composer"
+        if has("artisan"):
+            commands.setdefault("test", "php artisan test")
+            commands.setdefault("dev", "php artisan serve")
+
+    for name, label, build, test in (
+            ("pom.xml", "Java (Maven)", "mvn package", "mvn test"),
+            ("build.gradle", "Java (Gradle)", "./gradlew build",
+             "./gradlew test"),
+            ("build.gradle.kts", "Kotlin (Gradle)", "./gradlew build",
+             "./gradlew test")):
+        if has(name):
+            markers.append(name)
+            stack.append(label)
+            commands.setdefault("build", build)
+            commands.setdefault("test", test)
+
+    if has("Makefile"):
+        text = _detect_read(directory, "Makefile")
+        targets = set(re.findall(r"^([A-Za-z][\w-]*):", text, re.MULTILINE))
+        for kind in ("build", "test", "dev", "lint"):
+            if kind in targets:
+                commands[kind] = "make %s" % kind
+        if targets & {"build", "test", "dev", "lint"}:
+            markers.append("Makefile")
+
+    if not markers:
+        return None
+    return {"path": rel, "stack": stack, "markers": markers,
+            "package_manager": manager, "commands": commands}
+
+
+def detect_project(root, override=None):
+    """Detect the stack of the project at ``root`` (issue #94).
+
+    Returns {"packages": [...], "monorepo": bool, "corrected": bool}:
+    the root package first, then monorepo subpackages (marker files
+    one or two levels down, symlinked directories never followed).
+    ``override`` is the .hukix.json "project" object; its stack /
+    build_command / test_command / dev_command / lint_command fields
+    correct the root package and set "corrected".
+    """
+    root = Path(root)
+    packages = []
+    main = _detect_package(root, ".")
+    if main:
+        packages.append(main)
+    monorepo = any((root / name).is_file() for name in (
+        "pnpm-workspace.yaml", "turbo.json", "nx.json", "lerna.json"))
+    try:
+        children = sorted(root.iterdir())
+    except OSError:
+        children = []
+    for child in children:
+        if (not child.is_dir() or child.is_symlink()
+                or child.name in _DETECT_SKIP_DIRS
+                or child.name.startswith(".")):
+            continue
+        found = _detect_package(child, child.name)
+        if found:
+            packages.append(found)
+            continue
+        try:
+            grandchildren = sorted(child.iterdir())
+        except OSError:
+            continue
+        for grand in grandchildren:
+            if (not grand.is_dir() or grand.is_symlink()
+                    or grand.name in _DETECT_SKIP_DIRS
+                    or grand.name.startswith(".")):
+                continue
+            found = _detect_package(
+                grand, "%s/%s" % (child.name, grand.name))
+            if found:
+                packages.append(found)
+    if len(packages) > 1:
+        monorepo = True
+    corrected = False
+    if override and isinstance(override, dict):
+        if not packages:
+            packages.append({"path": ".", "stack": [], "markers": [],
+                             "package_manager": None, "commands": {}})
+        main = packages[0]
+        if isinstance(override.get("stack"), str) \
+                and override["stack"].strip():
+            main["stack"] = [override["stack"].strip()]
+            corrected = True
+        for kind in ("build", "test", "dev", "lint"):
+            value = override.get(kind + "_command")
+            if isinstance(value, str) and value.strip():
+                main["commands"][kind] = value.strip()
+                corrected = True
+    return {"packages": packages, "monorepo": monorepo,
+            "corrected": corrected}
+
+
+def format_project_detection(detected):
+    """The one-line summary plus per-package detail (issue #94)."""
+    packages = detected.get("packages") or []
+    if not packages:
+        return ("No existing project detected: no marker files "
+                "(package.json, pyproject.toml, go.mod, Cargo.toml, ...) "
+                "in this directory — treat it as greenfield.")
+    main = packages[0]
+    headline = "Detected: %s" % (" + ".join(main["stack"])
+                                 or "existing project")
+    if main["commands"].get("build"):
+        headline += " — using %s" % main["commands"]["build"]
+    if detected.get("monorepo"):
+        headline += " (monorepo, %d packages)" % len(packages)
+    lines = [headline]
+    for pkg in packages:
+        lines.append("")
+        lines.append("%s: %s" % (
+            pkg["path"], " + ".join(pkg["stack"]) or "unknown stack"))
+        if pkg["markers"]:
+            lines.append("  markers: %s" % ", ".join(pkg["markers"]))
+        if pkg["package_manager"]:
+            lines.append("  package manager: %s" % pkg["package_manager"])
+        for kind in ("build", "test", "dev", "lint"):
+            if pkg["commands"].get(kind):
+                lines.append("  %s: %s" % (kind, pkg["commands"][kind]))
+    if detected.get("corrected"):
+        lines.append("")
+        lines.append("Corrected by the \"project\" object in .hukix.json.")
+    lines.append("")
+    lines.append("Extend this stack; do not scaffold a new template "
+                 "over it. Run the commands above, not template defaults.")
+    return "\n".join(lines)
+
+
+def tool_project_detect(ctx, path="."):
+    """Detect the existing project's stack and real commands (#94)."""
+    root = _resolve(ctx, path)
+    if not root.is_dir():
+        raise ToolError("project_detect needs a directory: %s" % path)
+    override = None
+    if getattr(ctx, "trusted", True):
+        try:
+            override = (load_config(ctx.root) or {}).get("project")
+        except ToolError:
+            override = None
+    detected = detect_project(root, override=override)
+    ctx.project_stack = detected
+    return format_project_detection(detected)
 
 
 def tool_setup_manual(ctx, path=".", os_name=None):
@@ -11709,6 +12030,7 @@ TOOL_FUNCS = {
     "repo_style": tool_repo_style,
     "dream": tool_dream,
     "setup_manual": tool_setup_manual,
+    "project_detect": tool_project_detect,
     "explain_error": tool_explain_error,
     "grep": tool_grep,
     "search_code": tool_search_code,
@@ -11757,7 +12079,7 @@ WRITE_TOOLS = {"write_file", "edit_file", "delete_file", "move_file", "remember"
 READ_ONLY_TOOLS = frozenset({
     "read_file", "read_many_files", "view_image", "read_pdf", "list_files",
     "repo_digest", "repo_diagram", "ownership_map", "dream",
-    "setup_manual", "explain_error", "grep",
+    "setup_manual", "project_detect", "explain_error", "grep",
     "search_code", "lsp", "task_output", "read_url", "web_search", "site_info",
     "site_check", "loophalt_scan", "use_skill", "list_automations", "cost_lens",
     "git_info",
@@ -16996,7 +17318,7 @@ CONFIG_KEYS = {"provider", "model", "small_model", "max_steps", "shell_timeout",
                "max_tool_output_chars", "shell_env_allowlist", "no_network",
                "max_budget_usd", "session_token_budget",
                "token_budget_warn_threshold", "fallback_models", "pricing",
-               "text_tool_calls", "max_sub_agent_depth"}
+               "text_tool_calls", "max_sub_agent_depth", "project"}
 
 MEMORY_FILES = ("HUKIX.md", "AGENTS.md", "CLAUDE.md")
 
@@ -21353,6 +21675,27 @@ def validate_config_data(data, path=".hukix.json"):
                             or rate < 0):
                         error("pricing.%s.%s" % (key, rate_key),
                               "a non-negative number", rate)
+    if "project" in data:
+        # Issue #94: corrections to existing-project detection.
+        value = data["project"]
+        if not isinstance(value, dict):
+            error("project",
+                  "an object with stack/build_command/test_command/"
+                  "dev_command/lint_command string fields", value)
+        else:
+            for key in ("stack", "build_command", "test_command",
+                        "dev_command", "lint_command"):
+                if key in value and (not isinstance(value[key], str)
+                                     or not value[key].strip()):
+                    error("project." + key, "a non-empty string",
+                          value[key])
+            unknown_project = sorted(
+                set(value) - {"stack", "build_command", "test_command",
+                              "dev_command", "lint_command"})
+            if unknown_project:
+                warnings.append(
+                    "%s: unknown project key(s): %s"
+                    % (path, ", ".join(unknown_project)))
     if "text_tool_calls" in data and not isinstance(
             data["text_tool_calls"], bool):
         error("text_tool_calls", "a boolean", data["text_tool_calls"])
@@ -22391,6 +22734,22 @@ def build_system_prompt(ctx):
     sys_style = tool_repo_style(ctx)
     if sys_style:
         system += "\n\nRepo style conventions:\n%s" % sys_style
+    # Existing-project mode (issue #94): record the detected stack in
+    # session state and tell the model once, up front, so planning
+    # extends the real stack and runs its real commands instead of
+    # assuming a greenfield template. Marker files only — the
+    # .hukix.json correction applies only in a trusted folder.
+    try:
+        override = None
+        if trusted:
+            override = (load_config(ctx.root) or {}).get("project")
+        detected = detect_project(ctx.root, override=override)
+    except Exception:
+        detected = None
+    if detected and detected.get("packages"):
+        ctx.project_stack = detected
+        system += ("\n\nExisting project:\n%s"
+                   % format_project_detection(detected))
     system += skills_catalogue(getattr(ctx, "skills", {}) or {})
     system += agents_catalogue(getattr(ctx, "agents", {}) or {})
     append = getattr(ctx, "append_system_prompt", None)
