@@ -3527,6 +3527,329 @@ class TestConfigHierarchy(unittest.TestCase):
         self.assertIn("config validate", by_name["Config"]["fix"])
 
 
+class TestConfigLoadingEdgeCases(unittest.TestCase):
+    """Config loading edge cases (issue #357): malformed files,
+    non-object top levels, bool/int confusion, boundary values,
+    unknown keys and merge details not covered by
+    TestConfigHierarchy / the doctor tests."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="hukix-config-edge-")
+        self.root = Path(self.tmp)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self._home_patch = patch.dict(os.environ, {"HOME": str(self.home)})
+        self._home_patch.start()
+
+    def tearDown(self):
+        self._home_patch.stop()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _write_raw(self, text, name=".hukix.json"):
+        p = self.root / name
+        if isinstance(text, bytes):
+            p.write_bytes(text)
+        else:
+            p.write_text(text, encoding="utf-8")
+        return p
+
+    def _errors(self, data):
+        _warnings, errors = la.validate_config_data(data, "cfg.json")
+        return errors
+
+    # -- file-level shapes -------------------------------------------
+
+    def test_non_object_top_level_is_a_clean_error(self):
+        for raw, kind in (("[1, 2]", "array"), ('"hi"', "string 'hi'"),
+                          ("42", "integer 42"), ("3.5", "number 3.5"),
+                          ("null", "null"), ("true", "boolean True")):
+            with self.subTest(raw=raw):
+                p = self._write_raw(raw)
+                _path, data, warnings, errors = la._read_config_path(p)
+                self.assertEqual(data, {})
+                self.assertEqual(warnings, [])
+                self.assertEqual(len(errors), 1)
+                self.assertIn(str(p), errors[0])
+                self.assertIn("expected a JSON object at the top level, "
+                              "got " + kind, errors[0])
+                with self.assertRaisesRegex(la.ToolError, "top level"):
+                    la.load_config(self.tmp)
+
+    def test_empty_and_whitespace_only_files_are_errors(self):
+        for raw in ("", "  \n\t  "):
+            with self.subTest(raw=raw):
+                p = self._write_raw(raw)
+                _path, data, _warnings, errors = la._read_config_path(p)
+                self.assertEqual(data, {})
+                self.assertEqual(len(errors), 1)
+                self.assertIn(str(p), errors[0])
+                self.assertIn("expected valid JSON", errors[0])
+
+    def test_trailing_data_after_object_is_an_error(self):
+        p = self._write_raw('{"provider": "ollama"} extra')
+        _path, data, _warnings, errors = la._read_config_path(p)
+        self.assertEqual(data, {})
+        self.assertIn("expected valid JSON", errors[0])
+        self.assertIn(str(p), errors[0])
+
+    def test_bom_crlf_and_surrounding_whitespace_load(self):
+        # A config saved by a Windows editor (UTF-8 BOM, CRLF) is the
+        # same config, not a parse error.
+        p = self._write_raw(b'\xef\xbb\xbf{\r\n  "provider": "ollama"\r\n}\r\n')
+        _path, data, warnings, errors = la._read_config_path(p)
+        self.assertEqual(errors, [])
+        self.assertEqual(warnings, [])
+        self.assertEqual(data, {"provider": "ollama"})
+        self._write_raw('  \n {"provider": "ollama"} \n ')
+        self.assertEqual(la.load_config(self.tmp)["provider"], "ollama")
+
+    def test_invalid_utf8_is_a_clean_error_not_a_crash(self):
+        # Regression: UnicodeDecodeError used to escape
+        # _read_config_path and crash load_config with a traceback
+        # instead of the usual error naming the file.
+        p = self._write_raw(b'{"provider": "\xff"}')
+        _path, data, _warnings, errors = la._read_config_path(p)
+        self.assertEqual(data, {})
+        self.assertEqual(len(errors), 1)
+        self.assertIn(str(p), errors[0])
+        self.assertIn("expected a readable JSON object", errors[0])
+        with self.assertRaisesRegex(la.ToolError, r"\.hukix\.json"):
+            la.load_config(self.tmp)
+
+    def test_nan_and_infinity_are_not_valid_json(self):
+        # Python's json accepts these by default; a NaN budget would
+        # silently disable every comparison against it.
+        for raw in ('{"max_budget_usd": NaN}',
+                    '{"max_budget_usd": Infinity}',
+                    '{"max_budget_usd": -Infinity}'):
+            with self.subTest(raw=raw):
+                p = self._write_raw(raw)
+                _path, data, _warnings, errors = la._read_config_path(p)
+                self.assertEqual(data, {})
+                self.assertEqual(len(errors), 1)
+                self.assertIn("expected valid JSON", errors[0])
+                self.assertIn(str(p), errors[0])
+
+    def test_missing_file_contributes_nothing(self):
+        p = self.root / "does-not-exist.json"
+        path, data, warnings, errors = la._read_config_path(p)
+        self.assertEqual(path, p)
+        self.assertEqual((data, warnings, errors), ({}, [], []))
+
+    def test_unreadable_file_is_a_clean_error(self):
+        p = self._write_raw('{"provider": "ollama"}')
+        with patch.object(Path, "read_text",
+                          side_effect=OSError("permission denied")):
+            _path, data, _warnings, errors = la._read_config_path(p)
+        self.assertEqual(data, {})
+        self.assertEqual(len(errors), 1)
+        self.assertIn(str(p), errors[0])
+        self.assertIn("expected a readable JSON object", errors[0])
+        self.assertIn("permission denied", errors[0])
+
+    def test_duplicate_keys_last_one_wins(self):
+        self._write_raw('{"model": "first", "model": "second"}')
+        self.assertEqual(la.load_config(self.tmp)["model"], "second")
+
+    def test_empty_object_and_unknown_only_config_load_empty(self):
+        self._write_raw("{}")
+        self.assertEqual(la.load_config(self.tmp), {})
+        self._write_raw('{"bogus": 1}')
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(la.load_config(self.tmp), {})
+        self.assertIn("unknown config key(s): bogus", err.getvalue())
+
+    # -- validation edge cases ---------------------------------------
+
+    def test_unknown_keys_warn_sorted_but_do_not_error(self):
+        warnings, errors = la.validate_config_data(
+            {"zeta": 1, "alpha": 2, "provider": "ollama"}, "cfg.json")
+        self.assertEqual(errors, [])
+        self.assertEqual(
+            warnings, ["cfg.json: unknown config key(s): alpha, zeta"])
+
+    def test_bool_is_not_an_int_and_int_is_not_a_bool(self):
+        # bool is a subclass of int in Python, so True would pass a
+        # plain isinstance(value, int) check for a positive integer.
+        for key in ("max_steps", "shell_timeout", "max_tool_output_chars",
+                    "shell_session_idle_timeout", "session_token_budget",
+                    "max_budget_usd", "token_budget_warn_threshold",
+                    "max_sub_agent_depth"):
+            with self.subTest(key=key):
+                errors = self._errors({key: True})
+                self.assertEqual(len(errors), 1)
+                self.assertIn(key + ": expected", errors[0])
+                self.assertIn("got boolean True", errors[0])
+        for key in ("auto_yes", "require_prior_read", "no_network",
+                    "text_tool_calls"):
+            for value in (1, 0, "true"):
+                with self.subTest(key=key, value=value):
+                    errors = self._errors({key: value})
+                    self.assertEqual(len(errors), 1)
+                    self.assertIn(key + ": expected a boolean", errors[0])
+            with self.subTest(key=key, value=True):
+                self.assertEqual(self._errors({key: True}), [])
+        errors = self._errors(
+            {"pricing": {"ollama/m": {"input": True, "output": 1}}})
+        self.assertEqual(len(errors), 1)
+        self.assertIn("pricing.ollama/m.input", errors[0])
+
+    def test_numeric_boundaries(self):
+        valid = [
+            {"max_steps": 1},
+            {"max_budget_usd": 0.01},
+            {"token_budget_warn_threshold": 0.001},
+            {"token_budget_warn_threshold": 0.999},
+            {"max_sub_agent_depth": 0},
+            {"max_sub_agent_depth": la.MAX_SUB_AGENT_DEPTH_LIMIT},
+            {"pricing": {"ollama/m": {"input": 0, "output": 0}}},
+        ]
+        for data in valid:
+            with self.subTest(data=data):
+                self.assertEqual(self._errors(data), [])
+        invalid = [
+            {"max_steps": 0},
+            {"max_steps": 1.0},  # a float, even an integral one
+            {"shell_session_idle_timeout": 0},
+            {"max_budget_usd": 0},
+            {"max_budget_usd": -1},
+            {"token_budget_warn_threshold": 0},
+            {"token_budget_warn_threshold": 1},
+            {"max_sub_agent_depth": -1},
+            {"max_sub_agent_depth": la.MAX_SUB_AGENT_DEPTH_LIMIT + 1},
+            {"pricing": {"ollama/m": {"input": -1, "output": 1}}},
+        ]
+        for data in invalid:
+            with self.subTest(data=data):
+                self.assertEqual(len(self._errors(data)), 1)
+
+    def test_wrong_types_for_known_keys(self):
+        cases = [
+            ({"provider": None}, "provider: expected one of"),
+            ({"provider": 123}, "provider: expected one of"),
+            ({"provider": " ollama"}, "provider: expected one of"),
+            ({"model": "   "}, "model: expected a non-empty string"),
+            ({"model": None}, "model: expected a non-empty string"),
+            ({"allow_shell": "git"},
+             "allow_shell: expected an array of non-empty strings"),
+            ({"allow_shell": ["git", ""]},
+             "allow_shell: expected an array of non-empty strings"),
+            ({"allow_shell": ["git", 1]},
+             "allow_shell: expected an array of non-empty strings"),
+            ({"shell_env_allowlist": "PATH"},
+             "shell_env_allowlist: expected an array of environment "
+             "variable names"),
+            ({"shell_env_allowlist": ["1BAD"]},
+             "shell_env_allowlist: expected an array of environment "
+             "variable names"),
+            ({"shell_env_allowlist": ["has-dash"]},
+             "shell_env_allowlist: expected an array of environment "
+             "variable names"),
+            ({"fallback_models": "ollama:model"},
+             "fallback_models: expected an array of non-empty strings"),
+            ({"fallback_models": ["bogus:model"]},
+             "fallback_models: expected entries like"),
+            ({"fallback_models": [":model"]},
+             "fallback_models: expected entries like"),
+            ({"hooks": "echo hi"},
+             "hooks: expected an object mapping hook names"),
+            ({"hooks": {"after_write": ""}},
+             "hooks.after_write: expected a non-empty command string"),
+            ({"hooks": {"after_write": 123}},
+             "hooks.after_write: expected a non-empty command string"),
+            ({"pricing": "cheap"},
+             "pricing: expected an object mapping"),
+            ({"pricing": {"ollama/m": {"output": 1}}},
+             "pricing.ollama/m.input: expected a non-negative number"),
+            ({"mcp_servers": []},
+             "mcp_servers: expected an object mapping server names"),
+            ({"mcp_servers": {"docs": "npx"}},
+             "mcp_servers.docs: expected an object with command or url"),
+        ]
+        for data, message in cases:
+            with self.subTest(data=data):
+                errors = self._errors(data)
+                self.assertTrue(
+                    any(message in e for e in errors),
+                    "expected %r in errors %r" % (message, errors))
+        # The empty forms of the list keys are valid.
+        self.assertEqual(self._errors({"allow_shell": [],
+                                       "shell_env_allowlist": [],
+                                       "fallback_models": []}), [])
+
+    def test_provider_name_is_case_insensitive(self):
+        self.assertEqual(self._errors({"provider": "OLLAMA"}), [])
+        self.assertEqual(self._errors({"fallback_models": ["Ollama:m"]}),
+                         [])
+
+    def test_nested_unknown_names_warn_not_error(self):
+        warnings, errors = la.validate_config_data(
+            {"hooks": {"bogus_hook": "echo hi"},
+             "pricing": {"bogus/model": {"input": 1, "output": 2,
+                                         "weird": 3}}},
+            "cfg.json")
+        self.assertEqual(errors, [])
+        self.assertTrue(any("hooks.bogus_hook: unknown hook name" in w
+                            for w in warnings), warnings)
+        self.assertTrue(any("pricing.bogus/model: unknown provider" in w
+                            for w in warnings), warnings)
+        self.assertTrue(any("pricing.bogus/model: unknown rate(s): weird"
+                            in w for w in warnings), warnings)
+
+    def test_all_errors_are_reported_not_just_the_first(self):
+        warnings, errors = la.validate_config_data(
+            {"bogus": 1, "provider": "nope", "max_steps": "many",
+             "auto_yes": "yes"}, "cfg.json")
+        self.assertEqual(len(warnings), 1)
+        self.assertEqual(len(errors), 3)
+        for key in ("provider", "max_steps", "auto_yes"):
+            self.assertTrue(any(e.startswith("cfg.json: " + key + ":")
+                                for e in errors), errors)
+
+    def test_errors_from_every_layer_are_reported_together(self):
+        user = self.home / ".hukix" / "config.json"
+        user.parent.mkdir(parents=True)
+        user.write_text('{"provider": "nope"}', encoding="utf-8")
+        self._write_raw('{"max_steps": "many"}')
+        with self.assertRaises(la.ToolError) as caught:
+            la.load_config(self.tmp)
+        message = str(caught.exception)
+        self.assertIn("config.json", message)
+        self.assertIn(".hukix.json", message)
+        self.assertIn("provider: expected one of", message)
+        self.assertIn("max_steps: expected a positive integer", message)
+
+    # -- merge details ------------------------------------------------
+
+    def test_merge_drops_unknown_keys_and_resets_scalar_source(self):
+        config, sources = la._merge_config_layers([
+            ("user", {"model": "user-model", "bogus": 1}),
+            ("project", {}),
+            ("project-local", {"model": "local-model"}),
+        ])
+        self.assertEqual(config, {"model": "local-model"})
+        self.assertEqual(sources, {"model": "project-local"})
+
+    def test_merge_empty_list_layer_still_counts_as_a_source(self):
+        config, sources = la._merge_config_layers([
+            ("user", {"allow_shell": ["git"]}),
+            ("project", {"allow_shell": []}),
+        ])
+        self.assertEqual(config["allow_shell"], ["git"])
+        self.assertEqual(sources["allow_shell"], "user, project")
+
+    def test_merge_dicts_is_shallow_not_deep(self):
+        # A later layer's entry for a key replaces the earlier entry
+        # wholesale; nested dicts are not merged into each other.
+        config, sources = la._merge_config_layers([
+            ("user", {"pricing": {"ollama/m": {"input": 1, "output": 2}}}),
+            ("project", {"pricing": {"ollama/m": {"input": 3}}}),
+        ])
+        self.assertEqual(config["pricing"], {"ollama/m": {"input": 3}})
+        self.assertEqual(sources["pricing"], "user, project")
+
+
 class TestListFiles(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
