@@ -20602,12 +20602,26 @@ def _read_config_path(path):
     p = Path(path)
     if not p.is_file():
         return p, {}, [], []
+
+    def _reject_constant(name):
+        # json.loads accepts NaN/Infinity/-Infinity by default, but
+        # they are not valid JSON and a NaN budget/threshold would
+        # silently disable every comparison against it.
+        raise ValueError("invalid JSON constant %s" % name)
+
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
+        # utf-8-sig also tolerates a BOM (e.g. a config saved by a
+        # Windows editor); plain UTF-8 decodes identically.
+        data = json.loads(p.read_text(encoding="utf-8-sig"),
+                          parse_constant=_reject_constant)
     except json.JSONDecodeError as e:
         return p, {}, [], ["%s: expected valid JSON: %s" % (p, e)]
-    except OSError as e:
+    except (OSError, UnicodeDecodeError) as e:
+        # UnicodeDecodeError is a ValueError, so this must come
+        # before the plain-ValueError clause below.
         return p, {}, [], ["%s: expected a readable JSON object: %s" % (p, e)]
+    except ValueError as e:
+        return p, {}, [], ["%s: expected valid JSON: %s" % (p, e)]
     warnings, errors = validate_config_data(data, p)
     return p, data if isinstance(data, dict) else {}, warnings, errors
 
