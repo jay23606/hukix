@@ -425,16 +425,23 @@ TOOL_SPECS = [
     },
     {
         "name": "remember",
-        "description": ("Save one distilled project fact to the auto-memory store "
-                        "(.hukix/memory.md, plain Markdown the user can read, edit "
-                        "or delete) so later sessions load it into context. Use it "
+        "description": ("Save one distilled fact to the auto-memory store "
+                        "(plain Markdown the user can read, edit or delete) so "
+                        "later sessions load it into context. scope 'project' "
+                        "(default) writes .hukix/memory.md in the project root, "
                         "for durable project knowledge ('tests need env var X', "
-                        "'deploys go through script Y'), one fact per call. Never "
-                        "save secrets: facts that look like credentials are refused. "
-                        "/memory lists stored facts and their origin."),
+                        "'deploys go through script Y'). scope 'user' writes "
+                        "~/.hukix/memory.md, for facts about the user that hold "
+                        "in every project ('prefers tabs', 'answers in short "
+                        "messages'), and loads in every session everywhere. One "
+                        "fact per call. Never save secrets: facts that look like "
+                        "credentials are refused. /memory lists stored facts "
+                        "from both scopes and their origin."),
         "properties": {
             "fact": {"type": "string", "description": "One distilled fact, in plain words"},
             "source": {"type": "string", "description": "Where the fact came from (default: the current session)"},
+            "scope": {"type": "string", "enum": ["project", "user"],
+                      "description": "'project' (default) or 'user' (every project)"},
         },
         "required": ["fact"],
     },
@@ -3542,8 +3549,13 @@ def tool_move_file(ctx, src, dst):
 #   - tests need the FOO env var (source: session last, 2026-12-09)
 #
 # load_memory_files loads that file last (after the hierarchical memory
-# files), so a later session starts with the facts in context. The
-# store is plain Markdown: the user can read it, edit a fact, or delete
+# files), so a later session starts with the facts in context. A fact
+# saved with scope="user" (issue #356) goes to ~/.hukix/memory.md
+# instead and loads in every project, right after the user-level
+# memory file: preferences about the user are not project knowledge,
+# and re-teaching them per repo is exactly what persistent memory is
+# for.
+# The store is plain Markdown: the user can read it, edit a fact, or delete
 # a line, and the next session simply recalls what remains. /memory
 # lists the facts with their origin. Secrets are never stored: a
 # denylist plus the secret redactor (#89) run on save, and a fact that
@@ -3564,6 +3576,18 @@ _AUTO_MEMORY_DENY_RE = re.compile(
 
 def _auto_memory_file(root):
     return Path(root) / AUTO_MEMORY_REL
+
+
+def _user_auto_memory_file():
+    """The user-scope auto-memory store: ~/.hukix/memory.md (#356)."""
+    return Path.home() / ".hukix" / "memory.md"
+
+
+def _auto_memory_path(root, scope):
+    """(path, display label) for one auto-memory scope."""
+    if scope == "user":
+        return _user_auto_memory_file(), "~/.hukix/memory.md"
+    return _auto_memory_file(root), str(AUTO_MEMORY_REL)
 
 
 def parse_auto_memory(text):
@@ -3588,34 +3612,56 @@ def parse_auto_memory(text):
     return facts
 
 
-def load_auto_memory(root):
-    """Stored auto-memory facts for a project ([] when there are none)."""
+def load_auto_memory(root, scope="project"):
+    """Stored auto-memory facts for one scope ([] when there are none)."""
+    path, _label = _auto_memory_path(root, scope)
     try:
-        text = _auto_memory_file(root).read_text(
-            encoding="utf-8", errors="replace")
+        text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return []
     return parse_auto_memory(text)
 
 
 def format_auto_memory(root):
-    """The /memory listing: every stored fact and where it came from."""
-    facts = load_auto_memory(root)
-    if not facts:
-        return ("No auto-memory facts yet (%s). The agent saves one with "
-                "the remember tool." % AUTO_MEMORY_REL)
-    lines = ["Auto-memory (%s) — edit or delete lines there to change "
-             "what is recalled:" % AUTO_MEMORY_REL]
-    for entry in facts:
-        origin = ", ".join(part for part in
-                           (entry["source"], entry["date"]) if part)
-        lines.append("- %s%s" % (entry["fact"],
-                                 " (source: %s)" % origin if origin else ""))
-    return "\n".join(lines)
+    """The /memory listing: every stored fact and where it came from.
+
+    Both scopes are listed (issue #356): project facts from
+    .hukix/memory.md, then user facts from ~/.hukix/memory.md, each
+    under its own heading so the user edits the right file.
+    """
+    sections = []
+    for scope in ("project", "user"):
+        facts = load_auto_memory(root, scope=scope)
+        if not facts:
+            continue
+        _path, label = _auto_memory_path(root, scope)
+        lines = ["Auto-memory, %s scope (%s) — edit or delete lines "
+                 "there to change what is recalled:" % (scope, label)]
+        for entry in facts:
+            origin = ", ".join(part for part in
+                               (entry["source"], entry["date"]) if part)
+            lines.append("- %s%s" % (
+                entry["fact"],
+                " (source: %s)" % origin if origin else ""))
+        sections.append("\n".join(lines))
+    if not sections:
+        return ("No auto-memory facts yet (%s, ~/.hukix/memory.md). "
+                "The agent saves one with the remember tool."
+                % AUTO_MEMORY_REL)
+    return "\n\n".join(sections)
 
 
-def tool_remember(ctx, fact, source=None):
-    """Save one distilled fact to .hukix/memory.md (issue #50)."""
+def tool_remember(ctx, fact, source=None, scope="project"):
+    """Save one distilled fact to auto-memory (issues #50, #356).
+
+    scope="project" (default) writes .hukix/memory.md in the project
+    root; scope="user" writes ~/.hukix/memory.md, which every later
+    session in every project loads.
+    """
+    scope = str(scope or "project").strip().lower()
+    if scope not in ("project", "user"):
+        raise ToolError("remember scope must be 'project' or 'user', "
+                        "not %r" % scope)
     if not isinstance(fact, str) or not fact.strip():
         raise ToolError("remember needs a non-empty fact")
     fact = " ".join(fact.split())
@@ -3636,15 +3682,15 @@ def tool_remember(ctx, fact, source=None):
         else "current session")
     if _redact_secrets(origin) != origin:
         origin = "current session"
-    path = _auto_memory_file(ctx.root)
-    existing = load_auto_memory(ctx.root)
+    path, label = _auto_memory_path(ctx.root, scope)
+    existing = load_auto_memory(ctx.root, scope=scope)
     for entry in existing:
         if entry["fact"].lower() == fact.lower():
             return "already remembered: %s" % fact
     if len(existing) >= AUTO_MEMORY_MAX_FACTS:
         raise ToolError("auto-memory is full (%d facts in %s) — delete "
                         "stale lines there first"
-                        % (len(existing), AUTO_MEMORY_REL))
+                        % (len(existing), label))
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -3661,7 +3707,7 @@ def tool_remember(ctx, fact, source=None):
     ctx.checkpoint(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     _atomic_write_text(path, text)
-    return "remembered in %s: %s" % (AUTO_MEMORY_REL, fact)
+    return "remembered in %s: %s" % (label, fact)
 
 
 # --------------------------------------------------------------------------
@@ -11997,7 +12043,10 @@ def _dry_run_preview(ctx, name, args):
                 % (src, dst))
     if name == "remember":
         fact = _redact_secrets(str(args.get("fact", "")))[:200]
-        return ("dry-run: would remember %r — nothing saved" % fact)
+        scope = str(args.get("scope") or "project").strip().lower()
+        where = "~/.hukix/memory.md" if scope == "user" else ".hukix/memory.md"
+        return ("dry-run: would remember %r in %s — nothing saved"
+                % (fact, where))
     if name == "decision_log":
         if str(args.get("action") or "list").strip().lower() == "record":
             title = _redact_secrets(str(args.get("title", "")))[:200]
@@ -17008,6 +17057,12 @@ def load_memory_files(root, include_project=True):
     user_file = _memory_file_in(Path.home() / USER_MEMORY_DIR)
     if user_file is not None:
         _add(user_file, "~/%s/%s" % (USER_MEMORY_DIR, user_file.name))
+    # User-scope auto-memory (issue #356): facts the agent distilled
+    # about the user, loaded in every project — and even for an
+    # untrusted folder, because the file is the user's own, not
+    # project-supplied text. _add dedupes by resolved path, so a
+    # project rooted at the home directory loads it once.
+    _add(_user_auto_memory_file(), "~/.hukix/memory.md")
     if not include_project:
         if found:
             debug_log("memory", "loaded: " + ", ".join(

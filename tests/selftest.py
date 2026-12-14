@@ -17035,6 +17035,81 @@ class TestAutoMemory(unittest.TestCase):
         self.assertIn("plan mode", result)
         self.assertEqual(la.load_auto_memory(self.root), [])
 
+    def test_user_scope_fact_recalls_in_every_project(self):
+        # Issue #356: a user-scope fact lives in ~/.hukix/memory.md
+        # and loads in a different project, not just this one.
+        with tempfile.TemporaryDirectory() as home, \
+                tempfile.TemporaryDirectory() as other:
+            with patch.dict(os.environ, {"HOME": home}):
+                result = la.tool_remember(
+                    self.ctx, "prefers short status updates",
+                    scope="user")
+                self.assertIn("~/.hukix/memory.md", result)
+                store = Path(home) / ".hukix" / "memory.md"
+                self.assertIn("prefers short status updates",
+                              store.read_text(encoding="utf-8"))
+                # Not written into either project.
+                self.assertFalse(
+                    (self.root / ".hukix" / "memory.md").exists())
+                self.assertEqual(la.load_auto_memory(self.root), [])
+                self.assertEqual(
+                    [f["fact"] for f in
+                     la.load_auto_memory(self.root, scope="user")],
+                    ["prefers short status updates"])
+                # A fresh session in another project recalls it.
+                name, mem_text = la.load_memory(Path(other))
+                self.assertIn("~/.hukix/memory.md", name)
+                self.assertIn("prefers short status updates", mem_text)
+                system = la.build_system_prompt(la.Context(Path(other)))
+                self.assertIn("prefers short status updates", system)
+                # The user's own file still loads for an untrusted
+                # folder (it is not project-supplied text).
+                _name, mem_text = la.load_memory(
+                    Path(other), include_project=False)
+                self.assertIn("prefers short status updates", mem_text)
+
+    def test_user_scope_validation_dedupe_and_listing(self):
+        with tempfile.TemporaryDirectory() as home:
+            with patch.dict(os.environ, {"HOME": home}):
+                with self.assertRaises(la.ToolError):
+                    la.tool_remember(self.ctx, "a fact", scope="global")
+                with self.assertRaises(la.ToolError):
+                    la.tool_remember(self.ctx, "password is hunter2x",
+                                     scope="user")
+                self.assertFalse(
+                    (Path(home) / ".hukix" / "memory.md").exists())
+                la.tool_remember(self.ctx, "answers in Roman Urdu",
+                                 scope="user")
+                again = la.tool_remember(self.ctx, "Answers in Roman Urdu",
+                                         scope="user")
+                self.assertIn("already remembered", again)
+                # The same words at project scope are a separate fact.
+                la.tool_remember(self.ctx, "answers in Roman Urdu")
+                listing = la.format_auto_memory(self.root)
+                self.assertIn("project scope (.hukix/memory.md)", listing)
+                self.assertIn("user scope (~/.hukix/memory.md)", listing)
+                self.assertEqual(listing.count("answers in Roman Urdu"), 2)
+                # Deleting the user-scope line stops cross-project recall.
+                (Path(home) / ".hukix" / "memory.md").write_text(
+                    "# Auto-memory\n", encoding="utf-8")
+                self.assertEqual(
+                    la.load_auto_memory(self.root, scope="user"), [])
+                self.assertNotIn("user scope",
+                                 la.format_auto_memory(self.root))
+
+    def test_remember_tool_spec_and_dry_run_name_the_scope(self):
+        spec = [s for s in la.TOOL_SPECS if s["name"] == "remember"][0]
+        self.assertEqual(spec["properties"]["scope"]["enum"],
+                         ["project", "user"])
+        self.ctx.dry_run = True
+        out = la.run_tool(self.ctx, "remember",
+                          {"fact": "likes tabs", "scope": "user"})
+        self.assertIn("~/.hukix/memory.md", out)
+        self.assertIn("nothing saved", out)
+        out = la.run_tool(self.ctx, "remember", {"fact": "likes tabs"})
+        self.assertIn(".hukix/memory.md", out)
+        self.assertNotIn("~/.hukix", out)
+
 class TestIntentDrift(unittest.TestCase):
     """Intent drift alarm (issue #346): INTENT.md rules warn, not block."""
 
