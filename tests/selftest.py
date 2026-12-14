@@ -6381,6 +6381,125 @@ class TestReview(unittest.TestCase):
             self.assertTrue(la.handle_repl_command("/help", session))
         self.assertIn("/friendly-review [base]", buf.getvalue())
 
+    def _chat_stub(self, seen, reply="VERDICT: looks good to me: tiny change."):
+        class Stub:
+            name = "stub"
+            model = "m"
+
+            def chat(self, system, messages):
+                seen["calls"] = seen.get("calls", 0) + 1
+                seen["system"] = system
+                seen["prompt"] = messages[-1]["content"]
+                return {"text": reply, "tool_calls": [],
+                        "usage": {"input": 0, "output": 0}}
+
+        return Stub()
+
+    def test_friendly_review_prompts_and_returns_text(self):
+        # Issue #418: /friendly-review reviews the local diff kindly,
+        # in one direct chat (no tools, no edits, no checkpoint).
+        seen = {}
+        ctx = la.Context(self.tmp, print_fn=lambda s: None)
+        out = la.run_friendly_review(self._chat_stub(seen), ctx)
+        self.assertEqual(out, "VERDICT: looks good to me: tiny change.")
+        self.assertEqual(seen["calls"], 1)
+        self.assertIs(seen["system"], la.FRIENDLY_REVIEW_SYSTEM)
+        self.assertIn("friendly review", seen["system"].lower())
+        self.assertIn("Give a friendly review of this local change.",
+                      seen["prompt"])
+        self.assertIn("Changed files: app.py", seen["prompt"])
+        self.assertIn("+x = 2", seen["prompt"])
+        self.assertIn("Untracked files (not in the diff): new.py",
+                      seen["prompt"])
+        self.assertFalse(ctx.plan_mode)          # untouched by the review
+        self.assertEqual(ctx.conversation_checkpoints, [])
+        # Nothing was edited.
+        self.assertEqual(Path(self.tmp, "app.py").read_text(),
+                         "x = 2\n")
+
+    def test_friendly_review_rejects_pr_targets_without_model_call(self):
+        # /friendly-review is local-only (and never shadows a user's own
+        # custom /review command): a PR number or URL is refused before
+        # any model call, pointing at the CLI --review PR path.
+        seen = {}
+        ctx = la.Context(self.tmp, print_fn=lambda s: None)
+        stub = self._chat_stub(seen)
+        for target in ("123",
+                       "https://github.com/loophalt/hukix/pull/123"):
+            with self.subTest(target=target):
+                with self.assertRaises(la.ToolError) as raised:
+                    la.run_friendly_review(stub, ctx, target)
+                self.assertIn("local changes only", str(raised.exception))
+                self.assertIn("hukix --review", str(raised.exception))
+        self.assertNotIn("calls", seen)
+
+    def test_friendly_review_nothing_to_review(self):
+        subprocess.run(["git", "-C", self.tmp, "add", "."], check=True,
+                       env=self.env)
+        subprocess.run(["git", "-C", self.tmp, "commit", "-qm", "wip"],
+                       check=True, env=self.env)
+        seen = {}
+        ctx = la.Context(self.tmp, print_fn=lambda s: None)
+        out = la.run_friendly_review(self._chat_stub(seen), ctx)
+        self.assertIn("Nothing to review yet", out)
+        self.assertIn("/friendly-review main", out)
+        self.assertNotIn("calls", seen)  # no model call on a clean tree
+
+    def test_friendly_review_base_ref_reviews_committed_range(self):
+        # /friendly-review <base> reviews base...HEAD, so a committed
+        # change on a clean tree is reviewed with nothing uncommitted.
+        subprocess.run(["git", "-C", self.tmp, "branch", "basepoint"],
+                       check=True, env=self.env)
+        subprocess.run(["git", "-C", self.tmp, "add", "."], check=True,
+                       env=self.env)
+        subprocess.run(["git", "-C", self.tmp, "commit", "-qm", "wip"],
+                       check=True, env=self.env)
+        seen = {}
+        ctx = la.Context(self.tmp, print_fn=lambda s: None)
+        out = la.run_friendly_review(self._chat_stub(seen), ctx, "basepoint")
+        self.assertEqual(out, "VERDICT: looks good to me: tiny change.")
+        self.assertIn("+x = 2", seen["prompt"])
+        self.assertIn("+y = 3", seen["prompt"])
+        self.assertIn("Changed files: app.py, new.py", seen["prompt"])
+        self.assertNotIn("Untracked files", seen["prompt"])
+
+    def test_repl_review_command_prints_review_and_errors_cleanly(self):
+        # The REPL form: prints the review, stays in the session, and
+        # reports bad arguments as errors instead of raising.
+        seen = {}
+        ctx = la.Context(self.tmp, print_fn=lambda s: None)
+        session = la.ReplSession(self._chat_stub(seen), ctx, [], {}, {},
+                                 max_steps=40)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertTrue(
+                la.handle_repl_command("/friendly-review", session))
+        self.assertIn("VERDICT: looks good to me: tiny change.",
+                      buf.getvalue())
+        self.assertEqual(seen["calls"], 1)
+        self.assertEqual(ctx.conversation_checkpoints, [])
+        # A PR target is a clean error, and the model is not called again.
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertTrue(
+                la.handle_repl_command("/friendly-review 123", session))
+        self.assertIn("error:", buf.getvalue())
+        self.assertIn("local changes only", buf.getvalue())
+        self.assertEqual(seen["calls"], 1)
+        # More than one argument is a usage error, also without a call.
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertTrue(la.handle_repl_command(
+                "/friendly-review main extra", session))
+        self.assertIn("error: /friendly-review takes at most one argument",
+                      buf.getvalue())
+        self.assertEqual(seen["calls"], 1)
+        # /help lists the command.
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertTrue(la.handle_repl_command("/help", session))
+        self.assertIn("/friendly-review [base]", buf.getvalue())
+
 
 class _FakeGithubResponse:
     """Minimal urlopen response: status + body, usable as a context manager."""
@@ -9455,6 +9574,114 @@ class TestSiteCheck(unittest.TestCase):
         links = [f for f in findings if f["check"] == "link"]
         self.assertEqual([f["message"] for f in links],
                          ["link escapes site root: ../secret.html"])
+
+
+
+class TestBrowserQa(unittest.TestCase):
+    # Issue #354: browser_qa drives an installed headless
+    # Chrome/Chromium. No real browser in the suite: discovery,
+    # target validation and argv are unit-tested, and the end-to-end
+    # run mocks subprocess.run the way other tool tests do.
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="hukix-browserqa-")
+        self.ctx = la.Context(self.tmp, input_fn=lambda prompt: "y",
+                              print_fn=lambda text: None)
+        (Path(self.tmp) / "index.html").write_text(
+            "<html><head><title>Home</title></head>"
+            "<body><h1>Hi</h1></body></html>")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_find_browser_override_and_missing(self):
+        self.assertIsNone(la._find_browser({"HUKIX_BROWSER": "/no/such/chrome"}))
+        with patch.object(la.shutil, "which",
+                          side_effect=lambda n: "/usr/bin/" + n):
+            self.assertEqual(la._find_browser({"HUKIX_BROWSER": "my-chrome"}),
+                             "/usr/bin/my-chrome")
+            self.assertEqual(la._find_browser({}), "/usr/bin/chromium")
+        with patch.object(la.shutil, "which", return_value=None), \
+                patch.object(la.os.path, "isfile", return_value=False):
+            self.assertIsNone(la._find_browser({}))
+
+    def test_target_validation(self):
+        self.assertTrue(la._browser_qa_target(self.ctx, "index.html")
+                        .startswith("file://"))
+        self.assertEqual(
+            la._browser_qa_target(self.ctx, "http://127.0.0.1:8000/"),
+            "http://127.0.0.1:8000/")
+        self.assertEqual(
+            la._browser_qa_target(self.ctx, "http://localhost:3000/x"),
+            "http://localhost:3000/x")
+        for bad in ("http://169.254.169.254/latest/meta-data/",
+                    "http://10.0.0.5/", "http://192.168.1.1/",
+                    "ftp://example.com/", "../outside.html",
+                    "missing.html", "notes.txt", ""):
+            with self.assertRaises(la.ToolError, msg=bad):
+                la._browser_qa_target(self.ctx, bad)
+
+    def test_argv_and_summary(self):
+        argv = la._browser_qa_argv("/usr/bin/chromium", "dom",
+                                   "http://127.0.0.1:8000/", "/tmp/prof",
+                                   1280, 800, 5000)
+        self.assertIn("--headless=new", argv)
+        self.assertIn("--dump-dom", argv)
+        self.assertIn("--window-size=1280,800", argv)
+        self.assertEqual(argv[-1], "http://127.0.0.1:8000/")
+        shot = la._browser_qa_argv("/usr/bin/chromium", "screenshot",
+                                   "file:///x.html", "/tmp/prof",
+                                   800, 600, 1000, "/tmp/out.png")
+        self.assertIn("--screenshot=/tmp/out.png", shot)
+        self.assertNotIn("--dump-dom", shot)
+        title, text, links, counts = la._browser_qa_summary(
+            "<html><head><title>Rendered</title></head><body>"
+            "<h1>Hello</h1><form><input><button>Go</button></form>"
+            '<a href="/about">About</a><img src="a.png"></body></html>')
+        self.assertEqual(title, "Rendered")
+        self.assertIn("Hello", text)
+        self.assertEqual(links, ["/about"])
+        self.assertEqual(counts, {"forms": 1, "buttons": 1,
+                                  "inputs": 1, "images": 1})
+
+    def test_dom_run_with_mocked_browser(self):
+        dom = ("<html><head><title>Rendered</title></head>"
+               "<body><h1>JS ran</h1></body></html>")
+        fake = subprocess.CompletedProcess([], 0, stdout=dom, stderr="")
+        with patch.object(la, "_find_browser", return_value="/usr/bin/chromium"), \
+                patch.object(la.subprocess, "run", return_value=fake) as run:
+            out = la.tool_browser_qa(self.ctx, "index.html")
+        self.assertIn("Title: Rendered", out)
+        self.assertIn("JS ran", out)
+        self.assertIn("--dump-dom", run.call_args[0][0])
+
+    def test_screenshot_run_with_mocked_browser(self):
+        def fake_run(argv, **kwargs):
+            shot = [a for a in argv if a.startswith("--screenshot=")][0]
+            Path(shot.split("=", 1)[1]).write_bytes(b"\x89PNG fake")
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        with patch.object(la, "_find_browser", return_value="/usr/bin/chromium"), \
+                patch.object(la.subprocess, "run", side_effect=fake_run):
+            out = la.tool_browser_qa(self.ctx, "index.html",
+                                     action="screenshot")
+        self.assertIn(".hukix/browser/qa.png", out)
+        self.assertTrue((Path(self.tmp) / ".hukix/browser/qa.png").is_file())
+        with patch.object(la, "_find_browser", return_value="/usr/bin/chromium"):
+            with self.assertRaises(la.ToolError):
+                la.tool_browser_qa(self.ctx, "index.html",
+                                   action="screenshot", path="../evil.png")
+            with self.assertRaises(la.ToolError):
+                la.tool_browser_qa(self.ctx, "index.html", action="click")
+
+    def test_no_browser_is_a_clear_error_and_tool_is_registered(self):
+        with patch.object(la, "_find_browser", return_value=None):
+            with self.assertRaises(la.ToolError) as cm:
+                la.tool_browser_qa(self.ctx, "index.html")
+        self.assertIn("HUKIX_BROWSER", str(cm.exception))
+        self.assertIn("browser_qa", la.TOOL_FUNCS)
+        self.assertIn("browser_qa", {s["name"] for s in la.TOOL_SPECS})
+        self.assertIn("browser_qa", la.WRITE_TOOLS)
+        self.assertNotIn("browser_qa", la.READ_ONLY_TOOLS)
+        self.assertIn("browser_qa", la.UNTRUSTED_TOOLS)
 
 
 class _SiteFakeResponse:
