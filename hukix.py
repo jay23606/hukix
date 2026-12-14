@@ -747,13 +747,13 @@ TOOL_SPECS = [
         "description": ("Start a new website/app from a built-in template: 'html' (static site), "
                         "'portfolio', 'blog', 'dashboard', 'docs' (static, SEO-ready), "
                         "'flask', 'fastapi', 'express', 'nextjs', 'vite-react' (Vite + React "
-                        "SPA), 'sveltekit' (SvelteKit SSR). Writes a complete runnable "
+                        "SPA), 'sveltekit' (SvelteKit SSR), 'django'. Writes a complete runnable "
                         "project skeleton into a new directory. Use this FIRST when the user asks "
                         "for a new website or app, then customise the files."),
         "input_schema": {
             "type": "object",
             "properties": {
-                "template": {"type": "string", "enum": ["html", "portfolio", "blog", "dashboard", "docs", "flask", "fastapi", "express", "nextjs", "vite-react", "sveltekit"]},
+                "template": {"type": "string", "enum": ["html", "portfolio", "blog", "dashboard", "docs", "flask", "fastapi", "express", "nextjs", "vite-react", "sveltekit", "django"]},
                 "name": {"type": "string", "description": "Project name, e.g. 'Sunrise Bakery'"},
                 "directory": {"type": "string", "description": "Target directory (default: slug of the name)"},
             },
@@ -7872,6 +7872,96 @@ export default defineConfig({ plugins: [sveltekit()] });
     }
 
 
+def _t_django(name):
+    return {
+        "manage.py": '''#!/usr/bin/env python3
+import os
+import sys
+
+if __name__ == "__main__":
+    os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
+    from django.core.management import execute_from_command_line
+    execute_from_command_line(sys.argv)
+''',
+        "config/__init__.py": "",
+        "config/settings.py": '''import os
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+# Local-development defaults only: set DJANGO_SECRET_KEY and
+# DJANGO_DEBUG=0 in the environment before deploying.
+SECRET_KEY = os.getenv("DJANGO_SECRET_KEY", "dev-only-insecure-key")
+DEBUG = os.getenv("DJANGO_DEBUG", "1") == "1"
+ALLOWED_HOSTS = ["localhost", "127.0.0.1"]
+
+INSTALLED_APPS = [
+    "django.contrib.contenttypes",
+    "django.contrib.staticfiles",
+    "home",
+]
+MIDDLEWARE = ["django.middleware.common.CommonMiddleware"]
+ROOT_URLCONF = "config.urls"
+TEMPLATES = [{
+    "BACKEND": "django.template.backends.django.DjangoTemplates",
+    "DIRS": [],
+    "APP_DIRS": True,
+    "OPTIONS": {"context_processors": []},
+}]
+WSGI_APPLICATION = "config.wsgi.application"
+DATABASES = {"default": {"ENGINE": "django.db.backends.sqlite3",
+                         "NAME": BASE_DIR / "db.sqlite3"}}
+STATIC_URL = "static/"
+DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+''',
+        "config/urls.py": '''from django.urls import path
+
+from home import views
+
+urlpatterns = [path("", views.index, name="home")]
+''',
+        "config/wsgi.py": '''import os
+
+from django.core.wsgi import get_wsgi_application
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
+application = get_wsgi_application()
+''',
+        "home/__init__.py": "",
+        "home/apps.py": '''from django.apps import AppConfig
+
+
+class HomeConfig(AppConfig):
+    default_auto_field = "django.db.models.BigAutoField"
+    name = "home"
+''',
+        "home/views.py": '''from django.shortcuts import render
+
+
+def index(request):
+    return render(request, "home/index.html", {"name": "{{NAME}}"})
+''',
+        "home/templates/home/index.html": """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{NAME}}</title>
+<meta name="description" content="{{NAME}} — built with Django and Hukix.">
+<meta property="og:title" content="{{NAME}}">
+<meta property="og:description" content="{{NAME}} — built with Django and Hukix.">
+<meta property="og:type" content="website">
+<link rel="canonical" href="/">
+</head>
+<body><main><h1>{{NAME}}</h1><p>Your Django app is running.</p></main></body>
+</html>
+""",
+        "requirements.txt": "Django>=5.0\n",
+        ".gitignore": "__pycache__/\n*.pyc\ndb.sqlite3\n.env\n",
+        "README.md": "# {{NAME}}\n\nDjango app scaffolded by Hukix.\n\n```bash\npip install -r requirements.txt\npython manage.py migrate\npython manage.py runserver\n```\n\nSet `DJANGO_SECRET_KEY` and `DJANGO_DEBUG=0` in the environment before deploying.\n",
+    }
+
+
+
 def _seo_head(title, description, canonical="/", og_type="website", css="styles.css"):
     """Shared <head> for the static site templates (issue #93): the same
     SEO-ready conventions as _t_html — unique title/meta per page, Open
@@ -8195,6 +8285,7 @@ TEMPLATES = {
     "nextjs": _t_nextjs,
     "vite-react": _t_vite_react,
     "sveltekit": _t_sveltekit,
+    "django": _t_django,
 }
 
 
