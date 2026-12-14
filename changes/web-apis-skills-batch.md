@@ -1,0 +1,1 @@
+- Web and APIs skills batch catalogue (fixes #398): `docs/web-apis-skills-batch.md` details the next 50 skills from the 200 plan with triggers and verification steps, linked from the writing-skills guide and guarded by a selftest that counts 50 unique entries.
