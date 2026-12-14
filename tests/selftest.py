@@ -6995,13 +6995,14 @@ class TestSkills(unittest.TestCase):
         self.assertIn("python-testing", skills)
         self.assertIn("sitemap-care", skills)
         self.assertIn("schema-markup", skills)
+        self.assertIn("mermaid-diagrams", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
                      "accessibility", "agent-security-hardening",
                      "self-teacher", "api-connector-builder",
                      "agent-self-evaluation", "detail-team-process",
                      "browser-qa", "error-pages", "python-testing",
                      "sitemap-care",
-                     "schema-markup"):
+                     "schema-markup", "mermaid-diagrams"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -7088,6 +7089,14 @@ class TestSkills(unittest.TestCase):
         for needle in ('JSON-LD', 'visitor can see', 'priceCurrency', 'aggregateRating', 'Rich Results Test', 'When NOT to use'):
             self.assertIn(needle, schema_markup_body, needle)
         self.assertLessEqual(len(schema_markup_body), 16000)
+
+        mermaid_diagrams_body = skills["mermaid-diagrams"]["body"]
+        self.assertIn("flowchart", mermaid_diagrams_body)
+        self.assertIn("sequenceDiagram", mermaid_diagrams_body)
+        self.assertIn("erDiagram", mermaid_diagrams_body)
+        self.assertIn("stateDiagram", mermaid_diagrams_body)
+        self.assertIn("When NOT to use", mermaid_diagrams_body)
+        self.assertLessEqual(len(mermaid_diagrams_body), 16000)
 
     def test_shipped_api_connector_builder_is_hukix_native(self):
         # Adapted from ECC (fixes #406): the shipped skill must name

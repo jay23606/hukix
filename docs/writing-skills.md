@@ -67,6 +67,10 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   provider/tool cases, name tests after behaviour, and prove each
   new test can fail. Adapted for Hukix from the ECC
   `python-testing` skill (affaan-m/ECC), rewritten from scratch.
+- `mermaid-diagrams` — turn a system, flow or data model into
+  a Mermaid diagram that stays true to the code: read the real
+  modules first, name nodes after them, one diagram per
+  question, quote labels with brackets or punctuation.
 - `api-connector-builder` — add an API connector or provider by
   matching the host repo's existing integration pattern (adapted
   from ECC for Hukix's provider, MCP, tool and plugin surfaces).
