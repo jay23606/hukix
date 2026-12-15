@@ -6997,6 +6997,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("schema-markup", skills)
         self.assertIn("redirect-map", skills)
         self.assertIn("mermaid-diagrams", skills)
+        self.assertIn("research-writing", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
                      "accessibility", "agent-security-hardening",
                      "self-teacher", "api-connector-builder",
@@ -7004,7 +7005,7 @@ class TestSkills(unittest.TestCase):
                      "browser-qa", "error-pages", "python-testing",
                      "sitemap-care",
                      "schema-markup", "mermaid-diagrams",
-                     "redirect-map"):
+                     "research-writing", "redirect-map"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -7097,6 +7098,18 @@ class TestSkills(unittest.TestCase):
             self.assertIn(needle, redirect_map_body, needle)
         self.assertLessEqual(len(redirect_map_body), 16000)
 
+        # research-writing (fixes #506): shipped skill — outline
+        # before prose, a citation on every factual claim, source
+        # separate from inference, never cite an unread source, and
+        # an explicit evidence-gaps note in the worked example.
+        rw_body = skills["research-writing"]["body"]
+        for needle in ("Outline before prose", "source ledger",
+                       "never cite a source that was not actually read",
+                       "evidence gaps", "inference", "Proof check",
+                       "Worked example", "When NOT to use"):
+            self.assertIn(needle, rw_body, needle)
+        self.assertLessEqual(len(rw_body), 16000)
+
         mermaid_diagrams_body = skills["mermaid-diagrams"]["body"]
         self.assertIn("flowchart", mermaid_diagrams_body)
         self.assertIn("sequenceDiagram", mermaid_diagrams_body)
@@ -7180,6 +7193,9 @@ class TestSkills(unittest.TestCase):
         out = la.run_tool(ctx, "use_skill", {"name": "python-testing"})
         self.assertIn("tests/selftest.py", out)
         self.assertIn("When NOT to use", out)
+        out = la.run_tool(ctx, "use_skill", {"name": "research-writing"})
+        self.assertIn("Outline before prose", out)
+        self.assertIn("evidence gaps", out)
 
     def test_agent_self_evaluation_skill_files(self):
         # The adapted ECC agent-self-evaluation skill ships with its
