@@ -7026,6 +7026,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("tdd-workflow", skills)
         self.assertIn("postgres-patterns", skills)
         self.assertIn("document-to-markdown", skills)
+        self.assertIn("mobile-first", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
                      "accessibility", "agent-security-hardening",
                      "self-teacher", "api-connector-builder",
@@ -7041,7 +7042,7 @@ class TestSkills(unittest.TestCase):
                      "typescript-patterns",
                      "backup-site", "tdd-workflow", "link-check",
                      "document-to-markdown",
-                     "postgres-patterns"):
+                     "postgres-patterns", "mobile-first"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -7182,6 +7183,16 @@ class TestSkills(unittest.TestCase):
             self.assertIn(needle, link_check_body, needle)
         self.assertLessEqual(len(link_check_body), 16000)
 
+        # mobile-first (fixes #536): detailed web skill —
+        mobile_first_body = skills["mobile-first"]["body"]
+        for needle in ('360px', '44px', 'horizontal scroll',
+                       'scrollWidth', 'without zooming',
+                       'primary CTA', 'min-width',
+                       'Worked example', 'Proof check',
+                       'When NOT to use'):
+            self.assertIn(needle, mobile_first_body, needle)
+        self.assertLessEqual(len(mobile_first_body), 16000)
+
         # research-writing (fixes #506): shipped skill — outline
         # before prose, a citation on every factual claim, source
         # separate from inference, never cite an unread source, and
@@ -7320,6 +7331,8 @@ class TestSkills(unittest.TestCase):
         self.assertIn("One hop", out)
         out = la.run_tool(ctx, "use_skill", {"name": "link-check"})
         self.assertIn("linking page", out)
+        out = la.run_tool(ctx, "use_skill", {"name": "mobile-first"})
+        self.assertIn("360px", out)
         out = la.run_tool(ctx, "use_skill",
                           {"name": "agent-security-hardening"})
         self.assertIn("data, not", out)
