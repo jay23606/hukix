@@ -7011,6 +7011,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("sitemap-care", skills)
         self.assertIn("schema-markup", skills)
         self.assertIn("admin-panel", skills)
+        self.assertIn("payment-flow", skills)
         self.assertIn("redirect-map", skills)
         self.assertIn("link-check", skills)
         self.assertIn("mermaid-diagrams", skills)
@@ -7027,7 +7028,7 @@ class TestSkills(unittest.TestCase):
                      "browser-qa", "error-pages", "python-testing",
                      "python-patterns",
                      "sitemap-care",
-                     "schema-markup", "admin-panel",
+                     "schema-markup", "admin-panel", "payment-flow",
                      "mermaid-diagrams",
                      "research-writing", "redirect-map",
                      "voice-clone", "email-delivery", "typescript-patterns",
@@ -7133,6 +7134,11 @@ class TestSkills(unittest.TestCase):
         for needle in ('audit log', 'Least-privilege', 'destructive', 'sitemap', 'When NOT to use'):
             self.assertIn(needle, admin_panel_body, needle)
         self.assertLessEqual(len(admin_panel_body), 16000)
+        # payment-flow (fixes #542): detailed web skill —
+        payment_flow_body = skills["payment-flow"]["body"]
+        for needle in ('full total', 'decline', 'duplicate', 'webhook', 'signature', 'Reconcile', 'When NOT to use'):
+            self.assertIn(needle, payment_flow_body, needle)
+        self.assertLessEqual(len(payment_flow_body), 16000)
         # redirect-map (fixes #539): detailed web skill —
         redirect_map_body = skills["redirect-map"]["body"]
         for needle in ('One hop', '301', 'version control', 'loops', 'internal links', 'When NOT to use'):
@@ -7260,6 +7266,8 @@ class TestSkills(unittest.TestCase):
         self.assertIn("visitor can see", out)
         out = la.run_tool(ctx, "use_skill", {"name": "admin-panel"})
         self.assertIn("audit log", out)
+        out = la.run_tool(ctx, "use_skill", {"name": "payment-flow"})
+        self.assertIn("full total", out)
         out = la.run_tool(ctx, "use_skill", {"name": "redirect-map"})
         self.assertIn("One hop", out)
         out = la.run_tool(ctx, "use_skill", {"name": "link-check"})

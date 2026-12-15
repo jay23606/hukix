@@ -67,6 +67,10 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   admin auth with stronger requirements, least-privilege roles,
   confirmed destructive actions, an append-only audit log, and
   admin routes kept out of public sitemaps and navigation.
+- `payment-flow` — build or review a checkout or payment flow:
+  the full total shown before payment, idempotent charging,
+  decline/timeout/duplicate-submit handling, signature-verified
+  webhooks, and reconciliation from the provider.
 - `redirect-map` — plan or review URL redirects for a move, rename
   or restructure: one hop from old to final, 301 for permanent
   moves, the table kept in version control, loops and chains checked
