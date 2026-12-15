@@ -7000,6 +7000,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("research-writing", skills)
         self.assertIn("voice-clone", skills)
         self.assertIn("email-delivery", skills)
+        self.assertIn("typescript-patterns", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
                      "accessibility", "agent-security-hardening",
                      "self-teacher", "api-connector-builder",
@@ -7008,7 +7009,7 @@ class TestSkills(unittest.TestCase):
                      "sitemap-care",
                      "schema-markup", "mermaid-diagrams",
                      "research-writing", "redirect-map",
-                     "voice-clone", "email-delivery"):
+                     "voice-clone", "email-delivery", "voice-clone", "typescript-patterns"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -7130,6 +7131,15 @@ class TestSkills(unittest.TestCase):
                        "Checklist"):
             self.assertIn(needle, vc_body, needle)
         self.assertLessEqual(len(vc_body), 16000)
+        # typescript-patterns (fixes #512): adapted from ECC,
+        # rewritten for Hukix — strict mode, discriminated unions,
+        # unknown over any, type guards, exhaustive never switch.
+        ts_body = skills["typescript-patterns"]["body"]
+        for needle in ("ECC", "strict", "discriminated union",
+                       "unknown", "any", "type guard", "exhaustive",
+                       "never", "tsc --strict", "When NOT to use"):
+            self.assertIn(needle, ts_body, needle)
+        self.assertLessEqual(len(ts_body), 16000)
 
         # email-delivery (fixes #546): detailed web skill —
         email_delivery_body = skills["email-delivery"]["body"]
@@ -7217,6 +7227,9 @@ class TestSkills(unittest.TestCase):
         self.assertIn("evidence gaps", out)
         out = la.run_tool(ctx, "use_skill", {"name": "voice-clone"})
         self.assertIn("hard gate", out)
+        out = la.run_tool(ctx, "use_skill",
+                          {"name": "typescript-patterns"})
+        self.assertIn("discriminated union", out)
         self.assertIn("When NOT to use", out)
 
         out = la.run_tool(ctx, "use_skill", {"name": "email-delivery"})
