@@ -582,6 +582,28 @@ TOOL_SPECS = [
         },
         "required": [],
     }, {
+        "name": "regret_index",
+        "description": ("Regret Index (issue #371): predict which files "
+                        "the team will regret, before the regret arrives. "
+                        "Scores every source file 0-100 from size, god "
+                        "functions (Python, via ast), branch points, "
+                        "control nesting, stale TODO/FIXME/HACK/XXX "
+                        "markers, swallowed errors, duplicated lines, "
+                        "long lines, and whether any test file mentions "
+                        "it; ranks the worst first with every point "
+                        "explained and a first step for each. The project "
+                        "index is the mean of the ten highest file scores. "
+                        "Deterministic and read-only; test, generated and "
+                        "minified files are not scored, .gitignore is "
+                        "honoured and symlinks are never followed. Use it "
+                        "to decide where a refactor or a first test pays "
+                        "off most."),
+        "properties": {
+            "path": {"type": "string", "description": "File or directory relative to the project root (default: .)"},
+            "limit": {"type": "integer", "description": "How many files to show (default: 10, max 50)"},
+        },
+        "required": [],
+    }, {
         "name": "repo_wiki",
         "description": ("Build the repo wiki (issue #299): index the tree, manifests, "
                         "entry points and per-directory summaries, cached under "
@@ -6130,6 +6152,386 @@ def tool_dream(ctx, path=".", limit=10):
     lines.append("")
     lines.append("Fix the top items first, then run the dream again — the "
                  "list is rebuilt from the tree on every run.")
+    return "\n".join(lines)
+
+
+# Regret Index (issue #371): predict which files the team will regret,
+# before the regret arrives. Deterministic and read-only, like the
+# Dreaming Agent above — but where `dream` lists individual chores,
+# this scores every source file 0-100 from the signals that make a
+# file painful to change later (size, god functions, nesting, branch
+# density, stale markers, swallowed errors, duplicated lines, and no
+# test file mentioning it), ranks them, and names the first step for
+# each. Every point is explained in the report; the score is a
+# heuristic ranking, never a verdict on its own.
+_REGRET_SUFFIXES = {".py", ".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs",
+                    ".go", ".rs", ".rb", ".java", ".c", ".h", ".cpp",
+                    ".cc", ".hpp", ".cs", ".php", ".sh"}
+_REGRET_MAX_BYTES = 2 * 1024 * 1024
+_REGRET_MAX_FILES = 2000
+_REGRET_BRANCH_RE = re.compile(
+    r"\b(?:if|elif|else\s+if|for|while|case|catch|except|switch)\b"
+    r"|&&|\|\|")
+_REGRET_SWALLOW_RES = (
+    re.compile(r"^\s*except\s*(?:Exception|BaseException)?\s*:\s*pass\b"),
+    re.compile(r"^\s*except\s*:\s*$"),
+    re.compile(r"\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}"),
+    re.compile(r"\brescue\s*(?:=>\s*\w+)?\s*$"),
+)
+
+
+def _regret_is_test(rel):
+    parts = rel.split("/")
+    name = parts[-1].lower()
+    return ("tests" in parts or "test" in parts or "__tests__" in parts
+            or name.startswith("test_") or name.startswith("test.")
+            or "_test." in name or ".test." in name or ".spec." in name
+            or name.endswith("_spec.rb"))
+
+
+def _regret_source_files(root, base):
+    """(scored, test_blob, truncated): source files under base.
+
+    Honours .gitignore, skips noise/generated/minified files and test
+    files (they feed the test-mention signal instead), and never
+    follows a symlink — a link out of the project is not read (#92).
+    The test corpus is collected from the project root even when
+    `base` is a subdirectory, so a narrow scan still knows whether a
+    test mentions the file.
+    """
+    rules = _gitignore_rules(root)
+    skip_dirs = _SKIP_DIRS | {".hukix", "vendor", "target", "coverage"}
+
+    def walk(start):
+        for dp, dns, fns in os.walk(start):
+            rel_dir = Path(dp).relative_to(root).as_posix()
+            dns[:] = [d for d in sorted(dns)
+                      if d not in skip_dirs
+                      and not (Path(dp) / d).is_symlink()
+                      and not _is_ignored(
+                          (rel_dir + "/" + d) if rel_dir != "." else d,
+                          True, rules)]
+            for fn in sorted(fns):
+                p = Path(dp) / fn
+                if p.is_symlink():
+                    continue
+                rel = p.relative_to(root).as_posix()
+                if not _is_ignored(rel, False, rules):
+                    yield rel, p
+
+    test_blob = ""
+    for rel, p in walk(root):
+        if _regret_is_test(rel) and p.suffix.lower() in _REGRET_SUFFIXES:
+            try:
+                if p.stat().st_size <= _REGRET_MAX_BYTES:
+                    test_blob += p.read_text(
+                        encoding="utf-8", errors="ignore") + "\n"
+            except OSError:
+                continue
+    scored = []
+    truncated = False
+    candidates = [(base.relative_to(root).as_posix(), base)] \
+        if base.is_file() else list(walk(base))
+    for rel, p in candidates:
+        name = p.name.lower()
+        if (p.suffix.lower() not in _REGRET_SUFFIXES
+                or _regret_is_test(rel) or ".min." in name
+                or "generated" in name or name.endswith(".g.cs")):
+            continue
+        if len(scored) >= _REGRET_MAX_FILES:
+            truncated = True
+            break
+        scored.append((rel, p))
+    return scored, test_blob, truncated
+
+
+def _regret_python_signals(text):
+    """(branches, max_control_depth, longest_function, markers,
+    swallowed) via ast and tokenize.
+
+    longest_function is (name, first_line, span) or None. A file that
+    does not parse returns None so the caller falls back to the
+    text heuristic instead of scoring it as clean.
+    """
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return None
+    branches = 0
+    longest = None
+    control = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.Try,
+               ast.With, ast.AsyncWith)
+    if hasattr(ast, "Match"):
+        control = control + (ast.Match,)
+    max_depth = 0
+
+    def visit(node, depth):
+        nonlocal branches, longest, max_depth
+        if isinstance(node, control):
+            depth += 1
+            max_depth = max(max_depth, depth)
+            branches += 1
+        elif isinstance(node, (ast.BoolOp, ast.IfExp,
+                               ast.comprehension)):
+            branches += 1
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            span = (getattr(node, "end_lineno", node.lineno)
+                    - node.lineno + 1)
+            if longest is None or span > longest[2]:
+                longest = (node.name, node.lineno, span)
+        for child in ast.iter_child_nodes(node):
+            visit(child, depth)
+
+    visit(tree, 0)
+    swallowed = [node.lineno for node in ast.walk(tree)
+                 if isinstance(node, ast.ExceptHandler)
+                 and len(node.body) == 1
+                 and isinstance(node.body[0], ast.Pass)]
+    # Markers count only in real comments (tokenize), so the word in
+    # a docstring, a string or this module's own marker table is not
+    # a stale marker — the same rule the Dreaming Agent applies.
+    markers = []
+    try:
+        import tokenize
+        tokens = tokenize.generate_tokens(
+            io.StringIO(text).readline)
+        for tok in tokens:
+            if tok.type == tokenize.COMMENT:
+                m = _DREAM_MARKER_RE.search(tok.string)
+                if m:
+                    markers.append((m.group(1).upper(), tok.start[0]))
+    except Exception:
+        markers = []
+    return branches, max_depth, longest, markers, swallowed
+
+
+def _regret_score(rel, text, test_blob):
+    """(score, reasons) for one file; reasons are (points, text, step)
+    sorted by points descending, so the first reason is the headline
+    and its step is the suggested first move."""
+    lines = text.splitlines()
+    n = len(lines)
+    reasons = []
+
+    def add(points, why, step):
+        if points:
+            reasons.append((points, why, step))
+
+    if n > 800:
+        add(25, "%d lines — nobody holds this file in their head" % n,
+            "split it by responsibility before adding more")
+    elif n > 500:
+        add(18, "%d lines" % n, "split it by responsibility")
+    elif n > 300:
+        add(10, "%d lines" % n, "look for a seam to split on")
+    elif n > 150:
+        add(5, "%d lines" % n, "watch its growth")
+
+    if rel.endswith(".py"):
+        signals = _regret_python_signals(text)
+    else:
+        signals = None
+    py_markers = None
+    py_swallowed = None
+    if signals is not None:
+        branches, depth, longest, py_markers, py_swallowed = signals
+        if longest and longest[2] > 50:
+            pts = 20 if longest[2] > 120 else 14 if longest[2] > 80 else 8
+            add(pts, "function %s() spans %d lines (from line %d)"
+                % (longest[0], longest[2], longest[1]),
+                "extract one named step out of %s()" % longest[0])
+    else:
+        branches = len(_REGRET_BRANCH_RE.findall(text))
+        depth = 0
+        for line in lines:
+            stripped = line.expandtabs(4)
+            indent = len(stripped) - len(stripped.lstrip(" "))
+            if stripped.strip():
+                depth = max(depth, indent // 4)
+    if branches > 80:
+        add(20, "%d branch points — every change re-tests the matrix"
+            % branches, "pull a decision table or strategy out")
+    elif branches > 40:
+        add(14, "%d branch points" % branches,
+            "pull a decision table or strategy out")
+    elif branches > 20:
+        add(8, "%d branch points" % branches,
+            "name the conditions instead of nesting them")
+    elif branches > 10:
+        add(4, "%d branch points" % branches,
+            "name the conditions instead of nesting them")
+    if depth >= 6:
+        add(15, "control nesting %d deep" % depth,
+            "flatten with early returns / guard clauses")
+    elif depth == 5:
+        add(10, "control nesting 5 deep",
+            "flatten with early returns / guard clauses")
+    elif depth == 4:
+        add(5, "control nesting 4 deep",
+            "flatten with early returns / guard clauses")
+
+    marker_pts = 0
+    marker_count = 0
+    first_marker = None
+    if py_markers is not None:
+        for kind, i in py_markers:
+            marker_count += 1
+            marker_pts += 6 if kind in ("FIXME", "HACK") else 3
+            if first_marker is None:
+                first_marker = (kind, i)
+    for i, line in enumerate(lines, 1) if py_markers is None else []:
+        for m in _DREAM_MARKER_RE.finditer(line):
+            before = line[:m.start()]
+            if (_DREAM_COMMENT_RE.search(before)
+                    or _DREAM_MARKER_LINE_START_RE.match(before)):
+                kind = m.group(1).upper()
+                marker_count += 1
+                marker_pts += 6 if kind in ("FIXME", "HACK") else 3
+                if first_marker is None:
+                    first_marker = (kind, i)
+                break
+    if marker_count:
+        add(min(marker_pts, 18),
+            "%d stale marker%s (first: %s at line %d)"
+            % (marker_count, "s" if marker_count != 1 else "",
+               first_marker[0], first_marker[1]),
+            "resolve or re-date the %s at line %d"
+            % (first_marker[0], first_marker[1]))
+
+    swallowed = list(py_swallowed) if py_swallowed is not None else []
+    for i, line in enumerate(lines, 1) if py_swallowed is None else []:
+        if any(rx.search(line) for rx in _REGRET_SWALLOW_RES):
+            # A bare `except:` whose body does something is not a
+            # swallow; only count it when the next code line is pass.
+            if line.rstrip().endswith(":") and "pass" not in line:
+                nxt = next((ln.strip() for ln in lines[i:]
+                            if ln.strip()), "")
+                if nxt != "pass":
+                    continue
+            swallowed.append(i)
+    if swallowed:
+        add(min(8 * len(swallowed), 16),
+            "%d swallowed error%s (first at line %d) — failures will "
+            "be silent" % (len(swallowed),
+                           "s" if len(swallowed) != 1 else "",
+                           swallowed[0]),
+            "log or re-raise at line %d instead of swallowing it"
+            % swallowed[0])
+
+    seen = {}
+    dup = 0
+    for line in lines:
+        norm = " ".join(line.split())
+        if len(norm) < 25 or norm.startswith(("import ", "from ",
+                                              "#", "//")):
+            continue
+        if norm in seen:
+            dup += 1
+        else:
+            seen[norm] = 1
+    if dup >= 5:
+        add(10 if dup >= 20 else 6 if dup >= 10 else 3,
+            "%d duplicated lines — fixes must land in several places"
+            % dup, "extract the repeated block into one helper")
+
+    long_lines = sum(1 for ln in lines if len(ln) > 120)
+    if long_lines >= 5:
+        add(6 if long_lines >= 20 else 3,
+            "%d lines over 120 chars" % long_lines,
+            "wrap the longest lines so diffs stay readable")
+
+    stem = Path(rel).stem
+    if n > 50 and not re.search(r"\b" + re.escape(stem) + r"\b",
+                                test_blob):
+        add(12, "no test file mentions it — changing it is unguarded",
+            "add one test that mentions %s before refactoring" % stem)
+
+    reasons.sort(key=lambda r: (-r[0], r[1]))
+    return min(100, sum(r[0] for r in reasons)), reasons
+
+
+def _regret_grade(score):
+    if score >= 70:
+        return "critical — regret almost certain"
+    if score >= 45:
+        return "high"
+    if score >= 25:
+        return "medium"
+    if score > 0:
+        return "low"
+    return "clean"
+
+
+def tool_regret_index(ctx, path=".", limit=10):
+    """Rank source files by how much the team will regret them (#371).
+
+    Deterministic and read-only: every source file under `path` (or
+    the single file named) is scored 0-100 from size, god functions
+    (Python, via ast), branch points, control nesting, stale
+    TODO/FIXME/HACK/XXX markers, swallowed errors, duplicated lines,
+    long lines, and whether any test file mentions it. Test,
+    generated and minified files are not scored; .gitignore is
+    honoured and symlinks are never followed. The project index is
+    the mean of the ten highest file scores, so one bad file cannot
+    hide behind a clean tree and a clean tree scores 0.
+    """
+    try:
+        cap = int(limit) if limit is not None else 10
+    except (TypeError, ValueError):
+        raise ToolError("limit must be an integer")
+    if cap < 1:
+        raise ToolError("limit must be at least 1")
+    cap = min(cap, 50)
+    base = _resolve(ctx, path)
+    if not base.exists():
+        raise ToolError("not a file or directory: %s" % path)
+    files, test_blob, truncated = _regret_source_files(ctx.root, base)
+    scored = []
+    for rel, p in files:
+        try:
+            if p.stat().st_size > _REGRET_MAX_BYTES:
+                continue
+            text = p.read_text(encoding="utf-8", errors="strict")
+        except (OSError, UnicodeDecodeError):
+            continue
+        score, reasons = _regret_score(rel, text, test_blob)
+        scored.append((score, rel, reasons))
+    scored.sort(key=lambda t: (-t[0], t[1]))
+    rel_base = base.relative_to(ctx.root).as_posix() or "."
+    if not scored:
+        return ("Regret Index — no source files to score in %s."
+                % rel_base)
+    top = scored[:10]
+    index = round(sum(s for s, _r, _why in top) / len(top))
+    flagged = [t for t in scored if t[0] > 0]
+    lines = [
+        "# Regret Index for %s — %d/100 (%s)"
+        % (rel_base, index, _regret_grade(index)),
+        "Scored %d source file%s; %d with regret signals; showing "
+        "top %d. Index = mean of the %d highest file scores."
+        % (len(scored), "s" if len(scored) != 1 else "",
+           len(flagged), min(cap, len(flagged)), len(top)),
+    ]
+    if truncated:
+        lines.append("Note: scan capped at %d files; pass a narrower "
+                     "path for the rest." % _REGRET_MAX_FILES)
+    if not flagged:
+        lines.append("")
+        lines.append("No regret signals found — small, branched "
+                     "lightly, and mentioned by tests. Keep it that "
+                     "way.")
+        return "\n".join(lines)
+    for i, (score, rel, reasons) in enumerate(flagged[:cap], 1):
+        lines.append("")
+        lines.append("## %d. %s — %d/100 (%s)"
+                     % (i, rel, score, _regret_grade(score)))
+        for pts, why, _step in reasons:
+            lines.append("- +%d %s" % (pts, why))
+        lines.append("First step: %s." % reasons[0][2])
+    lines.append("")
+    lines.append("Scores are a deterministic heuristic ranking from "
+                 "the signals above, not a verdict — read the top "
+                 "file before believing it.")
     return "\n".join(lines)
 
 
@@ -12860,6 +13262,7 @@ TOOL_FUNCS = {
     "repo_wiki": tool_repo_wiki,
     "repo_style": tool_repo_style,
     "dream": tool_dream,
+    "regret_index": tool_regret_index,
     "setup_manual": tool_setup_manual,
     "project_detect": tool_project_detect,
     "explain_error": tool_explain_error,
@@ -12912,7 +13315,7 @@ WRITE_TOOLS = {"write_file", "edit_file", "delete_file", "move_file", "remember"
 # a selftest pins READ_ONLY_TOOLS and WRITE_TOOLS disjoint.
 READ_ONLY_TOOLS = frozenset({
     "read_file", "read_many_files", "view_image", "read_pdf", "list_files",
-    "repo_digest", "repo_diagram", "ownership_map", "dream",
+    "repo_digest", "repo_diagram", "ownership_map", "dream", "regret_index",
     "setup_manual", "project_detect", "explain_error", "grep",
     "search_code", "lsp", "task_output", "read_url", "web_search", "site_info",
     "site_check", "loophalt_scan", "use_skill", "thinking_compiler", "list_automations", "cost_lens",
