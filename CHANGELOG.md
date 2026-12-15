@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- `github-ops` skill (fixes #522): new shipped skill at
+  `.hukix/skills/github-ops/SKILL.md`, adapted from the ECC
+  `github-ops` skill and rewritten from scratch — label
+  taxonomy, duplicate search before filing, `Fixes #n` PR
+  linking, review from the right owner, and stale-issue handling
+  that never closes a real bug for age alone; registered in
+  `docs/writing-skills.md` and asserted by the shipped-examples
+  selftest.
+
 - `error-pages` skill (fixes #540): new shipped skill at
   `.hukix/skills/error-pages/SKILL.md` covering helpful 404 pages
   (search/home/popular exits), leak-free 500 pages inside the site
