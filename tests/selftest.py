@@ -7015,6 +7015,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("admin-panel", skills)
         self.assertIn("payment-flow", skills)
         self.assertIn("redirect-map", skills)
+        self.assertIn("speed-audit", skills)
         self.assertIn("link-check", skills)
         self.assertIn("mermaid-diagrams", skills)
         self.assertIn("research-writing", skills)
@@ -7042,7 +7043,8 @@ class TestSkills(unittest.TestCase):
                      "typescript-patterns",
                      "backup-site", "tdd-workflow", "link-check",
                      "document-to-markdown",
-                     "postgres-patterns", "mobile-first"):
+                     "postgres-patterns", "mobile-first",
+                     "speed-audit"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -7182,6 +7184,11 @@ class TestSkills(unittest.TestCase):
                        'When NOT to use'):
             self.assertIn(needle, link_check_body, needle)
         self.assertLessEqual(len(link_check_body), 16000)
+        # speed-audit (fixes #535): detailed web skill —
+        speed_audit_body = skills["speed-audit"]["body"]
+        for needle in ('LCP', 'CLS', 'INP', 'below the fold', 'display size', 'Re-measure', 'before/after', 'Worked example', 'Proof check', 'When NOT to use'):
+            self.assertIn(needle, speed_audit_body, needle)
+        self.assertLessEqual(len(speed_audit_body), 16000)
 
         # mobile-first (fixes #536): detailed web skill —
         mobile_first_body = skills["mobile-first"]["body"]
@@ -7329,6 +7336,8 @@ class TestSkills(unittest.TestCase):
         self.assertIn("full total", out)
         out = la.run_tool(ctx, "use_skill", {"name": "redirect-map"})
         self.assertIn("One hop", out)
+        out = la.run_tool(ctx, "use_skill", {"name": "speed-audit"})
+        self.assertIn("Measure before optimising", out)
         out = la.run_tool(ctx, "use_skill", {"name": "link-check"})
         self.assertIn("linking page", out)
         out = la.run_tool(ctx, "use_skill", {"name": "mobile-first"})
