@@ -144,6 +144,12 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   spreadsheets, HTML and scans into clean Markdown without
   inventing content: preserve headings/tables/lists/links,
   mark OCR text as OCR, report anything dropped.
+- `postgres-patterns` — design or fix PostgreSQL schema, queries,
+  indexes and transactions: EXPLAIN before indexing, constraints
+  in the schema not just the app, short transactions around
+  multi-write flows, connection pooling, and killing N+1 with
+  joins / LATERAL. Adapted for Hukix from the ECC
+  `postgres-patterns` skill (affaan-m/ECC), rewritten from scratch.
 - `api-connector-builder` — add an API connector or provider by
   matching the host repo's existing integration pattern (adapted
   from ECC for Hukix's provider, MCP, tool and plugin surfaces).
