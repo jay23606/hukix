@@ -7001,6 +7001,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("voice-clone", skills)
         self.assertIn("email-delivery", skills)
         self.assertIn("typescript-patterns", skills)
+        self.assertIn("backup-site", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
                      "accessibility", "agent-security-hardening",
                      "self-teacher", "api-connector-builder",
@@ -7009,7 +7010,7 @@ class TestSkills(unittest.TestCase):
                      "sitemap-care",
                      "schema-markup", "mermaid-diagrams",
                      "research-writing", "redirect-map",
-                     "voice-clone", "email-delivery", "voice-clone", "typescript-patterns"):
+                     "voice-clone", "email-delivery", "voice-clone", "typescript-patterns", "backup-site"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -7147,6 +7148,12 @@ class TestSkills(unittest.TestCase):
             self.assertIn(needle, email_delivery_body, needle)
         self.assertLessEqual(len(email_delivery_body), 16000)
 
+        # backup-site (fixes #544): detailed web skill —
+        backup_site_body = skills["backup-site"]["body"]
+        for needle in ('files AND database', 'off the same server', 'test-restore', 'scratch', 'checksum', 'row-count', 'Worked example', 'Proof check', 'When NOT to use'):
+            self.assertIn(needle, backup_site_body, needle)
+        self.assertLessEqual(len(backup_site_body), 16000)
+
     def test_shipped_api_connector_builder_is_hukix_native(self):
         # Adapted from ECC (fixes #406): the shipped skill must name
         # Hukix's own integration surfaces, not ECC's generic
@@ -7234,6 +7241,10 @@ class TestSkills(unittest.TestCase):
 
         out = la.run_tool(ctx, "use_skill", {"name": "email-delivery"})
         self.assertIn("p=none", out)
+        self.assertIn("When NOT to use", out)
+
+        out = la.run_tool(ctx, "use_skill", {"name": "backup-site"})
+        self.assertIn("test-restore", out)
         self.assertIn("When NOT to use", out)
 
     def test_agent_self_evaluation_skill_files(self):
