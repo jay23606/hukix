@@ -10372,6 +10372,136 @@ class TestSubAgents(unittest.TestCase):
         self.assertIn("depth cap reached", out)
 
 
+class TestDebate(unittest.TestCase):
+    # Issue #364: writer drafts, critic attacks, writer revises -
+    # before the final answer, with read-only children throughout.
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.printed = []
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=self.printed.append)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_writer_critic_revision_round_trip(self):
+        provider = la.FakeProvider([
+            "Draft: the cache is keyed by path.",
+            "Critique: the draft never says when entries expire.",
+            "Final: the cache is keyed by path and expires after 60s.",
+        ])
+        self.ctx.provider = provider
+        out = la.run_tool(self.ctx, "debate",
+                          {"question": "How does the cache work?"})
+        self.assertEqual(provider.calls, 3)
+        self.assertIn("[debate: writer -> critic -> writer, 1 round(s)]",
+                      out)
+        self.assertLess(out.index("## Draft"), out.index("## Critique"))
+        self.assertLess(out.index("## Critique"),
+                        out.index("## Final answer"))
+        self.assertIn("expires after 60s", out)
+
+    def test_caller_draft_skips_the_writer_draft(self):
+        provider = la.FakeProvider([
+            "Critique: no expiry mentioned.",
+            "Final: keyed by path, expires after 60s.",
+        ])
+        self.ctx.provider = provider
+        out = la.tool_debate(self.ctx, "How does the cache work?",
+                             draft="Draft: keyed by path.")
+        self.assertEqual(provider.calls, 2)
+        self.assertIn("## Draft\nDraft: keyed by path.", out)
+        self.assertIn("expires after 60s", out)
+
+    def test_rounds_are_capped_at_two(self):
+        provider = la.FakeProvider([
+            "Critique one.", "Revision one.",
+            "Critique two.", "Revision two.",
+        ])
+        self.ctx.provider = provider
+        out = la.tool_debate(self.ctx, "Q?", draft="Draft.",
+                             rounds=9)
+        self.assertEqual(provider.calls, 4)
+        self.assertIn("2 round(s)", out)
+        self.assertIn("## Critique (round 2)", out)
+        self.assertIn("Revision two.", out)
+
+    def test_critic_failure_returns_draft_with_a_note(self):
+        self.ctx.provider = la.FakeProvider([])
+        with patch.object(la, "_run_child_agent",
+                          side_effect=RuntimeError("critic down")):
+            out = la.tool_debate(self.ctx, "Q?", draft="My draft.")
+        self.assertFalse(out.startswith("error:"))
+        self.assertIn("critic failed in round 1", out)
+        self.assertIn("## Final answer\nMy draft.", out)
+
+    def test_revision_failure_keeps_draft_and_critique(self):
+        self.ctx.provider = la.FakeProvider([])
+        answers = iter(["Critique: shaky claim."])
+
+        def fake_child(ctx, task, steps, agent=None, model=None):
+            if agent["name"] == "debate-critic":
+                return next(answers)
+            raise RuntimeError("writer down")
+
+        with patch.object(la, "_run_child_agent", fake_child):
+            out = la.tool_debate(self.ctx, "Q?", draft="My draft.")
+        self.assertIn("revision failed in round 1", out)
+        self.assertIn("Critique: shaky claim.", out)
+        self.assertIn("## Final answer\nMy draft.", out)
+
+    def test_validation_and_no_provider_are_clean_errors(self):
+        self.assertIn("non-empty question",
+                      la.tool_debate(self.ctx, "  "))
+        self.assertIn("non-empty string",
+                      la.tool_debate(self.ctx, "Q?", draft=" "))
+        self.assertIn("no provider",
+                      la.tool_debate(self.ctx, "Q?", draft="Draft."))
+
+    def test_depth_cap_and_children_are_read_only(self):
+        self.ctx.provider = la.FakeProvider([])
+        self.ctx.depth = 2
+        out = la.tool_debate(self.ctx, "Q?", draft="Draft.")
+        self.assertIn("depth cap reached", out)
+        self.ctx.depth = 0
+        seen = []
+
+        def fake_child(ctx, task, steps, agent=None, model=None):
+            seen.append((agent, task))
+            return "text %d" % len(seen)
+
+        with patch.object(la, "_run_child_agent", fake_child):
+            la.tool_debate(self.ctx, "The question?", draft="The draft.")
+        self.assertEqual([a["name"] for a, _ in seen],
+                         ["debate-critic", "debate-writer"])
+        for agent, _task in seen:
+            self.assertEqual(agent["allowed_tools"], la.READ_ONLY_TOOLS)
+            self.assertTrue(la.WRITE_TOOLS
+                            <= set(agent["disallowed_tools"]))
+            self.assertIn("debate", agent["disallowed_tools"])
+            self.assertIn("spawn_agent", agent["disallowed_tools"])
+        # the critic sees question + draft; the revision sees all three
+        self.assertIn("The question?", seen[0][1])
+        self.assertIn("The draft.", seen[0][1])
+        self.assertIn("text 1", seen[1][1])
+
+    def test_spec_and_dry_run_preview(self):
+        specs = {s["name"]: s for s in la.TOOL_SPECS}
+        props, required = la._spec_schema(specs["debate"])
+        self.assertEqual(required, ["question"])
+        self.assertIn("draft", props)
+        self.assertIn("debate", la.DRY_RUN_TOOLS)
+        self.assertNotIn("debate", la.READ_ONLY_TOOLS)
+        provider = la.FakeProvider([])
+        ctx = la.Context(self.root, auto_yes=True, dry_run=True,
+                         print_fn=self.printed.append)
+        ctx.provider = provider
+        out = la.run_tool(ctx, "debate", {"question": "Q?"})
+        self.assertIn("dry-run: would run debate", out)
+        self.assertEqual(provider.calls, 0)
+
+
 class TestNestedSubAgents(unittest.TestCase):
     # Issue #59: sub-agents may spawn their own sub-agents up to a
     # configurable depth cap (default 2 levels below the main agent,
