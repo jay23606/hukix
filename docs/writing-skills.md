@@ -141,6 +141,12 @@ Complete examples ship in this repo, under `.hukix/skills/`:
 - `agent-self-evaluation` — adapt the ECC agent-self-evaluation
   skill: self-rate a non-trivial task's output on 5 axes with
   evidence.
+- `codebase-onboarding` — first contact with an unfamiliar repo:
+  read the README and CONTRIBUTING, find the entry points and the
+  test command, run the suite for a baseline before editing, map the
+  layout and conventions, and fill in the onboarding report (the
+  worked example is this repo). Adapted for Hukix from the ECC
+  `codebase-onboarding` skill (affaan-m/ECC), in original wording.
 
 Load any one in a session with `use_skill` and read it as the
 finished article before writing your own.

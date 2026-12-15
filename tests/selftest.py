@@ -7006,6 +7006,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("detail-team-process", skills)
         self.assertIn("browser-qa", skills)
         self.assertIn("error-pages", skills)
+        self.assertIn("codebase-onboarding", skills)
         self.assertIn("security-review", skills)
         self.assertIn("python-testing", skills)
         self.assertIn("python-patterns", skills)
@@ -7027,7 +7028,7 @@ class TestSkills(unittest.TestCase):
                      "self-teacher", "api-connector-builder",
                      "agent-self-evaluation", "detail-team-process",
                      "browser-qa", "error-pages", "security-review",
-                     "python-testing",
+                     "codebase-onboarding", "python-testing",
                      "python-patterns",
                      "sitemap-care",
                      "schema-markup", "admin-panel", "payment-flow",
@@ -7100,6 +7101,14 @@ class TestSkills(unittest.TestCase):
         self.assertIn("search box", ep_body)
         self.assertIn("When NOT to use", ep_body)
         self.assertLessEqual(len(ep_body), 16000)
+        co_body = skills["codebase-onboarding"]["body"]
+        self.assertIn("ECC", co_body)
+        self.assertIn("When NOT to use", co_body)
+        self.assertIn("CONTRIBUTING", co_body)
+        self.assertIn("entry point", co_body)
+        self.assertIn("tests.selftest", co_body)
+        self.assertIn("Onboarding report", co_body)
+        self.assertLessEqual(len(co_body), 16000)
         # python-testing (fixes #510): adapted from ECC, rewritten
         # for the Hukix selftest gate — runner choice, boundary-only
         # mocking, parametrised cases, behaviour names, and the
@@ -7306,6 +7315,9 @@ class TestSkills(unittest.TestCase):
         out = la.run_tool(ctx, "use_skill", {"name": "browser-qa"})
         self.assertIn("serve_site", out)
         self.assertIn("Report evidence, not vibes", out)
+        out = la.run_tool(ctx, "use_skill",
+                          {"name": "codebase-onboarding"})
+        self.assertIn("Onboarding report", out)
         out = la.run_tool(ctx, "use_skill", {"name": "python-testing"})
         self.assertIn("tests/selftest.py", out)
         self.assertIn("When NOT to use", out)
