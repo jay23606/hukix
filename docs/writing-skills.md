@@ -85,6 +85,10 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   refused, reference-audio quality checked before cloning, every
   output watermarked and disclosed as AI-generated, and biometric
   voice data deleted on request, never retained silently.
+- `email-delivery` — set up SPF, DKIM and DMARC so site email
+  arrives: SPF listing only real senders, DKIM signing on every
+  stream, DMARC from `p=none` with reports read before enforcing,
+  aligned From domain, proved on a real mailbox check.
 - `api-connector-builder` — add an API connector or provider by
   matching the host repo's existing integration pattern (adapted
   from ECC for Hukix's provider, MCP, tool and plugin surfaces).
