@@ -6996,6 +6996,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("python-patterns", skills)
         self.assertIn("sitemap-care", skills)
         self.assertIn("schema-markup", skills)
+        self.assertIn("admin-panel", skills)
         self.assertIn("redirect-map", skills)
         self.assertIn("mermaid-diagrams", skills)
         self.assertIn("research-writing", skills)
@@ -7011,7 +7012,8 @@ class TestSkills(unittest.TestCase):
                      "browser-qa", "error-pages", "python-testing",
                      "python-patterns",
                      "sitemap-care",
-                     "schema-markup", "mermaid-diagrams",
+                     "schema-markup", "admin-panel",
+                     "mermaid-diagrams",
                      "research-writing", "redirect-map",
                      "voice-clone", "email-delivery", "voice-clone", "typescript-patterns", "backup-site",
                      "tdd-workflow"):
@@ -7111,6 +7113,11 @@ class TestSkills(unittest.TestCase):
         for needle in ('JSON-LD', 'visitor can see', 'priceCurrency', 'aggregateRating', 'Rich Results Test', 'When NOT to use'):
             self.assertIn(needle, schema_markup_body, needle)
         self.assertLessEqual(len(schema_markup_body), 16000)
+        # admin-panel (fixes #543): detailed web skill —
+        admin_panel_body = skills["admin-panel"]["body"]
+        for needle in ('audit log', 'Least-privilege', 'destructive', 'sitemap', 'When NOT to use'):
+            self.assertIn(needle, admin_panel_body, needle)
+        self.assertLessEqual(len(admin_panel_body), 16000)
         # redirect-map (fixes #539): detailed web skill —
         redirect_map_body = skills["redirect-map"]["body"]
         for needle in ('One hop', '301', 'version control', 'loops', 'internal links', 'When NOT to use'):
@@ -7229,6 +7236,8 @@ class TestSkills(unittest.TestCase):
         self.assertIn("canonical indexable", out)
         out = la.run_tool(ctx, "use_skill", {"name": "schema-markup"})
         self.assertIn("visitor can see", out)
+        out = la.run_tool(ctx, "use_skill", {"name": "admin-panel"})
+        self.assertIn("audit log", out)
         out = la.run_tool(ctx, "use_skill", {"name": "redirect-map"})
         self.assertIn("One hop", out)
         out = la.run_tool(ctx, "use_skill",
