@@ -6995,6 +6995,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("python-testing", skills)
         self.assertIn("sitemap-care", skills)
         self.assertIn("schema-markup", skills)
+        self.assertIn("redirect-map", skills)
         self.assertIn("mermaid-diagrams", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
                      "accessibility", "agent-security-hardening",
@@ -7002,7 +7003,8 @@ class TestSkills(unittest.TestCase):
                      "agent-self-evaluation", "detail-team-process",
                      "browser-qa", "error-pages", "python-testing",
                      "sitemap-care",
-                     "schema-markup", "mermaid-diagrams"):
+                     "schema-markup", "mermaid-diagrams",
+                     "redirect-map"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -7089,6 +7091,11 @@ class TestSkills(unittest.TestCase):
         for needle in ('JSON-LD', 'visitor can see', 'priceCurrency', 'aggregateRating', 'Rich Results Test', 'When NOT to use'):
             self.assertIn(needle, schema_markup_body, needle)
         self.assertLessEqual(len(schema_markup_body), 16000)
+        # redirect-map (fixes #539): detailed web skill —
+        redirect_map_body = skills["redirect-map"]["body"]
+        for needle in ('One hop', '301', 'version control', 'loops', 'internal links', 'When NOT to use'):
+            self.assertIn(needle, redirect_map_body, needle)
+        self.assertLessEqual(len(redirect_map_body), 16000)
 
         mermaid_diagrams_body = skills["mermaid-diagrams"]["body"]
         self.assertIn("flowchart", mermaid_diagrams_body)
@@ -7147,6 +7154,8 @@ class TestSkills(unittest.TestCase):
         self.assertIn("canonical indexable", out)
         out = la.run_tool(ctx, "use_skill", {"name": "schema-markup"})
         self.assertIn("visitor can see", out)
+        out = la.run_tool(ctx, "use_skill", {"name": "redirect-map"})
+        self.assertIn("One hop", out)
         out = la.run_tool(ctx, "use_skill",
                           {"name": "agent-security-hardening"})
         self.assertIn("data, not", out)
