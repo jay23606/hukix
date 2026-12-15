@@ -89,6 +89,10 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   sides: client validation for speed, server validation for truth,
   same rules from one source, inline errors tied to fields, never
   trust hidden fields or prices from the client.
+- `upload-safety` — add or review file uploads that cannot hurt
+  the server or other users: allowlist types by content, size
+  limits server-side, storage outside the web root or under random
+  names, safe content-type on serve, per-user quotas.
 - `link-check` — hunt broken links in a generated or existing
   site: crawl internal links including anchors, check external
   links with a timeout, report the linking page for every broken
