@@ -89,6 +89,13 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   arrives: SPF listing only real senders, DKIM signing on every
   stream, DMARC from `p=none` with reports read before enforcing,
   aligned From domain, proved on a real mailbox check.
+- `typescript-patterns` — write or review TypeScript for the VS
+  Code extension and generated Next.js scaffolds: strict mode,
+  discriminated unions for tool results, `unknown` over `any` at
+  boundaries, type guards for API payloads, exhaustive `never`
+  switch checks. Adapted for Hukix from the ECC
+  `typescript-patterns` skill (affaan-m/ECC), rewritten from
+  scratch.
 - `api-connector-builder` — add an API connector or provider by
   matching the host repo's existing integration pattern (adapted
   from ECC for Hukix's provider, MCP, tool and plugin surfaces).
