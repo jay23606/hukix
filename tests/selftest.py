@@ -7017,6 +7017,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("redirect-map", skills)
         self.assertIn("speed-audit", skills)
         self.assertIn("form-safety", skills)
+        self.assertIn("upload-safety", skills)
         self.assertIn("link-check", skills)
         self.assertIn("mermaid-diagrams", skills)
         self.assertIn("research-writing", skills)
@@ -7047,7 +7048,7 @@ class TestSkills(unittest.TestCase):
                      "document-to-markdown",
                      "postgres-patterns", "mobile-first",
                      "speed-audit", "image-optimize",
-                     "form-safety"):
+                     "form-safety", "upload-safety"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -7197,6 +7198,11 @@ class TestSkills(unittest.TestCase):
         for needle in ('Client validation for speed', 'Server validation for truth', 'one source', 'Inline errors', 'hidden fields', 'tampered', 'Worked example', 'Proof check', 'When NOT to use'):
             self.assertIn(needle, form_safety_body, needle)
         self.assertLessEqual(len(form_safety_body), 16000)
+        # upload-safety (fixes #541): detailed web skill —
+        upload_safety_body = skills["upload-safety"]["body"]
+        for needle in ('allowlist', 'by content', 'outside the web root', 'random names', 'quotas', 'renamed executable', 'Worked example', 'Proof check', 'When NOT to use'):
+            self.assertIn(needle, upload_safety_body, needle)
+        self.assertLessEqual(len(upload_safety_body), 16000)
 
         # mobile-first (fixes #536): detailed web skill —
         mobile_first_body = skills["mobile-first"]["body"]
@@ -7358,6 +7364,8 @@ class TestSkills(unittest.TestCase):
         self.assertIn("Measure before optimising", out)
         out = la.run_tool(ctx, "use_skill", {"name": "form-safety"})
         self.assertIn("Server validation for truth", out)
+        out = la.run_tool(ctx, "use_skill", {"name": "upload-safety"})
+        self.assertIn("Allowlist types by content", out)
         out = la.run_tool(ctx, "use_skill", {"name": "link-check"})
         self.assertIn("linking page", out)
         out = la.run_tool(ctx, "use_skill", {"name": "mobile-first"})
