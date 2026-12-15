@@ -118,6 +118,11 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   arrives: SPF listing only real senders, DKIM signing on every
   stream, DMARC from `p=none` with reports read before enforcing,
   aligned From domain, proved on a real mailbox check.
+- `route-guard` — protect a web app's private routes: the server
+  checks auth on every private route (never UI-only hiding),
+  unauthenticated visitors redirect to login with a validated return
+  URL (API routes answer 401 instead), 403 vs 404 is chosen
+  deliberately, and direct-URL access while logged out is tested.
 - `typescript-patterns` — write or review TypeScript for the VS
   Code extension and generated Next.js scaffolds: strict mode,
   discriminated unions for tool results, `unknown` over `any` at
