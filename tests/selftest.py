@@ -14413,6 +14413,152 @@ class TestSessionTokenBudget(unittest.TestCase):
         self.assertEqual(provider.calls, 2)
 
 
+
+class TestTaskBudget(unittest.TestCase):
+    """Per-task token/cost budget with hard stop (fixes #385):
+    --task-token-budget / --task-budget-usd cap ONE task (one turn,
+    sub-agents included) and reset for the next task, unlike the
+    cumulative session caps."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.printed = []
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=self.printed.append)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _run_main(self, provider, argv):
+        if not hasattr(provider, "model"):
+            provider.model = "mock-1"
+        with patch.object(la, "make_provider", return_value=provider):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = la.main(["--cwd", str(self.root)] + argv)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_task_token_budget_warns_then_hard_stops(self):
+        provider = ScriptedProvider([
+            {"text": "Writing.", "tool_calls": [
+                call("1", "write_file", {"path": "a.py",
+                                         "content": "x = 1\n"})],
+             # 850 of 1000 task tokens: past the 80% warning.
+             "usage": {"input": 600, "output": 250}},
+            {"text": "Writing more.", "tool_calls": [
+                call("2", "write_file", {"path": "b.py",
+                                         "content": "y = 2\n"})],
+             # 1050 task tokens: past the budget itself.
+             "usage": {"input": 100, "output": 100}},
+            {"text": "done", "tool_calls": []},
+        ])
+        la.agent_turn(provider, self.ctx, [], "go",
+                      task_token_budget=1000)
+        self.assertEqual(self.ctx.last_turn_outcome, "token_limit")
+        self.assertEqual(provider.calls, 2)
+        self.assertTrue((self.root / "a.py").is_file())
+        self.assertTrue((self.root / "b.py").is_file())
+        printed = "\n".join(self.printed)
+        self.assertIn("task token budget warning", printed)
+        self.assertIn("850 of 1000 task tokens", printed)
+        self.assertIn("stopped: task token budget of 1000", printed)
+        self.assertIn("task tokens: 1050/1000", printed)
+
+    def test_task_token_budget_resets_for_next_task(self):
+        # Cumulative usage ends far past the budget, but each task
+        # gets a fresh allowance: the second task still runs.
+        first = ScriptedProvider([
+            {"text": "Writing.", "tool_calls": [
+                call("1", "write_file", {"path": "a.py",
+                                         "content": "x = 1\n"})],
+             "usage": {"input": 600, "output": 500}},
+            {"text": "done", "tool_calls": []},
+        ])
+        la.agent_turn(first, self.ctx, [], "go", task_token_budget=1000)
+        self.assertEqual(self.ctx.last_turn_outcome, "token_limit")
+        second = ScriptedProvider([
+            {"text": "done", "tool_calls": [],
+             "usage": {"input": 10, "output": 5}},
+        ])
+        la.agent_turn(second, self.ctx, [], "again",
+                      task_token_budget=1000)
+        self.assertEqual(self.ctx.last_turn_outcome, "completed")
+        self.assertEqual(second.calls, 1)
+
+    def test_task_budget_usd_hard_stops_and_resets(self):
+        provider = _ExpensiveProvider()
+        la.agent_turn(provider, self.ctx, [], "go", task_budget_usd=1.0)
+        self.assertEqual(self.ctx.last_turn_outcome, "budget_cap")
+        self.assertEqual(provider.calls, 1)
+        self.assertTrue((self.root / "app.py").is_file())
+        printed = "\n".join(self.printed)
+        self.assertIn("stopped: task budget cap of $1.00", printed)
+        self.assertIn("estimated task spend", printed)
+        # Session spend is already past $1, but a new task starts
+        # with a fresh task allowance and completes.
+        second = ScriptedProvider([{"text": "done", "tool_calls": []}])
+        la.agent_turn(second, self.ctx, [], "again",
+                      task_budget_usd=1.0)
+        self.assertEqual(self.ctx.last_turn_outcome, "completed")
+        self.assertEqual(second.calls, 1)
+
+    def test_child_agent_shares_remaining_task_budget(self):
+        provider = ScriptedProvider([
+            {"text": "", "tool_calls": [
+                call("1", "spawn_agent",
+                     {"task": "write app.py", "max_steps": 5})]},
+            {"text": "Writing.", "tool_calls": [
+                call("2", "write_file", {"path": "app.py",
+                                         "content": "x = 1\n"})],
+             "usage": {"input": 600, "output": 500}},
+            {"text": "done", "tool_calls": []},
+        ])
+        la.agent_turn(provider, self.ctx, [], "go",
+                      task_token_budget=1000)
+        self.assertEqual(self.ctx.last_turn_outcome, "token_limit")
+        self.assertEqual((self.ctx.usage_input, self.ctx.usage_output),
+                         (600, 500))
+        self.assertTrue((self.root / "app.py").is_file())
+        self.assertEqual(provider.calls, 2)
+
+    def test_task_budget_config_validation(self):
+        self.assertIn("task_token_budget", la.CONFIG_KEYS)
+        self.assertIn("task_budget_usd", la.CONFIG_KEYS)
+        _w, errors = la.validate_config_data(
+            {"task_token_budget": 1000, "task_budget_usd": 2.5}, "x")
+        self.assertEqual(errors, [])
+        for key, bad in (("task_token_budget", 0),
+                         ("task_token_budget", -1),
+                         ("task_token_budget", "x"),
+                         ("task_token_budget", True),
+                         ("task_budget_usd", 0),
+                         ("task_budget_usd", -1),
+                         ("task_budget_usd", "x"),
+                         ("task_budget_usd", True)):
+            _w, errors = la.validate_config_data({key: bad}, "x")
+            self.assertTrue(errors, (key, bad))
+
+    def test_task_budget_flags_exit_codes(self):
+        rc, _out, err = self._run_main(
+            _ExpensiveProvider(), ["--task-budget-usd", "1", "do it"])
+        self.assertEqual(rc, 3)
+        self.assertIn("task budget cap", err)
+        rc, out, _err = self._run_main(
+            _ExpensiveProvider(),
+            ["--json", "--task-token-budget", "1000", "do it"])
+        self.assertEqual(rc, 3)
+        data = json.loads(out)
+        self.assertEqual(data["outcome"], "token_limit")
+        self.assertEqual(data["exit_code"], 3)
+        for argv in (["--task-token-budget", "0", "do it"],
+                     ["--task-budget-usd", "0", "do it"]):
+            rc, _out, err = self._run_main(
+                ScriptedProvider([{"text": "done", "tool_calls": []}]),
+                argv)
+            self.assertEqual(rc, 2, argv)
+            self.assertIn("task", err)
+
 class _EditThenFailProvider:
     """Scripted provider: reads, edits, then dies like a provider
     outage on the next call (fixes #80)."""

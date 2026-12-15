@@ -105,6 +105,7 @@ hukix --run-automations                     # run every due automation once (for
 hukix --system-prompt "You are terse." "..."       # replace the built-in system prompt
 hukix --append-system-prompt-file extra.md "..."   # append after the memory file
 hukix --session-token-budget 200000 "..."  # cap cumulative session tokens (warns at 80%, stops cleanly at the budget)
+hukix --task-token-budget 50000 --task-budget-usd 2 "..."  # cap each single task's tokens/spend (hard stop, resets next task)
 hukix --output-format json "..."            # one-shot; single JSON result object at exit
 hukix --output-format stream-json "..."     # one-shot; NDJSON events as they happen
 ```
