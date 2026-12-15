@@ -52,6 +52,9 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   without leaking internals, both keep the site frame and return
   honest status codes (no soft-404s), with the 500 logged with
   context server-side.
+- `seo-basics` — check titles, descriptions, canonical URLs, crawler
+  access and Open Graph previews for public pages, with a worked
+  example that connects the delivered HTML to the sitemap.
 - `sitemap-care` — create, fix or review a site's XML sitemap:
   only canonical indexable URLs, `lastmod` only on real change,
   split past 50k URLs, submit in Search Console and watch coverage

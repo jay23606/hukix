@@ -6975,6 +6975,20 @@ class TestSkills(unittest.TestCase):
         self.assertIn("- seo-audit: Audit a site's SEO", cat)
         self.assertEqual(la.skills_catalogue({}), "")
 
+    def test_shipped_seo_basics_example_loads(self):
+        ctx = la.Context(str(REPO_ROOT), print_fn=lambda s: None)
+        ctx.skills = la.load_skills(REPO_ROOT)
+        self.assertIn("seo-basics", ctx.skills)
+        description = ctx.skills["seo-basics"]["description"]
+        self.assertLessEqual(len(description), 120)
+        self.assertIn("public pages", description)
+
+        output = la.run_tool(ctx, "use_skill", {"name": "seo-basics"})
+        for marker in ("rel=\"canonical\"", "robots.txt", "sitemap.xml",
+                       "og:image", "Proof check"):
+            with self.subTest(marker=marker):
+                self.assertIn(marker, output)
+
     def test_shipped_examples_load(self):
         # The worked examples from docs/writing-skills.md ship in the
         # repo's own .hukix/skills/ and must parse through the real
