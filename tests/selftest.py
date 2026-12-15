@@ -6998,6 +6998,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("redirect-map", skills)
         self.assertIn("mermaid-diagrams", skills)
         self.assertIn("research-writing", skills)
+        self.assertIn("voice-clone", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
                      "accessibility", "agent-security-hardening",
                      "self-teacher", "api-connector-builder",
@@ -7005,7 +7006,8 @@ class TestSkills(unittest.TestCase):
                      "browser-qa", "error-pages", "python-testing",
                      "sitemap-care",
                      "schema-markup", "mermaid-diagrams",
-                     "research-writing", "redirect-map"):
+                     "research-writing", "redirect-map",
+                     "voice-clone"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -7117,6 +7119,16 @@ class TestSkills(unittest.TestCase):
         self.assertIn("stateDiagram", mermaid_diagrams_body)
         self.assertIn("When NOT to use", mermaid_diagrams_body)
         self.assertLessEqual(len(mermaid_diagrams_body), 16000)
+        # voice-clone (fixes #509): consent/ownership hard gate
+        # first, impersonation refused, reference-audio quality,
+        # watermark/disclosure, biometric deletion on request.
+        vc_body = skills["voice-clone"]["body"]
+        for needle in ("hard gate", "impersonation", "consent",
+                       "reference audio", "watermark", "AI-generated",
+                       "biometric", "delete", "When NOT to use",
+                       "Checklist"):
+            self.assertIn(needle, vc_body, needle)
+        self.assertLessEqual(len(vc_body), 16000)
 
     def test_shipped_api_connector_builder_is_hukix_native(self):
         # Adapted from ECC (fixes #406): the shipped skill must name
@@ -7196,6 +7208,9 @@ class TestSkills(unittest.TestCase):
         out = la.run_tool(ctx, "use_skill", {"name": "research-writing"})
         self.assertIn("Outline before prose", out)
         self.assertIn("evidence gaps", out)
+        out = la.run_tool(ctx, "use_skill", {"name": "voice-clone"})
+        self.assertIn("hard gate", out)
+        self.assertIn("When NOT to use", out)
 
     def test_agent_self_evaluation_skill_files(self):
         # The adapted ECC agent-self-evaluation skill ships with its
