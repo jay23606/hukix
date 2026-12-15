@@ -18972,6 +18972,88 @@ class TestCostLens(unittest.TestCase):
         self.assertNotIn("cost_lens", la.WRITE_TOOLS)
 
 
+class TestThinkingCompiler(unittest.TestCase):
+    # Issue #367: thinking_compiler predicts obvious runtime errors
+    # from the AST before the code runs — parsed, never executed.
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="hukix-thinking-")
+        self.root = Path(self.tmp)
+        self.ctx = la.Context(self.tmp, print_fn=lambda text: None)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def write_py(self, rel, text):
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def test_predicts_the_obvious_errors(self):
+        self.write_py("bad.py",
+                      "def add(a, b=2):\n"
+                      "    return a + b\n"
+                      "def collect(item, bucket=[]):\n"
+                      "    bucket.append(item)\n"
+                      "    return bucket\n"
+                      "x = 10 / 0\n"
+                      "y = missing_name + 1\n"
+                      "z = add(1, 2, 3)\n"
+                      "w = add()\n"
+                      "if x == None:\n"
+                      "    pass\n"
+                      "def f():\n"
+                      "    return 1\n"
+                      "    print('never')\n")
+        out = la.tool_thinking_compiler(self.ctx, path="bad.py")
+        self.assertIn("[certain] bad.py:6: ZeroDivisionError", out)
+        self.assertIn("[likely] bad.py:7: NameError", out)
+        self.assertIn("'missing_name'", out)
+        self.assertIn("add() takes at most 2", out)
+        self.assertIn("add() needs at least 1", out)
+        self.assertIn("mutable default argument in collect()", out)
+        self.assertIn("== None", out)
+        self.assertIn("unreachable code", out)
+
+    def test_clean_code_and_snippet_mode(self):
+        self.write_py("clean.py",
+                      "import os\n"
+                      "def greet(name, punct='!'):\n"
+                      "    return 'hi ' + name + punct\n"
+                      "vals = [greet(n) for n in ['a', 'b']]\n"
+                      "print(os.path.join('a', 'b'), len(vals))\n")
+        out = la.tool_thinking_compiler(self.ctx, path="clean.py")
+        self.assertIn("no obvious runtime errors predicted", out)
+        self.assertIn("not a proof", out)
+        out = la.tool_thinking_compiler(self.ctx, code="x = 1 / 0\n")
+        self.assertIn("[certain] <code>:1: ZeroDivisionError", out)
+        out = la.tool_thinking_compiler(self.ctx, code="def broken(:\n")
+        self.assertIn("SyntaxError predicted", out)
+
+    def test_directory_scan_and_validation(self):
+        self.write_py("pkg/a.py", "print(nope)\n")
+        self.write_py("pkg/b.py", "print([1, 2][5])\n")
+        out = la.tool_thinking_compiler(self.ctx, path="pkg")
+        self.assertIn("NameError", out)
+        self.assertIn("IndexError predicted", out)
+        with self.assertRaises(la.ToolError):
+            la.tool_thinking_compiler(self.ctx, path="../outside.py")
+        with self.assertRaises(la.ToolError):
+            la.tool_thinking_compiler(self.ctx, path="missing.py")
+        self.write_py("notes.txt", "x = 1 / 0\n")
+        with self.assertRaises(la.ToolError):
+            la.tool_thinking_compiler(self.ctx, path="notes.txt")
+        with self.assertRaises(la.ToolError):
+            la.tool_thinking_compiler(self.ctx, code="   ")
+
+    def test_registered_read_only(self):
+        self.assertIn("thinking_compiler",
+                      {s["name"] for s in la.TOOL_SPECS})
+        self.assertIn("thinking_compiler", la.TOOL_FUNCS)
+        self.assertIn("thinking_compiler", la.READ_ONLY_TOOLS)
+        self.assertNotIn("thinking_compiler", la.WRITE_TOOLS)
+
+
 class TestSilentHelper(unittest.TestCase):
     # Issue #363: silent_helper is a quiet error watch over project
     # logs — it reports only problems not seen on earlier checks.

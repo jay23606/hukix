@@ -278,6 +278,8 @@ reported as unclassified with its strongest signal line, never
 given an invented cause. `/explain <error>` in the REPL runs the
 same explanation without a model call.
 
+The `thinking_compiler` tool predicts obvious runtime errors in Python code before it runs: it parses the code with `ast` (never executes it) and reports, with file and line, syntax errors, division by a literal zero, names loaded but never defined in the file, calls to same-file functions with the wrong number of arguments, out-of-range literal indexes, mutable default arguments, `== None`/`True`/`False` comparisons and unreachable code, each labelled certain, likely or warning. Pass `code` to check a snippet or `path` for a `.py` file or a directory of them (confined to the project root, capped at 200 files). It is read-only and deterministic, so it works in plan mode and for the read-only sub-agent roles; a clean report means no obvious error was found, not that the code is correct.
+
 ## Configuration file (`.hukix.json`)
 
 Three layers load in precedence order — user, project, project-local —
