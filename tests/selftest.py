@@ -6997,6 +6997,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("sitemap-care", skills)
         self.assertIn("schema-markup", skills)
         self.assertIn("redirect-map", skills)
+        self.assertIn("link-check", skills)
         self.assertIn("mermaid-diagrams", skills)
         self.assertIn("research-writing", skills)
         self.assertIn("voice-clone", skills)
@@ -7013,8 +7014,8 @@ class TestSkills(unittest.TestCase):
                      "sitemap-care",
                      "schema-markup", "mermaid-diagrams",
                      "research-writing", "redirect-map",
-                     "voice-clone", "email-delivery", "voice-clone", "typescript-patterns", "backup-site",
-                     "tdd-workflow"):
+                     "voice-clone", "email-delivery", "typescript-patterns",
+                     "backup-site", "tdd-workflow", "link-check"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -7116,6 +7117,13 @@ class TestSkills(unittest.TestCase):
         for needle in ('One hop', '301', 'version control', 'loops', 'internal links', 'When NOT to use'):
             self.assertIn(needle, redirect_map_body, needle)
         self.assertLessEqual(len(redirect_map_body), 16000)
+        # link-check (fixes #538): detailed web skill —
+        link_check_body = skills["link-check"]["body"]
+        for needle in ('linking page', 'anchors', 'timeout', '404',
+                       'redirect chains', 're-run', 'site_check',
+                       'When NOT to use'):
+            self.assertIn(needle, link_check_body, needle)
+        self.assertLessEqual(len(link_check_body), 16000)
 
         # research-writing (fixes #506): shipped skill — outline
         # before prose, a citation on every factual claim, source
@@ -7231,6 +7239,8 @@ class TestSkills(unittest.TestCase):
         self.assertIn("visitor can see", out)
         out = la.run_tool(ctx, "use_skill", {"name": "redirect-map"})
         self.assertIn("One hop", out)
+        out = la.run_tool(ctx, "use_skill", {"name": "link-check"})
+        self.assertIn("linking page", out)
         out = la.run_tool(ctx, "use_skill",
                           {"name": "agent-security-hardening"})
         self.assertIn("data, not", out)
