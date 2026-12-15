@@ -7002,6 +7002,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("email-delivery", skills)
         self.assertIn("typescript-patterns", skills)
         self.assertIn("backup-site", skills)
+        self.assertIn("tdd-workflow", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
                      "accessibility", "agent-security-hardening",
                      "self-teacher", "api-connector-builder",
@@ -7010,7 +7011,8 @@ class TestSkills(unittest.TestCase):
                      "sitemap-care",
                      "schema-markup", "mermaid-diagrams",
                      "research-writing", "redirect-map",
-                     "voice-clone", "email-delivery", "voice-clone", "typescript-patterns", "backup-site"):
+                     "voice-clone", "email-delivery", "voice-clone", "typescript-patterns", "backup-site",
+                     "tdd-workflow"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -7153,6 +7155,18 @@ class TestSkills(unittest.TestCase):
         for needle in ('files AND database', 'off the same server', 'test-restore', 'scratch', 'checksum', 'row-count', 'Worked example', 'Proof check', 'When NOT to use'):
             self.assertIn(needle, backup_site_body, needle)
         self.assertLessEqual(len(backup_site_body), 16000)
+        # tdd-workflow (fixes #523): adapted from ECC, rewritten for
+        # Hukix's run-before-ship rule — red-green-refactor, the
+        # failing test from the acceptance criteria, one behaviour
+        # per test, refactor only on green, honest limits.
+        tdd_body = skills["tdd-workflow"]["body"]
+        for needle in ("ECC", "red-green-refactor",
+                       "acceptance criteria", "One behaviour per test",
+                       "Refactor only on green", "When NOT to use",
+                       "Spikes", "throwaway", "loophalt_scan",
+                       "tests/selftest.py"):
+            self.assertIn(needle, tdd_body, needle)
+        self.assertLessEqual(len(tdd_body), 16000)
 
     def test_shipped_api_connector_builder_is_hukix_native(self):
         # Adapted from ECC (fixes #406): the shipped skill must name
