@@ -68,6 +68,11 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   or restructure: one hop from old to final, 301 for permanent
   moves, the table kept in version control, loops and chains checked
   mechanically, internal links updated to final URLs.
+- `link-check` — hunt broken links in a generated or existing
+  site: crawl internal links including anchors, check external
+  links with a timeout, report the linking page for every broken
+  target, tell 404s from redirect chains, and re-run the whole
+  crawl after fixes until it comes back clean.
 - `python-testing` — write Python tests that catch regressions,
   Hukix selftests first: match the project's runner (unittest here,
   pytest where the project already uses it), drive real entry
