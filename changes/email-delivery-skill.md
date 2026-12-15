@@ -1,0 +1,1 @@
+- New `email-delivery` skill (fixes #546): SPF listing only real senders, DKIM signing on every stream, DMARC from `p=none` with reports read before enforcing, aligned From domain, proved by a real mailbox check; registered in the writing-skills guide and covered by the shipped-examples selftests.
