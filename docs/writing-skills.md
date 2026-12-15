@@ -140,6 +140,10 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   green, with honest limits (spikes, throwaway scripts). Adapted
   for Hukix from the ECC `tdd-workflow` skill (affaan-m/ECC),
   rewritten from scratch.
+- `document-to-markdown` — convert PDFs, Word docs, slides,
+  spreadsheets, HTML and scans into clean Markdown without
+  inventing content: preserve headings/tables/lists/links,
+  mark OCR text as OCR, report anything dropped.
 - `api-connector-builder` — add an API connector or provider by
   matching the host repo's existing integration pattern (adapted
   from ECC for Hukix's provider, MCP, tool and plugin surfaces).

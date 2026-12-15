@@ -7024,6 +7024,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("typescript-patterns", skills)
         self.assertIn("backup-site", skills)
         self.assertIn("tdd-workflow", skills)
+        self.assertIn("document-to-markdown", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
                      "accessibility", "agent-security-hardening",
                      "self-teacher", "api-connector-builder",
@@ -7037,7 +7038,8 @@ class TestSkills(unittest.TestCase):
                      "research-writing", "redirect-map",
                      "voice-clone", "email-delivery", "route-guard",
                      "typescript-patterns",
-                     "backup-site", "tdd-workflow", "link-check"):
+                     "backup-site", "tdd-workflow", "link-check",
+                     "document-to-markdown"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -7103,6 +7105,12 @@ class TestSkills(unittest.TestCase):
         self.assertIn("search box", ep_body)
         self.assertIn("When NOT to use", ep_body)
         self.assertLessEqual(len(ep_body), 16000)
+        document_to_markdown_body = skills["document-to-markdown"]["body"]
+        self.assertIn("OCR", document_to_markdown_body)
+        self.assertIn("Never summarise", document_to_markdown_body)
+        self.assertIn("Conversion notes", document_to_markdown_body)
+        self.assertIn("When NOT to use", document_to_markdown_body)
+        self.assertLessEqual(len(document_to_markdown_body), 16000)
         co_body = skills["codebase-onboarding"]["body"]
         self.assertIn("ECC", co_body)
         self.assertIn("When NOT to use", co_body)
