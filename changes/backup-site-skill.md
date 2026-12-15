@@ -1,0 +1,1 @@
+- New `backup-site` skill (fixes #544): scheduled backups of files and database together, copies off the same server, failures monitored, and a cadenced test-restore into a scratch location documented with timing and checksum/row-count comparison; registered in the writing-skills guide and covered by the shipped-examples selftests.
