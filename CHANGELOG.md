@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- `security-review` skill (fixes #515): new shipped skill at
+  `.hukix/skills/security-review/SKILL.md`, adapted from the ECC
+  `security-review` skill and rewritten from scratch — three-line
+  threat model, authz on every new route, secrets never in code
+  or logs, SQL/shell/HTML injection surfaces, justified
+  dependency additions, findings by severity with file/line
+  references; registered in `docs/writing-skills.md` and asserted
+  by the shipped-examples selftest.
+
 - `error-pages` skill (fixes #540): new shipped skill at
   `.hukix/skills/error-pages/SKILL.md` covering helpful 404 pages
   (search/home/popular exits), leak-free 500 pages inside the site
