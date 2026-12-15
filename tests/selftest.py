@@ -7020,6 +7020,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("research-writing", skills)
         self.assertIn("voice-clone", skills)
         self.assertIn("email-delivery", skills)
+        self.assertIn("route-guard", skills)
         self.assertIn("typescript-patterns", skills)
         self.assertIn("backup-site", skills)
         self.assertIn("tdd-workflow", skills)
@@ -7034,7 +7035,8 @@ class TestSkills(unittest.TestCase):
                      "schema-markup", "admin-panel", "payment-flow",
                      "mermaid-diagrams",
                      "research-writing", "redirect-map",
-                     "voice-clone", "email-delivery", "typescript-patterns",
+                     "voice-clone", "email-delivery", "route-guard",
+                     "typescript-patterns",
                      "backup-site", "tdd-workflow", "link-check"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
@@ -7236,6 +7238,13 @@ class TestSkills(unittest.TestCase):
                        "loophalt_scan"):
             self.assertIn(needle, sr_body, needle)
         self.assertLessEqual(len(sr_body), 16000)
+        # route-guard (fixes #530): detailed web skill —
+        rg_body = skills["route-guard"]["body"]
+        for needle in ("return URL", "403", "404", "401",
+                       "logged out", "Worked example", "Proof check",
+                       "When NOT to use"):
+            self.assertIn(needle, rg_body, needle)
+        self.assertLessEqual(len(rg_body), 16000)
 
     def test_shipped_api_connector_builder_is_hukix_native(self):
         # Adapted from ECC (fixes #406): the shipped skill must name
