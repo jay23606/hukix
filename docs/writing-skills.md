@@ -52,6 +52,12 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   without leaking internals, both keep the site frame and return
   honest status codes (no soft-404s), with the 500 logged with
   context server-side.
+- `github-ops` — run the GitHub queue: a small label
+  taxonomy, duplicate search before filing, PRs linked with
+  `Fixes #n`, review requested from the area owner, and stale
+  issues handled without closing real bugs. Adapted for Hukix
+  from the ECC `github-ops` skill (affaan-m/ECC), rewritten
+  from scratch.
 - `seo-basics` — check titles, descriptions, canonical URLs, crawler
   access and Open Graph previews for public pages, with a worked
   example that connects the delivered HTML to the sitemap.
