@@ -79,6 +79,12 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   a Mermaid diagram that stays true to the code: read the real
   modules first, name nodes after them, one diagram per
   question, quote labels with brackets or punctuation.
+- `voice-clone` — create and use a synthetic copy of the user's
+  own voice (narration, dubbing their own video): consent and
+  ownership as a hard gate first, impersonation of anyone else
+  refused, reference-audio quality checked before cloning, every
+  output watermarked and disclosed as AI-generated, and biometric
+  voice data deleted on request, never retained silently.
 - `api-connector-builder` — add an API connector or provider by
   matching the host repo's existing integration pattern (adapted
   from ECC for Hukix's provider, MCP, tool and plugin surfaces).
