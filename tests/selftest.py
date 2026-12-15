@@ -12243,6 +12243,131 @@ class TestDream(unittest.TestCase):
         self.assertIn("DREAMING.md", out)
 
 
+class TestRegretIndex(unittest.TestCase):
+    # Regret Index (issue #371): per-file 0-100 score from size, god
+    # functions, branches, nesting, markers, swallowed errors,
+    # duplication and test mentions, ranked worst first.
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=lambda s: None)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write(self, path, content):
+        la.run_tool(self.ctx, "write_file",
+                    {"path": path, "content": content})
+
+    def test_ranks_messy_file_above_clean_one(self):
+        messy = ["# FIXME this whole module is held together by hope",
+                 "def god(x):"]
+        for i in range(30):
+            messy += ["    if x > %d:" % i, "        x += 1"]
+        messy += ["    try:", "        risky()", "    except Exception:",
+                  "        pass", "    return x", ""]
+        self.write("messy.py", "\n".join(messy))
+        self.write("clean.py", "def add(a, b):\n    return a + b\n")
+        self.write("tests/test_clean.py", "import clean\nimport messy\n")
+        out = la.run_tool(self.ctx, "regret_index", {})
+        self.assertIn("# Regret Index for . —", out)
+        self.assertLess(out.index("messy.py"), out.index("clean.py")
+                        if "clean.py —" in out else len(out))
+        self.assertIn("stale marker", out)
+        self.assertIn("swallowed error", out)
+        self.assertIn("First step:", out)
+        self.assertIn("regret_index", la.READ_ONLY_TOOLS)
+
+    def test_god_function_named_with_location(self):
+        body = "\n".join("    x += %d" % i for i in range(90))
+        self.write("big.py", "def sprawling(x):\n%s\n    return x\n" % body)
+        self.write("tests/test_big.py", "import big\n")
+        out = la.run_tool(self.ctx, "regret_index", {"path": "big.py"})
+        self.assertIn("function sprawling() spans 92 lines "
+                      "(from line 1)", out)
+        self.assertIn("extract one named step out of sprawling()", out)
+
+    def test_no_test_mention_signal(self):
+        body = "\n".join("value_%d = %d" % (i, i) for i in range(60))
+        self.write("guarded.py", body + "\n")
+        self.write("unguarded.py", body + "\n")
+        self.write("tests/test_guarded.py", "import guarded\n")
+        out = la.run_tool(self.ctx, "regret_index", {})
+        self.assertIn("unguarded.py", out)
+        self.assertIn("no test file mentions it", out)
+        self.assertNotIn(" guarded.py —", out)
+
+    def test_clean_tree_scores_zero(self):
+        self.write("tidy.py", "def add(a, b):\n    return a + b\n")
+        self.write("tests/test_tidy.py", "import tidy\n")
+        out = la.run_tool(self.ctx, "regret_index", {})
+        self.assertIn("0/100 (clean)", out)
+        self.assertIn("No regret signals found", out)
+
+    def test_marker_words_in_strings_do_not_count(self):
+        self.write("words.py",
+                   'WORDS = {"FIXME": 0, "TODO": 1}\n'
+                   '"""Handles TODO items."""\n'
+                   "# TODO a real one\n")
+        self.write("tests/test_words.py", "import words\n")
+        out = la.run_tool(self.ctx, "regret_index", {})
+        self.assertIn("1 stale marker (first: TODO at line 3)", out)
+
+    def test_javascript_signals(self):
+        js = ["// HACK copied from the old page",
+              "function load(id) {",
+              "  try { fetch(id); } catch (e) {}"]
+        js += ["  if (id === %d) { return %d; }" % (i, i)
+               for i in range(25)]
+        js += ["  return null;", "}", ""]
+        self.write("page.js", "\n".join(js))
+        out = la.run_tool(self.ctx, "regret_index", {"path": "page.js"})
+        self.assertIn("stale marker", out)
+        self.assertIn("swallowed error", out)
+        self.assertIn("branch points", out)
+
+    def test_skips_ignored_minified_and_symlink_escape(self):
+        self.write(".gitignore", "ignored.py\n")
+        self.write("ignored.py", "# FIXME " + "x" * 10 + "\n"
+                   + "x = 1\n" * 900)
+        self.write("bundle.min.js", "var x=1;" * 5000)
+        self.write("real.py", "def add(a, b):\n    return a + b\n")
+        outside = Path(self.tmp.name).parent / "regret-outside.py"
+        try:
+            outside.write_text("# FIXME outside\n" + "x = 1\n" * 900)
+            try:
+                (self.root / "escape.py").symlink_to(outside)
+            except (OSError, NotImplementedError):
+                pass
+            out = la.run_tool(self.ctx, "regret_index", {})
+        finally:
+            outside.unlink(missing_ok=True)
+        self.assertNotIn("ignored.py", out)
+        self.assertNotIn("bundle.min.js", out)
+        self.assertNotIn("escape.py", out)
+        self.assertIn("Scored 1 source file", out)
+
+    def test_limit_and_errors(self):
+        for name in ("aaa.py", "bbb.py"):
+            self.write(name, "# TODO later\nx = 1\n")
+        out = la.run_tool(self.ctx, "regret_index", {"limit": 1})
+        self.assertIn("showing top 1", out)
+        self.assertEqual(len([ln for ln in out.splitlines()
+                              if ln.startswith("## ")]), 1)
+        # Equal scores break ties by path, deterministically.
+        self.assertIn("aaa.py", out)
+        self.assertIn("not a file or directory",
+                      la.run_tool(self.ctx, "regret_index",
+                                  {"path": "nope"}))
+        self.assertIn("at least 1",
+                      la.run_tool(self.ctx, "regret_index",
+                                  {"limit": 0}))
+        self.assertIn("path escapes the project root",
+                      la.run_tool(self.ctx, "regret_index",
+                                  {"path": "../outside"}))
+
+
 class TestReadPdf(unittest.TestCase):
     # read_pdf tool (issue #317): text out of a local PDF with the
     # standard library only; what it cannot read is said, not guessed.
