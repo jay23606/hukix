@@ -100,6 +100,12 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   files and database together, copies off the same server,
   failures monitored, monthly test-restore into a scratch
   location with timing and checksum/row-count comparison.
+- `tdd-workflow` — build a feature or fix a bug test-first:
+  red-green-refactor in small steps, the failing test written from
+  the acceptance criteria, one behaviour per test, refactor only on
+  green, with honest limits (spikes, throwaway scripts). Adapted
+  for Hukix from the ECC `tdd-workflow` skill (affaan-m/ECC),
+  rewritten from scratch.
 - `api-connector-builder` — add an API connector or provider by
   matching the host repo's existing integration pattern (adapted
   from ECC for Hukix's provider, MCP, tool and plugin surfaces).
