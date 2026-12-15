@@ -6993,6 +6993,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("browser-qa", skills)
         self.assertIn("error-pages", skills)
         self.assertIn("python-testing", skills)
+        self.assertIn("python-patterns", skills)
         self.assertIn("sitemap-care", skills)
         self.assertIn("schema-markup", skills)
         self.assertIn("redirect-map", skills)
@@ -7008,6 +7009,7 @@ class TestSkills(unittest.TestCase):
                      "self-teacher", "api-connector-builder",
                      "agent-self-evaluation", "detail-team-process",
                      "browser-qa", "error-pages", "python-testing",
+                     "python-patterns",
                      "sitemap-care",
                      "schema-markup", "mermaid-diagrams",
                      "research-writing", "redirect-map",
@@ -7089,6 +7091,16 @@ class TestSkills(unittest.TestCase):
                        "deliberately break", "loophalt_scan"):
             self.assertIn(needle, pt_body, needle)
         self.assertLessEqual(len(pt_body), 16000)
+        # python-patterns (fixes #511): adapted from ECC, rewritten
+        # for Hukix — dataclass config, context managers, pathlib,
+        # explicit error types, no mutable defaults, no bare except.
+        pp_body = skills["python-patterns"]["body"]
+        for needle in ("ECC", "dataclass", "context manager",
+                       "pathlib", "ToolError", "mutable default",
+                       "bare `except:`", "default_factory",
+                       "When NOT to use", "loophalt_scan"):
+            self.assertIn(needle, pp_body, needle)
+        self.assertLessEqual(len(pp_body), 16000)
         # sitemap-care (fixes #548): detailed web skill —
         sitemap_care_body = skills["sitemap-care"]["body"]
         for needle in ('canonical indexable', 'lastmod', '50,000', 'Search Console', 'coverage', 'When NOT to use'):
@@ -7259,6 +7271,10 @@ class TestSkills(unittest.TestCase):
 
         out = la.run_tool(ctx, "use_skill", {"name": "backup-site"})
         self.assertIn("test-restore", out)
+        self.assertIn("When NOT to use", out)
+
+        out = la.run_tool(ctx, "use_skill", {"name": "python-patterns"})
+        self.assertIn("dataclass", out)
         self.assertIn("When NOT to use", out)
 
     def test_agent_self_evaluation_skill_files(self):
