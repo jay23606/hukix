@@ -96,6 +96,10 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   switch checks. Adapted for Hukix from the ECC
   `typescript-patterns` skill (affaan-m/ECC), rewritten from
   scratch.
+- `backup-site` — scheduled site backups with a tested restore:
+  files and database together, copies off the same server,
+  failures monitored, monthly test-restore into a scratch
+  location with timing and checksum/row-count comparison.
 - `api-connector-builder` — add an API connector or provider by
   matching the host repo's existing integration pattern (adapted
   from ECC for Hukix's provider, MCP, tool and plugin surfaces).
