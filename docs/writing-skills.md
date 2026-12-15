@@ -52,6 +52,12 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   without leaking internals, both keep the site frame and return
   honest status codes (no soft-404s), with the 500 logged with
   context server-side.
+- `security-review` — review a diff before it ships: a
+  three-line threat model, authz on every new route, secrets
+  never in code or logs, SQL/shell/HTML injection surfaces and
+  justified dependency additions, reported by severity with
+  file/line references. Adapted for Hukix from the ECC
+  `security-review` skill (affaan-m/ECC), rewritten from scratch.
 - `seo-basics` — check titles, descriptions, canonical URLs, crawler
   access and Open Graph previews for public pages, with a worked
   example that connects the delivered HTML to the sitemap.

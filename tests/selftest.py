@@ -7006,6 +7006,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("detail-team-process", skills)
         self.assertIn("browser-qa", skills)
         self.assertIn("error-pages", skills)
+        self.assertIn("security-review", skills)
         self.assertIn("python-testing", skills)
         self.assertIn("python-patterns", skills)
         self.assertIn("sitemap-care", skills)
@@ -7025,7 +7026,8 @@ class TestSkills(unittest.TestCase):
                      "accessibility", "agent-security-hardening",
                      "self-teacher", "api-connector-builder",
                      "agent-self-evaluation", "detail-team-process",
-                     "browser-qa", "error-pages", "python-testing",
+                     "browser-qa", "error-pages", "security-review",
+                     "python-testing",
                      "python-patterns",
                      "sitemap-care",
                      "schema-markup", "admin-panel", "payment-flow",
@@ -7214,6 +7216,17 @@ class TestSkills(unittest.TestCase):
                        "tests/selftest.py"):
             self.assertIn(needle, tdd_body, needle)
         self.assertLessEqual(len(tdd_body), 16000)
+        # security-review (fixes #515): adapted from ECC, rewritten
+        # for Hukix — three-line threat model, authz per route,
+        # secrets, injection surfaces, dependency justification.
+        sr_body = skills["security-review"]["body"]
+        for needle in ("ECC", "three lines", "authz", "Secrets never",
+                       "SQL", "shell", "HTML", "dependency",
+                       "severity", "file/line", "Worked example",
+                       "Proof check", "When NOT to use",
+                       "loophalt_scan"):
+            self.assertIn(needle, sr_body, needle)
+        self.assertLessEqual(len(sr_body), 16000)
 
     def test_shipped_api_connector_builder_is_hukix_native(self):
         # Adapted from ECC (fixes #406): the shipped skill must name
