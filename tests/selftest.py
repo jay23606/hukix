@@ -6999,6 +6999,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("mermaid-diagrams", skills)
         self.assertIn("research-writing", skills)
         self.assertIn("voice-clone", skills)
+        self.assertIn("email-delivery", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
                      "accessibility", "agent-security-hardening",
                      "self-teacher", "api-connector-builder",
@@ -7007,7 +7008,7 @@ class TestSkills(unittest.TestCase):
                      "sitemap-care",
                      "schema-markup", "mermaid-diagrams",
                      "research-writing", "redirect-map",
-                     "voice-clone"):
+                     "voice-clone", "email-delivery"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -7130,6 +7131,12 @@ class TestSkills(unittest.TestCase):
             self.assertIn(needle, vc_body, needle)
         self.assertLessEqual(len(vc_body), 16000)
 
+        # email-delivery (fixes #546): detailed web skill —
+        email_delivery_body = skills["email-delivery"]["body"]
+        for needle in ('p=none', 'DKIM', 'alignment', 'real mailbox', '-all', 'Authentication-Results', 'Worked example', 'Proof check', 'When NOT to use'):
+            self.assertIn(needle, email_delivery_body, needle)
+        self.assertLessEqual(len(email_delivery_body), 16000)
+
     def test_shipped_api_connector_builder_is_hukix_native(self):
         # Adapted from ECC (fixes #406): the shipped skill must name
         # Hukix's own integration surfaces, not ECC's generic
@@ -7210,6 +7217,10 @@ class TestSkills(unittest.TestCase):
         self.assertIn("evidence gaps", out)
         out = la.run_tool(ctx, "use_skill", {"name": "voice-clone"})
         self.assertIn("hard gate", out)
+        self.assertIn("When NOT to use", out)
+
+        out = la.run_tool(ctx, "use_skill", {"name": "email-delivery"})
+        self.assertIn("p=none", out)
         self.assertIn("When NOT to use", out)
 
     def test_agent_self_evaluation_skill_files(self):
