@@ -60,6 +60,10 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   site's pages: the type that matches the page, only what a visitor
   can see, prices/availability kept in sync, no invented reviews,
   validated with a rich-results test against the rendered page.
+- `payment-flow` — build or review a checkout or payment flow:
+  the full total shown before payment, idempotent charging,
+  decline/timeout/duplicate-submit handling, signature-verified
+  webhooks, and reconciliation from the provider.
 - `redirect-map` — plan or review URL redirects for a move, rename
   or restructure: one hop from old to final, 301 for permanent
   moves, the table kept in version control, loops and chains checked
