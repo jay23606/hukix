@@ -7027,6 +7027,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("tdd-workflow", skills)
         self.assertIn("postgres-patterns", skills)
         self.assertIn("document-to-markdown", skills)
+        self.assertIn("image-optimize", skills)
         self.assertIn("mobile-first", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
                      "accessibility", "agent-security-hardening",
@@ -7044,7 +7045,7 @@ class TestSkills(unittest.TestCase):
                      "backup-site", "tdd-workflow", "link-check",
                      "document-to-markdown",
                      "postgres-patterns", "mobile-first",
-                     "speed-audit"):
+                     "speed-audit", "image-optimize"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -7280,6 +7281,16 @@ class TestSkills(unittest.TestCase):
                        "When NOT to use"):
             self.assertIn(needle, rg_body, needle)
         self.assertLessEqual(len(rg_body), 16000)
+        # image-optimize (fixes #537): detailed web skill —
+        image_optimize_body = skills["image-optimize"]["body"]
+        for needle in ('WebP', 'AVIF', 'srcset', 'sizes',
+                       'width', 'height', 'layout shift',
+                       'below the fold', 'loading="lazy"',
+                       'fetchpriority', 'alt text', 'before/after',
+                       'Worked example', 'Proof check',
+                       'When NOT to use'):
+            self.assertIn(needle, image_optimize_body, needle)
+        self.assertLessEqual(len(image_optimize_body), 16000)
 
     def test_shipped_api_connector_builder_is_hukix_native(self):
         # Adapted from ECC (fixes #406): the shipped skill must name
@@ -7389,6 +7400,10 @@ class TestSkills(unittest.TestCase):
 
         out = la.run_tool(ctx, "use_skill", {"name": "python-patterns"})
         self.assertIn("dataclass", out)
+        self.assertIn("When NOT to use", out)
+
+        out = la.run_tool(ctx, "use_skill", {"name": "image-optimize"})
+        self.assertIn("srcset", out)
         self.assertIn("When NOT to use", out)
 
     def test_agent_self_evaluation_skill_files(self):

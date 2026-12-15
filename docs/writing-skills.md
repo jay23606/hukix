@@ -166,6 +166,11 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   layout and conventions, and fill in the onboarding report (the
   worked example is this repo). Adapted for Hukix from the ECC
   `codebase-onboarding` skill (affaan-m/ECC), in original wording.
+- `image-optimize` — right-size, right-format, lazy-loaded images:
+  WebP/AVIF with fallback, `srcset`/`sizes` for the slot actually
+  displayed, `width`/`height` against layout shift, lazy below the
+  fold (never the hero), alt text that describes or is honestly
+  empty, and a before/after weight report.
 - `mobile-first` — build or review a page's small-screen layout:
   design at 360px first with `min-width` queries widening from
   there, tap targets at least 44px, no horizontal scroll
