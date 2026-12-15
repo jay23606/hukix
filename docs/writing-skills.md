@@ -75,6 +75,13 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   article or report: outline before prose, a checkable citation on
   every factual claim, source kept separate from inference, and an
   honest evidence-gaps note at the end.
+- `python-patterns` — write or review Python, Hukix first:
+  dataclasses for config instead of loose dicts, context managers
+  for resources, `pathlib` over string paths, explicit error
+  types, no mutable default arguments, never a bare `except:` —
+  each with a before/after snippet that runs as-is. Adapted for
+  Hukix from the ECC `python-patterns` skill (affaan-m/ECC),
+  rewritten from scratch.
 - `mermaid-diagrams` — turn a system, flow or data model into
   a Mermaid diagram that stays true to the code: read the real
   modules first, name nodes after them, one diagram per
