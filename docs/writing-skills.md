@@ -81,6 +81,10 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   or restructure: one hop from old to final, 301 for permanent
   moves, the table kept in version control, loops and chains checked
   mechanically, internal links updated to final URLs.
+- `speed-audit` — find why a page is slow and prove the fix:
+  measure first (LCP/CLS/INP or a timing run), biggest image and
+  script first, images resized to display size, lazy-load below
+  the fold, then re-measure before/after under the same conditions.
 - `link-check` — hunt broken links in a generated or existing
   site: crawl internal links including anchors, check external
   links with a timeout, report the linking page for every broken
