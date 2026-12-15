@@ -85,6 +85,10 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   measure first (LCP/CLS/INP or a timing run), biggest image and
   script first, images resized to display size, lazy-load below
   the fold, then re-measure before/after under the same conditions.
+- `form-safety` — build or review a form that validates on both
+  sides: client validation for speed, server validation for truth,
+  same rules from one source, inline errors tied to fields, never
+  trust hidden fields or prices from the client.
 - `link-check` — hunt broken links in a generated or existing
   site: crawl internal links including anchors, check external
   links with a timeout, report the linking page for every broken
