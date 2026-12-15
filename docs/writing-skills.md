@@ -71,6 +71,10 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   provider/tool cases, name tests after behaviour, and prove each
   new test can fail. Adapted for Hukix from the ECC
   `python-testing` skill (affaan-m/ECC), rewritten from scratch.
+- `research-writing` — turn sources into a structured research
+  article or report: outline before prose, a checkable citation on
+  every factual claim, source kept separate from inference, and an
+  honest evidence-gaps note at the end.
 - `mermaid-diagrams` — turn a system, flow or data model into
   a Mermaid diagram that stays true to the code: read the real
   modules first, name nodes after them, one diagram per
