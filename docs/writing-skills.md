@@ -162,6 +162,12 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   layout and conventions, and fill in the onboarding report (the
   worked example is this repo). Adapted for Hukix from the ECC
   `codebase-onboarding` skill (affaan-m/ECC), in original wording.
+- `mobile-first` — build or review a page's small-screen layout:
+  design at 360px first with `min-width` queries widening from
+  there, tap targets at least 44px, no horizontal scroll
+  (`scrollWidth` equals the viewport width), body type readable
+  without zooming, and the nav plus primary CTA walked end to end
+  on the small viewport before widening step by step.
 
 Load any one in a session with `use_skill` and read it as the
 finished article before writing your own.
