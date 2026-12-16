@@ -168,6 +168,11 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   multi-write flows, connection pooling, and killing N+1 with
   joins / LATERAL. Adapted for Hukix from the ECC
   `postgres-patterns` skill (affaan-m/ECC), rewritten from scratch.
+- `cache-plan` — decide what a site caches and when it clears:
+  hashed static assets cached aggressively and immutably,
+  pages cached by freshness need, private/authenticated
+  responses never shared, and a named invalidation trigger
+  for every cached thing, proved with response headers.
 - `api-connector-builder` — add an API connector or provider by
   matching the host repo's existing integration pattern (adapted
   from ECC for Hukix's provider, MCP, tool and plugin surfaces).
