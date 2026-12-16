@@ -1536,6 +1536,12 @@ class Context:
         # moment, so /rewind can restore both sides together.
         self.conversation_checkpoints = []
         self._conversation_checkpoint_seq = 0
+        # Manual checkpoints (fixes #380): user-named markers taken
+        # before risky edits, pairing a label with the file-checkpoint
+        # seq at that moment so /restore can revert every file change
+        # since in one command (conversation kept).
+        self.manual_checkpoints = []
+        self._manual_checkpoint_seq = 0
         self.todos = []
         # Existing-project detection (issue #94): the detected stack
         # dict from detect_project, recorded once per session by
@@ -1877,6 +1883,73 @@ class Context:
         while (self.checkpoints
                and self.checkpoints[-1][0] > target.get("file_snapshot_id", 0)):
             undone.append(self.undo_last())
+        return {"checkpoint": target, "undone": undone}
+
+    def create_manual_checkpoint(self, label=""):
+        """Mark the current file state before risky edits (#380).
+
+        The marker records the file-checkpoint seq, so restoring it
+        undoes every checkpointed file change made after this point.
+        Files changed outside the file tools (e.g. by a shell command)
+        are not checkpointed and are not restored.
+        """
+        self._manual_checkpoint_seq += 1
+        checkpoint = {
+            "id": self._manual_checkpoint_seq,
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+            "label": _redact_secrets(
+                " ".join(str(label or "").split())[:120]),
+            "file_snapshot_id": self._file_checkpoint_seq,
+        }
+        self.manual_checkpoints.append(checkpoint)
+        if len(self.manual_checkpoints) > 50:
+            self.manual_checkpoints = self.manual_checkpoints[-50:]
+        return checkpoint
+
+    def restore_manual_checkpoint(self, ref=""):
+        """Revert file changes since a manual checkpoint (#380).
+
+        ``ref`` is a checkpoint id, an exact label (the newest match
+        wins), or empty for the latest checkpoint. The conversation
+        is kept; the target checkpoint stays so restoring again is a
+        no-op, and checkpoints taken after it are dropped. Raises
+        ToolError when there is no such checkpoint, or when the
+        file-checkpoint stack no longer reaches back to the marker
+        (snapshots are capped, so an old marker may be unrestorable
+        rather than silently half-restored).
+        """
+        if not self.manual_checkpoints:
+            raise ToolError("no manual checkpoint yet (take one with "
+                            "/checkpoint [label])")
+        ref = " ".join(str(ref or "").split())
+        target = None
+        if not ref:
+            target = self.manual_checkpoints[-1]
+        elif ref.isdigit():
+            for checkpoint in self.manual_checkpoints:
+                if checkpoint.get("id") == int(ref):
+                    target = checkpoint
+                    break
+        else:
+            for checkpoint in reversed(self.manual_checkpoints):
+                if checkpoint.get("label") == ref:
+                    target = checkpoint
+                    break
+        if target is None:
+            raise ToolError("no manual checkpoint %r (see /checkpoints)"
+                            % (ref,))
+        marker = target.get("file_snapshot_id", 0)
+        if self.checkpoints and self.checkpoints[0][0] > marker + 1:
+            raise ToolError(
+                "checkpoint %d is too old to restore: the snapshots "
+                "covering the earliest changes since it have been "
+                "evicted" % target.get("id", 0))
+        undone = []
+        while self.checkpoints and self.checkpoints[-1][0] > marker:
+            undone.append(self.undo_last())
+        self.manual_checkpoints = [
+            c for c in self.manual_checkpoints
+            if c.get("id", 0) <= target.get("id", 0)]
         return {"checkpoint": target, "undone": undone}
 
     def undo_last(self):
@@ -24783,6 +24856,9 @@ REPL_COMMANDS = [
     ("/dry-run", "toggle dry-run mode (preview plan and diffs, write nothing)"),
     ("/undo", "revert the last file change"),
     ("/undo-task", "revert every file change from the last task (conversation kept; repeat to step back further)"),
+    ("/checkpoint [label]", "mark the current file state before risky edits"),
+    ("/checkpoints", "list manual checkpoints"),
+    ("/restore [id|label]", "revert every file change since a manual checkpoint (latest by default; conversation kept)"),
     ("/diff", "show everything this session has changed"),
     ("/friendly-review [base]", "give a friendly review of your local "
                                "changes (optionally against a base ref, "
@@ -25210,6 +25286,40 @@ def handle_repl_command(line, session, input_fn=None):
             print("Undid %r: %d file change(s) reverted. Conversation "
                   "kept; /undo-task again steps back one more task."
                   % (label, len(result["undone"])))
+        return True
+    if line == "/checkpoint" or line.startswith("/checkpoint "):
+        checkpoint = ctx.create_manual_checkpoint(
+            line[len("/checkpoint"):].strip())
+        label = checkpoint.get("label") or "checkpoint %d" % checkpoint["id"]
+        print("Checkpoint %d taken (%r). /restore reverts every file "
+              "change since it." % (checkpoint["id"], label))
+        return True
+    if line == "/checkpoints":
+        if not ctx.manual_checkpoints:
+            print("No manual checkpoints yet. Take one with "
+                  "/checkpoint [label] before risky edits.")
+        for checkpoint in ctx.manual_checkpoints:
+            print("%d  %s  %s" % (checkpoint.get("id"),
+                                  checkpoint.get("created_at", ""),
+                                  checkpoint.get("label", "")))
+        return True
+    if line == "/restore" or line.startswith("/restore "):
+        try:
+            result = ctx.restore_manual_checkpoint(
+                line[len("/restore"):].strip())
+        except ToolError as e:
+            print("error: %s" % e)
+            return True
+        for note in result["undone"]:
+            print(note)
+        checkpoint = result["checkpoint"]
+        label = checkpoint.get("label") or "checkpoint %d" % checkpoint["id"]
+        if result["undone"]:
+            print("Restored %r: %d file change(s) reverted. "
+                  "Conversation kept."
+                  % (label, len(result["undone"])))
+        else:
+            print("Restored %r: no file changes since it." % (label,))
         return True
     if line == "/diff":
         print(format_session_diff(ctx))
