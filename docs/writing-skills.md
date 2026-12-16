@@ -273,6 +273,12 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   questions, and restate the sharpened prompt for approval.
   Adapted for Hukix from the ECC `prompt-optimizer` skill
   (affaan-m/ECC), in original wording.
+- `pixel-art` — make game-ready sprites, icons and tiles at an
+  exact pixel size (16x16, 32x32, 64x64): silhouette first,
+  detail second, a limited palette with its colour count stated,
+  hard edges with no anti-aliasing, and export scaled only by
+  integer multiples with nearest-neighbour, never blurred — with
+  a worked 16x16 potion icon drawn pixel by pixel in the skill.
 
 Load any one in a session with `use_skill` and read it as the
 finished article before writing your own.
