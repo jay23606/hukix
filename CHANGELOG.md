@@ -167,6 +167,19 @@
   `loophalt_scan`). `docs/writing-skills.md` and the README list it
   alongside `release-notes` and `test-writing`, and the shipped-
   examples selftests load it and run it through `use_skill`.
+- New read-only `trust_score` tool (fixes #348): a deterministic
+  0-100 score with itemised reasons for answers and for changes.
+  Action `answer` scores a text: `file:line` citations are checked
+  against the project tree (a citation to a missing file counts
+  against the answer), links, reported tests/build/scan verification
+  and honest uncertainty count for it, and absolute claims without a
+  citation or vague assurance count against it. Action `changes`
+  (the default) scores the working-tree changes (git diff against
+  HEAD plus untracked files) or a diff passed in `text`: scope and
+  churn, secret-looking or sensitive paths, deletions, binary files
+  and merge conflicts lower the score, while test files changed
+  alongside source raise it. It runs nothing and writes nothing.
+  9 new selftests (888 total).
 
 - `change-impact` skill (adapted from the ECC change-impact skill).
   `.hukix/skills/change-impact/SKILL.md` ships with the repo's other
