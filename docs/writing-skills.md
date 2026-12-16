@@ -300,6 +300,13 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   animate, duration/easing come from shared tokens, gestures
   follow the pointer, and `prefers-reduced-motion` removes
   travel — proved by reversing a drawer mid-flight.
+- `deep-research` — answer a question from sources, not memory:
+  plan the sub-questions first, prefer primary sources, read
+  passages rather than snippets, cross-check every load-bearing
+  claim on two independent sources, cite inline per claim, and
+  end with an explicit list of what could not be verified.
+  Adapted for Hukix from the ECC `deep-research` skill
+  (affaan-m/ECC), rewritten from scratch.
 
 Load any one in a session with `use_skill` and read it as the
 finished article before writing your own.
