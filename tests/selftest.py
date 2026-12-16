@@ -20451,5 +20451,31 @@ class TestCodeDoctor(unittest.TestCase):
         missing = la.run_tool(self.ctx, "code_doctor", {"path": "nope"})
         self.assertTrue(missing.startswith("error:"), missing)
 
+
+class TestCoreSkillsBatch(unittest.TestCase):
+    def test_batch_lists_fifty_unique_skills(self):
+        # Issue #417: batch 03 details the next 50 core skills, with
+        # no name colliding with a shipped skill or an earlier batch.
+        text = (REPO_ROOT / "docs/core-skills-batch.md").read_text(encoding="utf-8")
+        rows = re.findall(r"^\| (\d+) \| `([a-z0-9-]+)` \|", text, re.M)
+        self.assertEqual([int(num) for num, _name in rows],
+                         list(range(1, 51)))
+        names = {name for _num, name in rows}
+        self.assertEqual(len(names), 50)
+        shipped = {p.name for p in
+                   (REPO_ROOT / ".hukix" / "skills").iterdir() if p.is_dir()}
+        self.assertEqual(names & shipped, set())
+        for other in ("business-shops-skills-batch.md",
+                      "web-apis-skills-batch.md"):
+            other_text = (REPO_ROOT / "docs" / other).read_text(
+                encoding="utf-8")
+            other_names = {name for _num, name in re.findall(
+                r"^\| (\d+) \| `([a-z0-9-]+)` \|", other_text, re.M)}
+            self.assertEqual(names & other_names, set(), other)
+        guide = (REPO_ROOT / "docs" / "writing-skills.md").read_text(
+            encoding="utf-8")
+        self.assertIn("core-skills-batch.md", guide)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
