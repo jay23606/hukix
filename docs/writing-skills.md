@@ -228,6 +228,12 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   storyboard the beats before coding, original assets only,
   design inside the 16:9 and 9:16 safe areas, and render and
   inspect a proof frame at both aspect ratios before delivery.
+- `context-budget` — keep a long Hukix session from dying by
+  context overflow: measure before assuming, spend context on
+  the files that matter, summarise tool output to conclusions,
+  drop stale exploration, and checkpoint state before
+  compaction. Adapted for Hukix from the ECC `context-budget`
+  skill (affaan-m/ECC), rewritten from scratch.
 
 Load any one in a session with `use_skill` and read it as the
 finished article before writing your own.
