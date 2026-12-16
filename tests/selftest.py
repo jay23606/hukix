@@ -2800,6 +2800,7 @@ class TestTrustScore(unittest.TestCase):
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
+        (self.root / "app.py").unlink(missing_ok=True)
         text = ("import os\nimport sys\n\nDEAD_CONST = 3\n\n"
                 "def dead_helper():\n    return 1\n\n"
                 "def used_helper():\n    return 2\n\n"
@@ -2821,6 +2822,7 @@ class TestTrustScore(unittest.TestCase):
             encoding="utf-8"), text)
 
     def test_used_and_dynamic_references_suppress_candidates(self):
+        (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
@@ -2882,6 +2884,7 @@ class TestTrustScore(unittest.TestCase):
         out = la.run_tool(self.ctx, "code_diet", {"path": ".."})
 
     def test_safe_removal_proven_by_rescan(self):
+        (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
@@ -6740,6 +6743,54 @@ def _long_transcript(n_tool_pairs=14):
     msgs.append({"role": "user", "content": "Now the next step."})
     msgs.append({"role": "assistant", "content": "Doing it."})
     return msgs
+
+
+class TestContextStatus(unittest.TestCase):
+    """Issue #11: context budget visibility, same counter as compaction."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="nexvora-ctxstatus-")
+        self.out = []
+        self.ctx = la.Context(self.tmp, print_fn=self.out.append)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_status_uses_compaction_counter_and_budget(self):
+        msgs = [{"role": "user", "content": "x" * 400},
+                {"role": "assistant", "content": "y" * 400}]
+        status = la._context_status(msgs)
+        self.assertEqual(status["used"], la._estimate_tokens(msgs))
+        self.assertEqual(status["budget"], la._context_budget(None))
+        self.assertEqual(status["threshold"], status["budget"])
+        self.assertEqual(status["remaining"],
+                         status["budget"] - status["used"])
+        self.assertEqual(status["messages"], 2)
+
+    def test_tool_reports_used_remaining_and_threshold(self):
+        self.ctx.messages = [{"role": "user", "content": "x" * 4000}]
+        result = la.run_tool(self.ctx, "context_status", {})
+        self.assertFalse(result.startswith("error"), result)
+        self.assertIn("~1000 of %d tokens" % la.DEFAULT_CONTEXT_BUDGET,
+                      result)
+        self.assertIn("remaining", result)
+        self.assertIn("compaction triggers above %d tokens"
+                      % la.DEFAULT_CONTEXT_BUDGET, result)
+        names = [t["name"] for t in la.all_tool_specs()]
+        self.assertIn("context_status", names)
+
+    def test_meter_printed_after_each_turn(self):
+        self.ctx.interactive = True
+        provider = ScriptedProvider(
+            [{"text": "done", "tool_calls": [], "usage": {}}])
+        msgs = []
+        la.agent_turn(provider, self.ctx, msgs, "hello", system="sys")
+        meters = [ln for ln in self.out if ln.startswith("[context:")]
+        self.assertEqual(len(meters), 1)
+        self.assertIn("/%d tokens" % la.DEFAULT_CONTEXT_BUDGET, meters[0])
+        self.assertIn("left before compaction", meters[0])
+        # the meter counts the real transcript, user + assistant included
+        self.assertIn("~%d/" % la._estimate_tokens(msgs), meters[0])
 
 
 class TestCompaction(unittest.TestCase):
