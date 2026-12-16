@@ -261,6 +261,12 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   keyframes before clips, cheap motion tests before expensive
   renders, burned-in captions checked word for word, and a QC
   proof receipt.
+- `prompt-optimizer` — sharpen a vague request before building:
+  extract the goal, constraints and output format, keep the user's
+  words for names and numbers, ask at most three clarifying
+  questions, and restate the sharpened prompt for approval.
+  Adapted for Hukix from the ECC `prompt-optimizer` skill
+  (affaan-m/ECC), in original wording.
 
 Load any one in a session with `use_skill` and read it as the
 finished article before writing your own.

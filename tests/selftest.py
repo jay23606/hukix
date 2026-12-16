@@ -7044,6 +7044,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("video-director", skills)
         self.assertIn("seo", skills)
         self.assertIn("e2e-testing", skills)
+        self.assertIn("prompt-optimizer", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
                      "accessibility", "agent-security-hardening",
                      "self-teacher", "api-connector-builder",
@@ -7066,7 +7067,8 @@ class TestSkills(unittest.TestCase):
                      "form-safety", "upload-safety",
                      "graphic-design",
                      "docker-patterns", "motion-graphics", "cache-plan", "auth-flow",
-                     "context-budget", "video-director", "seo"):
+                     "context-budget", "video-director", "seo",
+                     "prompt-optimizer"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -7402,6 +7404,18 @@ class TestSkills(unittest.TestCase):
             self.assertIn(needle, seo_body, needle)
         self.assertLessEqual(len(seo_body), 16000)
 
+        # prompt-optimizer (fixes #526): adapted from ECC, rewritten
+        # for Hukix — goal/constraints/output format, at most three
+        # clarifying questions, user's words kept for names/numbers.
+        prompt_optimizer_body = skills["prompt-optimizer"]["body"]
+        for needle in ('ECC', 'goal', 'constraints', 'output format',
+                       'at most three', 'clarifying questions',
+                       "user's words", 'names and numbers',
+                       'sharpened prompt', 'Worked example',
+                       'Proof check', 'When NOT to use'):
+            self.assertIn(needle, prompt_optimizer_body, needle)
+        self.assertLessEqual(len(prompt_optimizer_body), 16000)
+
     def test_shipped_api_connector_builder_is_hukix_native(self):
         # Adapted from ECC (fixes #406): the shipped skill must name
         # Hukix's own integration surfaces, not ECC's generic
@@ -7557,6 +7571,10 @@ class TestSkills(unittest.TestCase):
         out = la.run_tool(ctx, "use_skill", {"name": "seo"})
         self.assertIn("site_check", out)
         self.assertIn("canonical", out)
+        self.assertIn("When NOT to use", out)
+
+        out = la.run_tool(ctx, "use_skill", {"name": "prompt-optimizer"})
+        self.assertIn("clarifying questions", out)
         self.assertIn("When NOT to use", out)
 
     def test_e2e_testing_example_runs_and_fails_loudly(self):
