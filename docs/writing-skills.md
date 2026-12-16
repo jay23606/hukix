@@ -185,6 +185,12 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   (`scrollWidth` equals the viewport width), body type readable
   without zooming, and the nav plus primary CTA walked end to end
   on the small viewport before widening step by step.
+- `docker-patterns` — containerise an app Hukix built: multi-stage
+  builds, pinned base images, a non-root user proved with
+  `docker exec id`, `.dockerignore`, healthchecks that check the
+  app, secrets via environment never image layers, and honest
+  when-NOT-to-use limits. Inspired by the ECC `docker-patterns`
+  skill (affaan-m/ECC), written from scratch for Hukix.
 
 Load any one in a session with `use_skill` and read it as the
 finished article before writing your own.
