@@ -219,7 +219,7 @@ How you work:
 - Shell commands need the user's approval unless they started the session with auto-approve on. Prefer read-only commands for inspection.
 - For interactive programs (a REPL, a database console, a debugger, a dev server that asks questions), open a persistent session with shell_session and drive it with write_stdin instead of repeated run_shell calls; cwd and environment persist in a shell session, and Ctrl+C (\u0003) interrupts the program without killing the session.
 - Permission rules in .hukix/permissions.json can auto-allow or deny tools by name with an optional argument glob (deny wins over allow; "ask" is the fallback). Plan mode still blocks writes regardless of rules.
-- Skills from ~/.hukix/skills/ and the project's .hukix/skills/ are listed in your instructions with one-line descriptions. Project skills override user-level skills of the same name. When a task matches a skill's description, load it with use_skill and follow the instructions it returns. Plugin bundles in ~/.hukix/plugins/ and the project's .hukix/plugins/ contribute commands, skills, sub-agents and hooks namespaced "<plugin>:<name>" (e.g. the skill "my-plugin:review"); use the full namespaced name exactly as listed.
+- Skills from ~/.hukix/skills/ and the project's .hukix/skills/ are listed in your instructions with one-line descriptions. Project skills override user-level skills of the same name. When a task matches a skill's description, load it with use_skill and follow the instructions it returns. Plugin bundles in ~/.hukix/plugins/ and the project's .hukix/plugins/ contribute commands, skills, sub-agents and hooks namespaced "<plugin>:<name>" (e.g. the skill "my-plugin:review"); use the full namespaced name exactly as listed. A plugin may also contribute custom tools, named "plugin__<plugin>__<tool>" in your tool list — call them like any other tool.
 - Sub-agents are listed in your instructions with one-line descriptions: the built-in explore (read-only search), plan (read-only, produces a step plan) and general (full tools) roles, plus any definitions from .hukix/agents/*.md (project) and ~/.hukix/agents/*.md (user-level), which override a built-in of the same name. When a task matches a sub-agent's description, delegate it with spawn_agent and pass that sub-agent's name in the agent argument; its tool restrictions are enforced by the dispatcher, so a child that tries a tool outside its definition gets an error instead of running it. The user can also force one in the REPL with @name. When parallel children would edit the same files, pass isolation 'worktree' (spawn_agent or spawn_agents) so each child works in its own temporary git worktree on a scratch branch; its changes come back as a patch for you to apply, or are discarded with on_complete 'discard', and the worktree is removed afterwards.
 - For a high-stakes or easily-wrong final answer, run it past a second pair of eyes first: call debate with the question and your draft (or no draft, and a writer sub-agent drafts one); a read-only critic sub-agent attacks the draft and the writer revises against the critique before you answer. Use the revised final answer, and do not present the debate itself unless the user asks.
 - Automations: when the user asks for recurring work — a watch, a periodic check, a scheduled report — create it with make_automation instead of doing it once and forgetting it. Due automations execute via `hukix --run-automations` (typically from cron). list_automations shows what exists; remove_automation deletes one.
@@ -13913,6 +13913,7 @@ def run_tool(ctx, name, args):
                        ", ".join(sorted(allowed)) or "(none)"))
     if not _tool_exposed(name) and (name in MCP_DISPATCH
                                     or name in MCP_RESOURCE_DISPATCH
+                                    or name in PLUGIN_TOOL_DISPATCH
                                     or name in TOOL_FUNCS):
         # The model should never see these, but refuse a call to one anyway.
         return ("error: tool %s is not enabled for this run "
@@ -13952,6 +13953,21 @@ def run_tool(ctx, name, args):
             if isinstance(result, str) and not result.startswith("error"):
                 # Resource content comes from an external server: label it.
                 result = wrap_untrusted_content(name, result)
+    elif name in PLUGIN_TOOL_DISPATCH:
+        # Plugin custom tools (issue #384) run a plugin-supplied
+        # command, so like MCP tools they are blocked in plan mode
+        # and dry-run unless the tool declares read_only.
+        entry = PLUGIN_TOOL_DISPATCH[name]
+        if ctx.plan_mode and not entry["read_only"]:
+            return ("error: plan mode is ON — plugin tool %s is blocked "
+                    "(it does not declare read_only). Present your plan "
+                    "to the user; it unlocks when plan mode is off."
+                    % name)
+        if getattr(ctx, "dry_run", False) and not entry["read_only"]:
+            return ("dry-run: would call plugin tool %s — not executed "
+                    "in dry-run mode, since a plugin command may change "
+                    "state outside the project." % name)
+        result = _run_plugin_tool(ctx, name, args)
     elif name in MCP_DISPATCH:
         if ctx.plan_mode:
             return ("error: plan mode is ON — MCP tools are blocked too, since "
@@ -16268,6 +16284,7 @@ def _spec_schema(t):
 DYNAMIC_TOOLS = []   # specs registered at runtime (MCP servers)
 MCP_DISPATCH = {}    # full tool name -> (McpServer, remote tool name)
 MCP_RESOURCE_DISPATCH = {}  # resource tool name -> (server, "list"|"read")
+PLUGIN_TOOL_DISPATCH = {}   # plugin__<plugin>__<tool> -> entry (issue #384)
 
 # Per-run tool restriction (--allowed-tools / --disallowed-tools). Set once by
 # main(). It is process-wide, like DYNAMIC_TOOLS, so sub-agents share it.
@@ -20705,6 +20722,13 @@ def _pack_dirs(skills_dir):
 #     hooks/hooks.json     {"PreToolUse": "command", ...}, as in the
 #                          "hooks" object of .hukix.json (scripts the
 #                          commands invoke may live beside it)
+#     tools/*.json         custom tools (issue #384): {"name",
+#                          "description", "command", "parameters",
+#                          "required", "read_only", "timeout"} — the
+#                          command gets {"plugin", "tool",
+#                          "arguments"} as JSON on stdin and its
+#                          stdout is the tool result; registered
+#                          for the model as plugin__<plugin>__<tool>
 #
 # Plugins are discovered in ~/.hukix/plugins/ (user-level) and the
 # project's .hukix/plugins/; each immediate subfolder holding a
@@ -20724,7 +20748,8 @@ def _pack_dirs(skills_dir):
 
 _PLUGIN_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 _PLUGIN_VERSION_RE = re.compile(r"^[0-9][0-9A-Za-z.+-]*$")
-_PLUGIN_KINDS = ("commands", "agents", "skills", "hooks")
+_PLUGIN_KINDS = ("commands", "agents", "skills", "hooks", "tools")
+PLUGIN_TOOL_TIMEOUT = 120  # seconds cap per plugin tool call (issue #384)
 
 
 def _plugin_dirs(root, include_project=True):
@@ -20844,6 +20869,59 @@ def _validate_plugin_entries(path, errors):
                                       % name)
                     else:
                         entries["hooks"].append(name)
+    tools_folder = path / "tools"
+    if tools_folder.is_dir():
+        for f in sorted(tools_folder.glob("*.json")):
+            where = "tools/" + f.name
+            try:
+                data = json.loads(f.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as e:
+                errors.append("%s: not valid JSON (%s)" % (where, e))
+                continue
+            if not isinstance(data, dict):
+                errors.append("%s: tool definition must be a JSON "
+                              "object" % where)
+                continue
+            name = data.get("name") or f.stem
+            if not isinstance(name, str) \
+                    or not _PLUGIN_NAME_RE.match(name):
+                errors.append("%s: tool name %r must be slug-like "
+                              "(lowercase letters, digits, '-' and '_')"
+                              % (where, name))
+            elif name in entries["tools"]:
+                errors.append("%s: duplicate tool name %r in this "
+                              "plugin" % (where, name))
+            elif not isinstance(data.get("description"), str) \
+                    or not data["description"].strip():
+                errors.append("%s: tool needs a non-empty "
+                              "\"description\" (it is what the model "
+                              "sees)" % where)
+            elif not isinstance(data.get("command"), str) \
+                    or not data["command"].strip():
+                errors.append("%s: tool needs a non-empty "
+                              "\"command\" string" % where)
+            elif "parameters" in data and not isinstance(
+                    data["parameters"], dict):
+                errors.append("%s: \"parameters\" must be an object "
+                              "of JSON-schema properties" % where)
+            elif "required" in data and not (
+                    isinstance(data["required"], list)
+                    and all(isinstance(r, str)
+                            for r in data["required"])):
+                errors.append("%s: \"required\" must be a list of "
+                              "parameter names" % where)
+            elif "read_only" in data and not isinstance(
+                    data["read_only"], bool):
+                errors.append("%s: \"read_only\" must be true or "
+                              "false" % where)
+            elif "timeout" in data and not (
+                    isinstance(data["timeout"], (int, float))
+                    and not isinstance(data["timeout"], bool)
+                    and data["timeout"] > 0):
+                errors.append("%s: \"timeout\" must be a positive "
+                              "number of seconds" % where)
+            else:
+                entries["tools"].append(name)
     return entries
 
 
@@ -20902,8 +20980,8 @@ def validate_plugin(path):
                           "hooks/hooks.json, not in the manifest")
     entries = _validate_plugin_entries(path, errors)
     if not any(entries.values()) and not errors:
-        errors.append("plugin contains no commands, agents, skills or "
-                      "hooks — add at least one extension folder")
+        errors.append("plugin contains no commands, agents, skills, hooks "
+                      "or tools — add at least one extension folder")
     return manifest, errors, entries
 
 
@@ -20984,6 +21062,128 @@ def apply_plugin_hooks(ctx):
                 else entries)
         for event, entries in merged.items()}
     return ctx.hooks
+
+
+def _plugin_tool_name(plugin_name, tool_name):
+    """Provider-safe namespaced name for a plugin tool (issue #384).
+
+    Tool names cannot carry the "<plugin>:<name>" colon the other
+    extension kinds use, so plugin tools follow the MCP convention:
+    "plugin__<plugin>__<tool>".
+    """
+    return "plugin__%s__%s" % (plugin_name, tool_name)
+
+
+def _read_plugin_tools(plugin):
+    """Parsed tools/*.json definitions of one plugin, name-sorted.
+
+    validate_plugin already vetted the structure; anything unreadable
+    here is skipped, never a crash (same rule as plugin hooks).
+    """
+    tools = []
+    folder = plugin["path"] / "tools"
+    if not folder.is_dir():
+        return tools
+    for f in sorted(folder.glob("*.json")):
+        try:
+            data = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(data, dict):
+            data.setdefault("name", f.stem)
+            tools.append(data)
+    return tools
+
+
+def unregister_plugin_tools():
+    """Withdraw every plugin tool from the dynamic registry."""
+    DYNAMIC_TOOLS[:] = [t for t in DYNAMIC_TOOLS
+                        if not t["name"].startswith("plugin__")]
+    PLUGIN_TOOL_DISPATCH.clear()
+
+
+def register_plugin_tools(ctx):
+    """Register plugin custom tools for this session (issue #384).
+
+    Each tools/*.json in a discovered plugin bundle becomes a model
+    tool named "plugin__<plugin>__<tool>", registered in
+    DYNAMIC_TOOLS beside the MCP tools so --allowed-tools /
+    --disallowed-tools and every provider see it the same way.
+    Idempotent: previously registered plugin tools are withdrawn
+    first, so the /clear reload picks up added/removed tools without
+    duplicating. Project plugins load only in a trusted folder
+    (issue #86), exactly like plugin hooks. Returns the registered
+    full tool names.
+    """
+    unregister_plugin_tools()
+    names = []
+    for plugin in discover_plugins(
+            ctx.root, include_project=getattr(ctx, "trusted", True)):
+        for tool in _read_plugin_tools(plugin):
+            full = _plugin_tool_name(plugin["name"], tool["name"])
+            if full in PLUGIN_TOOL_DISPATCH:
+                continue
+            schema = tool.get("input_schema") or {}
+            DYNAMIC_TOOLS.append({
+                "name": full,
+                "description": "[plugin %s] %s" % (
+                    plugin["name"], tool.get("description", "")),
+                "properties": (tool.get("parameters")
+                               or schema.get("properties") or {}),
+                "required": (tool.get("required")
+                             or schema.get("required") or []),
+            })
+            PLUGIN_TOOL_DISPATCH[full] = {
+                "plugin": plugin["name"],
+                "name": tool["name"],
+                "command": tool["command"],
+                "read_only": bool(tool.get("read_only")),
+                "timeout": tool.get("timeout") or PLUGIN_TOOL_TIMEOUT,
+                "plugin_dir": str(plugin["path"]),
+            }
+            names.append(full)
+    return names
+
+
+def _run_plugin_tool(ctx, full_name, args):
+    """Execute one plugin tool command (issue #384).
+
+    The command runs through the same shell invocation as hooks,
+    in the project root, with the child environment plus
+    HUKIX_PLUGIN_DIR / HUKIX_PROJECT_ROOT. Arguments arrive as one
+    JSON object on stdin — {"plugin", "tool", "arguments"} — never
+    interpolated into the command string, so model-supplied values
+    cannot become shell syntax. Stdout is the tool result; a
+    non-zero exit, timeout or spawn failure is a model-readable
+    error, never a crash.
+    """
+    entry = PLUGIN_TOOL_DISPATCH[full_name]
+    env = dict(_child_env(ctx))
+    env["HUKIX_PLUGIN_DIR"] = entry["plugin_dir"]
+    env["HUKIX_PROJECT_ROOT"] = str(ctx.root)
+    payload = json.dumps({"plugin": entry["plugin"],
+                          "tool": entry["name"],
+                          "arguments": args or {}})
+    try:
+        argv, use_shell = _shell_invocation(ctx, entry["command"])
+        proc = subprocess.run(
+            argv, shell=use_shell, cwd=str(ctx.root), env=env,
+            input=payload, capture_output=True, text=True,
+            timeout=min(float(entry["timeout"]), PLUGIN_TOOL_TIMEOUT))
+    except subprocess.TimeoutExpired:
+        return ("error: plugin tool %s timed out after %ss"
+                % (full_name, entry["timeout"]))
+    except Exception as e:
+        return "error: plugin tool %s failed to start: %s" % (full_name, e)
+    out = (proc.stdout or "").strip()
+    err = (proc.stderr or "").strip()
+    if proc.returncode != 0:
+        return ("error: plugin tool %s exited %d%s"
+                % (full_name, proc.returncode,
+                   (": " + (err or out)[:800]) if (err or out) else ""))
+    if err:
+        out = (out + "\n[stderr] " + err[:800]).strip()
+    return out or "(plugin tool %s produced no output)" % full_name
 
 
 class CommandTemplates(dict):
@@ -21731,7 +21931,7 @@ def _load_agents_dir(agents, d, source, prefix=""):
             "source": source,
             "invalid_tools": sorted(
                 t for t in (allowed or frozenset())
-                if t not in known and not t.startswith("mcp__")),
+                if t not in known and not t.startswith(("mcp__", "plugin__"))),
         }
 
 
@@ -24913,6 +25113,7 @@ def handle_repl_command(line, session, input_fn=None):
         session.commands = load_commands(
             ctx.root, include_project=getattr(ctx, "trusted", True))
         apply_plugin_hooks(ctx)  # reload plugin hooks too (issue #70)
+        register_plugin_tools(ctx)  # and plugin tools (issue #384)
         session.system = build_system_prompt(ctx)
         _debug_system_prompt(session.system)
         print("Conversation cleared (memory file and skills re-applied).")
@@ -25252,7 +25453,8 @@ def _build_plugins_parser():
         prog="hukix plugins",
         description="Plugin bundles (issue #70): one folder with a "
                     "plugin.json manifest plus optional commands/, "
-                    "agents/, skills/ and hooks/ folders, installed "
+                    "agents/, skills/, hooks/ and tools/ folders, "
+                    "installed "
                     "in ~/.hukix/plugins/ or the project's "
                     ".hukix/plugins/. Contained extensions register "
                     "namespaced \"<plugin>:<name>\".")
@@ -25292,6 +25494,8 @@ def run_plugins_command(ns):
         for kind in _PLUGIN_KINDS:
             if entries[kind]:
                 print("  %s: %s" % (kind, ", ".join(
+                    _plugin_tool_name(manifest["name"], name)
+                    if kind == "tools" else
                     "%s:%s" % (manifest["name"], name)
                     if kind != "hooks" else name
                     for name in entries[kind])))
@@ -26290,6 +26494,7 @@ def execute_detached_run(ctx, provider, record):
         if hasattr(ctx, "_base_hooks"):
             del ctx._base_hooks
         apply_plugin_hooks(ctx)
+        register_plugin_tools(ctx)
         ctx.max_sub_agent_depth = _normalize_max_sub_agent_depth(
             cfg.get("max_sub_agent_depth"))
         system = build_system_prompt(ctx)
@@ -26922,6 +27127,7 @@ def main(argv=None):
     # plugin commands, skills and agents, namespaced by plugin.
     # Untrusted folders get user-level plugins only (issue #86).
     apply_plugin_hooks(ctx)
+    register_plugin_tools(ctx)
     ctx.session_name = ns.resume or "last"
     mem_name, _mem_text = load_memory(ctx.root, include_project=trusted)
     system = build_system_prompt(ctx)
