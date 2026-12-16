@@ -7049,6 +7049,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("verification-loop", skills)
         self.assertIn("pixel-art", skills)
         self.assertIn("database-migrations", skills)
+        self.assertIn("interface-motion", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
                      "accessibility", "agent-security-hardening",
                      "self-teacher", "api-connector-builder",
@@ -7074,7 +7075,8 @@ class TestSkills(unittest.TestCase):
                      "docker-patterns", "motion-graphics", "cache-plan", "auth-flow",
                      "context-budget", "video-director", "seo",
                      "prompt-optimizer",
-                     "verification-loop"):
+                     "verification-loop",
+                     "verification-loop", "interface-motion"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -7471,6 +7473,12 @@ class TestSkills(unittest.TestCase):
                        'Proof check', 'When NOT to use'):
             self.assertIn(needle, prompt_optimizer_body, needle)
         self.assertLessEqual(len(prompt_optimizer_body), 16000)
+        # interface-motion (fixes #503): detailed design skill — interruptible,
+        # reduced-motion-safe UI motion, transform/opacity only.
+        interface_motion_body = skills["interface-motion"]["body"]
+        for needle in ('prefers-reduced-motion', 'transform', 'opacity', 'interruptible', '--motion-duration', 'what changed?', 'Worked example', 'Proof check', 'When NOT to use', 'loophalt_scan'):
+            self.assertIn(needle, interface_motion_body, needle)
+        self.assertLessEqual(len(interface_motion_body), 16000)
 
     def test_shipped_api_connector_builder_is_hukix_native(self):
         # Adapted from ECC (fixes #406): the shipped skill must name
@@ -7664,6 +7672,12 @@ class TestSkills(unittest.TestCase):
         self.assertEqual(proc.returncode, 1)
         self.assertIn("FAIL: expected heading", proc.stderr)
 
+    def test_new_skill_bodies_via_use_skill(self):
+        ctx = la.Context(str(REPO_ROOT), print_fn=lambda s: None)
+        ctx.skills = la.load_skills(REPO_ROOT)
+        out = la.run_tool(ctx, "use_skill", {"name": "interface-motion"})
+        self.assertIn("prefers-reduced-motion", out)
+        self.assertIn("When NOT to use", out)
 
     def test_agent_self_evaluation_skill_files(self):
         # The adapted ECC agent-self-evaluation skill ships with its
