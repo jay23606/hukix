@@ -2870,6 +2870,7 @@ class TestTrustScore(unittest.TestCase):
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
+        (self.root / "app.py").unlink(missing_ok=True)
         text = ("import os\nimport sys\n\nDEAD_CONST = 3\n\n"
                 "def dead_helper():\n    return 1\n\n"
                 "def used_helper():\n    return 2\n\n"
@@ -2891,6 +2892,7 @@ class TestTrustScore(unittest.TestCase):
             encoding="utf-8"), text)
 
     def test_used_and_dynamic_references_suppress_candidates(self):
+        (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
@@ -2958,6 +2960,7 @@ class TestTrustScore(unittest.TestCase):
         out = la.run_tool(self.ctx, "code_diet", {"path": ".."})
 
     def test_safe_removal_proven_by_rescan(self):
+        (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
@@ -10447,6 +10450,10 @@ class TestMcp(unittest.TestCase):
         self.ctx = la.Context(self.tmp, input_fn=lambda prompt: "y",
                               print_fn=self.out.append)
         self.servers = []
+        # Isolate the lazy-discovery cache (#88) per test.
+        self._saved_cache_env = os.environ.get("HUKIX_MCP_CACHE")
+        os.environ["HUKIX_MCP_CACHE"] = os.path.join(
+            self.tmp, "mcp-tools-cache.json")
 
     def tearDown(self):
         for srv in self.servers:
@@ -10454,13 +10461,30 @@ class TestMcp(unittest.TestCase):
         del la.DYNAMIC_TOOLS[:]
         la.MCP_DISPATCH.clear()
         la.MCP_RESOURCE_DISPATCH.clear()
+        if self._saved_cache_env is None:
+            os.environ.pop("HUKIX_MCP_CACHE", None)
+        else:
+            os.environ["HUKIX_MCP_CACHE"] = self._saved_cache_env
         shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _clear_registry(self):
+        for srv in self.servers:
+            srv.close()
+        self.servers = []
+        del la.DYNAMIC_TOOLS[:]
+        la.MCP_DISPATCH.clear()
+        la.MCP_RESOURCE_DISPATCH.clear()
 
     def _fake(self):
         return os.path.join(os.path.dirname(os.path.abspath(__file__)),
                             "fake_mcp_server.py")
 
     def _config(self):
+        # Eager: the pre-#88 startup behaviour these tests exercise.
+        return {"mcp_eager": True,
+                "mcp_servers": {"fake": {"command": [sys.executable, self._fake()]}}}
+
+    def _lazy_config(self):
         return {"mcp_servers": {"fake": {"command": [sys.executable, self._fake()]}}}
 
     def test_connect_registers_and_calls(self):
@@ -10485,7 +10509,8 @@ class TestMcp(unittest.TestCase):
 
     def test_bad_server_is_skipped(self):
         servers = la.connect_mcp_servers(
-            {"mcp_servers": {"nope": {"command": ["/nonexistent/binary-xyz"]}}},
+            {"mcp_eager": True,
+             "mcp_servers": {"nope": {"command": ["/nonexistent/binary-xyz"]}}},
             print_fn=self.out.append)
         self.assertEqual(servers, [])
 
@@ -10530,7 +10555,8 @@ class TestMcp(unittest.TestCase):
 
         with patch.object(la.McpServer, "close", spy):
             servers = la.connect_mcp_servers(
-                {"mcp_servers": {"gone": {"command": [sys.executable, "-c",
+                {"mcp_eager": True,
+                 "mcp_servers": {"gone": {"command": [sys.executable, "-c",
                                                        "import sys; sys.exit(0)"]}}},
                 print_fn=self.out.append)
         self.assertEqual(servers, [])
@@ -10601,7 +10627,8 @@ class TestMcp(unittest.TestCase):
 
     def test_call_timeout_names_server_and_tool(self):
         self.servers = la.connect_mcp_servers(
-            {"mcp_servers": {"fake": {"command": [sys.executable, self._fake()],
+            {"mcp_eager": True,
+             "mcp_servers": {"fake": {"command": [sys.executable, self._fake()],
                                       "timeout": 1}}},
             print_fn=self.out.append)
         result = la.run_tool(self.ctx, "mcp__fake__hang", {})
@@ -10612,7 +10639,8 @@ class TestMcp(unittest.TestCase):
     def test_crash_restarts_once_and_recovers(self):
         marker = os.path.join(self.tmp, "died-once")
         self.servers = la.connect_mcp_servers(
-            {"mcp_servers": {"fake": {
+            {"mcp_eager": True,
+             "mcp_servers": {"fake": {
                 "command": [sys.executable, self._fake()],
                 "env": {"FAKE_MCP_DIE_ONCE_MARKER": marker}}}},
             print_fn=self.out.append)
@@ -10964,6 +10992,76 @@ class TestMcp(unittest.TestCase):
                     any(message in e for e in errors),
                     "expected %r in errors %r" % (message, errors))
 
+
+
+    def test_lazy_startup_no_connection_until_first_call(self):
+        """Issue #88: an unused lazy server performs no connection."""
+        # First launch discovers and caches the tool list.
+        self.servers = la.connect_mcp_servers(self._lazy_config(),
+                                              print_fn=self.out.append)
+        self.assertTrue(self.servers[0].connected)
+        self._clear_registry()
+        # Second launch: specs come from cache, nothing is spawned.
+        self.servers = la.connect_mcp_servers(self._lazy_config(),
+                                              print_fn=self.out.append)
+        server = self.servers[0]
+        self.assertIsNone(server.proc)
+        self.assertFalse(server.connected)
+        names = [t["name"] for t in la.all_tool_specs()]
+        self.assertIn("mcp__fake__echo_upper", names)
+        self.assertTrue(any("lazy" in line for line in self.out))
+        # First call connects, then answers.
+        result = la.run_tool(self.ctx, "mcp__fake__echo_upper",
+                             {"text": "abc"})
+        self.assertEqual(la.strip_untrusted_markers(result), "ABC")
+        self.assertTrue(server.connected)
+        self.assertIsNotNone(server.proc)
+
+    def test_lazy_broken_server_errors_on_call_not_startup(self):
+        command = ["/nonexistent/binary-xyz"]
+        la._save_mcp_cache_entry(
+            la._mcp_cache_path(), "broken", command,
+            [{"name": "echo_upper", "description": "Uppercase",
+              "inputSchema": {"type": "object",
+                              "properties": {"text": {"type": "string"}},
+                              "required": ["text"]}}])
+        self.servers = la.connect_mcp_servers(
+            {"mcp_servers": {"broken": {"command": command}}},
+            print_fn=self.out.append)
+        self.assertEqual(len(self.servers), 1)  # startup did not fail
+        self.assertIsNone(self.servers[0].proc)
+        result = la.run_tool(self.ctx, "mcp__broken__echo_upper",
+                             {"text": "abc"})
+        self.assertTrue(result.startswith("error:"), result)
+        self.assertIn("failed to connect on first use", result)
+
+    def test_lazy_plan_mode_does_not_connect(self):
+        self.servers = la.connect_mcp_servers(self._lazy_config(),
+                                              print_fn=self.out.append)
+        self._clear_registry()
+        self.servers = la.connect_mcp_servers(self._lazy_config(),
+                                              print_fn=self.out.append)
+        self.ctx.plan_mode = True
+        result = la.run_tool(self.ctx, "mcp__fake__echo_upper",
+                             {"text": "abc"})
+        self.assertTrue(result.startswith("error: plan mode is ON"))
+        self.assertIsNone(self.servers[0].proc)
+
+    def test_eager_config_connects_at_startup(self):
+        self.servers = la.connect_mcp_servers(self._config(),
+                                              print_fn=self.out.append)
+        self.assertTrue(self.servers[0].connected)
+        self.assertIsNotNone(self.servers[0].proc)
+
+    def test_lazy_unused_server_shutdown_is_noop(self):
+        self.servers = la.connect_mcp_servers(self._lazy_config(),
+                                              print_fn=self.out.append)
+        self._clear_registry()
+        self.servers = la.connect_mcp_servers(self._lazy_config(),
+                                              print_fn=self.out.append)
+        outcomes = la.shutdown_mcp_servers(self.servers,
+                                           print_fn=self.out.append)
+        self.assertEqual(outcomes, [("fake", "not connected")])
 
 
 class TestMcpOAuth(unittest.TestCase):
