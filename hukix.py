@@ -3642,6 +3642,8 @@ def tool_write_file(ctx, path, content, force=False, purpose=None):
                                   or purpose.strip()):
         note = ("Why header skipped: headers are only added to "
                 "new files")
+    if p.is_dir():
+        raise ToolError("cannot write %s: it is a directory" % path)
     ctx.checkpoint(p)
     p.parent.mkdir(parents=True, exist_ok=True)
     _atomic_write_text(p, content)
@@ -3708,10 +3710,15 @@ def tool_edit_file(ctx, path, old_text, new_text, force=False):
             raise ToolError(
                 "refusing to edit %s: it was deleted or replaced since it "
                 "was last read." % path)
+        if p.is_dir():
+            raise ToolError("cannot edit %s: it is a directory" % path)
         raise ToolError("no such file: %s" % path)
     # Load first, check second: a change landing in between is then caught.
     raw = p.read_bytes()
     ctx.check_prior_read(p, path, force)
+    if not old_text:
+        raise ToolError("old_text is empty for %s: include the exact "
+                        "text to replace" % path)
     try:
         text = raw.decode("utf-8")
         encoding = "utf-8"
