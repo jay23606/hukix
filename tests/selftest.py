@@ -17390,6 +17390,107 @@ class TestPlugins(unittest.TestCase):
         self.assertIn("plugin.json", reference)
 
 
+    def _write_tool_plugin(self, plugins_dir, read_only=False):
+        plugin = Path(plugins_dir) / "demo"
+        (plugin / "tools").mkdir(parents=True)
+        (plugin / "plugin.json").write_text(json.dumps({
+            "name": "demo", "version": "1.0.0",
+            "description": "Demo plugin with a custom tool"}),
+            encoding="utf-8")
+        script = plugin / "tools" / "echo.py"
+        script.write_text(
+            "import json, os, sys\n"
+            "data = json.load(sys.stdin)\n"
+            "print('plugin=' + data['plugin'] + ' tool=' + data['tool']"
+            " + ' text=' + str(data['arguments'].get('text'))"
+            " + ' dir=' + os.path.basename("
+            "os.environ['HUKIX_PLUGIN_DIR']))\n",
+            encoding="utf-8")
+        (plugin / "tools" / "echo.json").write_text(json.dumps({
+            "name": "echo",
+            "description": "Echo the text argument back",
+            "command": "%s %s" % (sys.executable, script),
+            "parameters": {"text": {"type": "string"}},
+            "required": ["text"],
+            "read_only": read_only}), encoding="utf-8")
+        return plugin
+
+    def test_plugin_custom_tool_registers_and_runs(self):
+        # Issue #384: tools/*.json in a bundle becomes a model tool
+        # plugin__<plugin>__<tool>, args on stdin as JSON.
+        self._write_tool_plugin(self._project_plugins())
+        manifest, errors, entries = la.validate_plugin(
+            self._project_plugins() / "demo")
+        self.assertEqual(errors, [])
+        self.assertEqual(entries["tools"], ["echo"])
+        ctx = la.Context(self.proj, print_fn=lambda *a: None)
+        try:
+            names = la.register_plugin_tools(ctx)
+            self.assertEqual(names, ["plugin__demo__echo"])
+            specs = {t["name"]: t for t in la.all_tool_specs()}
+            self.assertIn("plugin__demo__echo", specs)
+            self.assertEqual(
+                specs["plugin__demo__echo"]["required"], ["text"])
+            out = la.run_tool(ctx, "plugin__demo__echo",
+                              {"text": "hello; rm -rf /"})
+            self.assertIn("plugin=demo tool=echo", out)
+            # Arguments travel as JSON on stdin, never shell syntax.
+            self.assertIn("text=hello; rm -rf /", out)
+            self.assertIn("dir=demo", out)
+            # Re-registering (the /clear reload) does not duplicate.
+            la.register_plugin_tools(ctx)
+            self.assertEqual(
+                [t["name"] for t in la.DYNAMIC_TOOLS].count(
+                    "plugin__demo__echo"), 1)
+        finally:
+            la.unregister_plugin_tools()
+
+    def test_plugin_tool_plan_and_dry_run_gates(self):
+        # A tool that does not declare read_only is blocked in plan
+        # mode and dry-run, like MCP tools; read_only ones run.
+        self._write_tool_plugin(self._project_plugins())
+        ctx = la.Context(self.proj, print_fn=lambda *a: None)
+        ctx.plan_mode = True
+        try:
+            la.register_plugin_tools(ctx)
+            out = la.run_tool(ctx, "plugin__demo__echo", {"text": "x"})
+            self.assertIn("plan mode is ON", out)
+            ctx.plan_mode = False
+            ctx.dry_run = True
+            ctx.dry_run_log = []
+            out = la.run_tool(ctx, "plugin__demo__echo", {"text": "x"})
+            self.assertIn("dry-run: would call plugin tool", out)
+        finally:
+            la.unregister_plugin_tools()
+        shutil.rmtree(self._project_plugins() / "demo")
+        self._write_tool_plugin(self._project_plugins(), read_only=True)
+        ctx = la.Context(self.proj, print_fn=lambda *a: None)
+        ctx.plan_mode = True
+        try:
+            la.register_plugin_tools(ctx)
+            out = la.run_tool(ctx, "plugin__demo__echo", {"text": "ok"})
+            self.assertIn("text=ok", out)
+        finally:
+            la.unregister_plugin_tools()
+
+    def test_plugin_tool_validation_errors(self):
+        plugin = Path(self.tmp) / "bundles" / "bad"
+        (plugin / "tools").mkdir(parents=True)
+        (plugin / "plugin.json").write_text(json.dumps({
+            "name": "bad", "version": "1.0.0",
+            "description": "Bad tools"}), encoding="utf-8")
+        (plugin / "tools" / "nocmd.json").write_text(json.dumps({
+            "name": "nocmd", "description": "No command"}),
+            encoding="utf-8")
+        (plugin / "tools" / "broken.json").write_text("{nope",
+                                                      encoding="utf-8")
+        manifest, errors, entries = la.validate_plugin(plugin)
+        self.assertTrue(any("nocmd" in e and "command" in e
+                            for e in errors), errors)
+        self.assertTrue(any("broken.json" in e for e in errors), errors)
+        self.assertEqual(entries["tools"], [])
+
+
 class TestShellCompletions(unittest.TestCase):
     """Shell completions (issue #45): `hukix completions bash|zsh`
     prints an installable script covering subcommands, flags, provider

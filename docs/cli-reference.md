@@ -131,8 +131,8 @@ interactive session.
 
 ## Plugin bundles
 
-A plugin is one installable folder bundling any mix of the four
-extension kinds, instead of scattering files across four directories:
+A plugin is one installable folder bundling any mix of the five
+extension kinds, instead of scattering files across five directories:
 
 ```
 my-plugin/
@@ -146,7 +146,36 @@ my-plugin/
                          — the same name-to-command mapping as the
                          "hooks" object in .hukix.json; scripts the
                          commands invoke may live beside it
+  tools/wordcount.json   a custom tool the model can call (below)
 ```
+
+A plugin custom tool is one JSON file per tool:
+
+```json
+{"name": "wordcount",
+ "description": "Count words in a project file",
+ "command": "python3 $HUKIX_PLUGIN_DIR/tools/wordcount.py",
+ "parameters": {"path": {"type": "string",
+                         "description": "project-relative file"}},
+ "required": ["path"],
+ "read_only": true,
+ "timeout": 30}
+```
+
+It registers for the model as `plugin__<plugin>__<tool>` (tool names
+cannot carry the `<plugin>:<name>` colon, so tools follow the MCP
+`mcp__` convention) and shows up in `--allowed-tools` /
+`--disallowed-tools` like any dynamic tool. The command runs in the
+project root with `HUKIX_PLUGIN_DIR` and `HUKIX_PROJECT_ROOT` in its
+environment; the model's arguments arrive as one JSON object on
+stdin — `{"plugin": ..., "tool": ..., "arguments": {...}}` — never
+interpolated into the command string, so argument values cannot
+become shell syntax. Stdout is the tool result; a non-zero exit,
+timeout (default and cap 120s) or spawn failure returns a
+model-readable error. A tool that does not declare
+`"read_only": true` is blocked in plan mode and dry-run, like an
+MCP tool; project plugins (and their tools) load only in a trusted
+folder.
 
 Install by dropping the folder in the project's `.hukix/plugins/`
 or in `~/.hukix/plugins/` for every project; each immediate
