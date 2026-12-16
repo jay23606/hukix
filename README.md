@@ -317,6 +317,7 @@ checked against the parsers in `hukix.py` by the selftest
 | `--max-sub-agent-depth` | main | `hukix --max-sub-agent-depth 2 "split the work"` |
 | `--no-promote` | diary add | `hukix diary add --no-promote "scratch note"` |
 | `--path` | dream | `hukix dream --path src` |
+| `--require-run-before-ship` | main | `hukix --require-run-before-ship "ship it"` |
 | `--task-budget-usd` | main | `hukix --task-budget-usd 1.00 "build a page"` |
 | `--task-token-budget` | main | `hukix --task-token-budget 50000 "build a page"` |
 | `--text-tool-calls` | main | `hukix --text-tool-calls "fix the tests"` |
@@ -387,7 +388,13 @@ project-root confinement, on-disk state) in one page.
    title/meta per page, Open Graph, canonical, JSON-LD, sitemap.xml,
    robots.txt
 3. **Writes + builds** — runs the real build/tests; failures are parsed
-   and fed back into a fix loop
+   and fed back into a fix loop. With `--require-run-before-ship`
+   (or `require_run_before_ship: true` in `.hukix.json`) a turn that
+   changed code cannot declare itself done until the generated code
+   has actually run successfully since the last change — the
+   `run_before_ship` tool discovers and runs the test/build command,
+   and a would-be final answer is held back (twice, then finished with
+   an unverified warning) until it passes
 4. **Scans** — Loophalt checks the generated code; critical/high
    findings go back through the fix loop, never silently passed
 5. **SEO pass** — for site work it profiles first with `site_info`,
@@ -445,6 +452,7 @@ project-root confinement, on-disk state) in one page.
 | `debate` | Two Hukix debate before the final answer: a writer sub-agent drafts an answer (or pass your own `draft`), a read-only critic sub-agent attacks it (errors, missing pieces, unsupported claims, risks), and the writer revises against the critique (`rounds` capped at 2). Returns the draft, critique and revised final answer; both children are read-only and cannot spawn or debate recursively, and a failed critic/revision returns the draft with a note instead of an error |
 | `loophalt_scan` | Security-scan code with Loophalt and return findings |
 | `ownership_map` | Shows an ownership map of the project: which parts of the codebase are understood by which tools or components. Reports file paths, sizes, and which loophalt rules apply, giving a view of code comprehension across the project. |
+| `run_before_ship` | Execute the generated code before declaring done: run the project's test/build command (`package.json` test/build script, Makefile test/check, `go test ./...`, `cargo test`, Python unittest discovery or `main.py`, an explicit `command`, or the `run_before_ship_command` config key) and return PASS/FAIL with output. Approved like `run_shell`; with `--require-run-before-ship` (or `require_run_before_ship: true`) the turn cannot finish until such a run passes after the last code change |
 | `git_info` | Read-only git state without shelling out: `status` (branch with ahead/behind its upstream, staged, modified and untracked files) or `log` (recent commits, `count` capped at 50). Runs fixed git commands only, so it stays available in plan mode and to the read-only sub-agent roles |
 | `make_automation` | Create a scheduled automation (spec in `.hukix/automations/`) |
 | `list_automations` | List automations and their latest outcomes, or view a job's run history |
