@@ -556,6 +556,24 @@ TOOL_SPECS = [
             "path": {"type": "string", "description": "Directory relative to the project root (default: .)"},
         },
         "required": [],
+    },
+    {
+        "name": "code_doctor",
+        "description": ("Code Doctor (issue #399): scan the project's Python "
+                        "files (ast only — nothing is imported or run) and "
+                        "return a diagnosis / cure / prevention report: "
+                        "syntax errors, bare excepts, swallowed exceptions, "
+                        "mutable default arguments, over-long functions, "
+                        "too many parameters, and TODO/FIXME markers. Each "
+                        "finding names file:line, what is wrong, how to fix "
+                        "it, and how to stop it coming back. Respects "
+                        ".gitignore, caps files scanned and findings shown "
+                        "(stating what was elided), and writes nothing."),
+        "properties": {
+            "path": {"type": "string", "description": "Directory or .py file relative to the project root (default: .)"},
+            "max_findings": {"type": "integer", "description": "Maximum findings to show (default 50, capped at 200)"},
+        },
+        "required": [],
     }, {
         "name": "ownership_map",
         "description": ("Shows an ownership map of the project: which parts "
@@ -6541,6 +6559,221 @@ def tool_regret_index(ctx, path=".", limit=10):
                  "the signals above, not a verdict — read the top "
                  "file before believing it.")
     return "\n".join(lines)
+
+
+# code_doctor (issue #399): a diagnosis / cure / prevention report over
+# the project's Python files. Pure ast inspection — scanned code is
+# never imported or executed — and read-only: it writes nothing, so it
+# stays available in plan mode and to the read-only sub-agent roles.
+_CODE_DOCTOR_MAX_FILES = 200
+_CODE_DOCTOR_MAX_BYTES = 1024 * 1024
+_CODE_DOCTOR_LONG_FUNCTION = 80
+_CODE_DOCTOR_MAX_ARGS = 7
+_CODE_DOCTOR_SKIP_DIRS = {".git", ".hg", ".svn", "__pycache__",
+                          "node_modules", ".venv", "venv", ".tox",
+                          ".mypy_cache", ".pytest_cache"}
+# kind -> (severity, cure, prevention)
+_CODE_DOCTOR_ADVICE = {
+    "syntax-error": (
+        "error",
+        "Fix the syntax at the named line so the module parses again.",
+        "Run the selftest / a compile check in CI so an unparseable "
+        "file cannot land."),
+    "bare-except": (
+        "warning",
+        "Name the exception(s) you actually expect, e.g. "
+        "`except ValueError:`, and let the rest propagate.",
+        "Lint for bare excepts (flake8 E722 / ruff E722) so new ones "
+        "are caught in review."),
+    "swallowed-exception": (
+        "warning",
+        "Handle the failure, log it, or narrow the except clause — "
+        "silently passing hides real bugs.",
+        "Require a comment naming why an exception is safe to ignore "
+        "wherever one is deliberately swallowed."),
+    "mutable-default": (
+        "warning",
+        "Default to None and create the list/dict/set inside the "
+        "function body, so calls stop sharing one object.",
+        "Lint for mutable defaults (flake8 B006 / ruff B006)."),
+    "long-function": (
+        "note",
+        "Split the function at its natural seams (setup / work / "
+        "report) into named helpers.",
+        "Keep new functions short enough to read in one screen; "
+        "extract a helper when a second job appears."),
+    "too-many-args": (
+        "note",
+        "Group related parameters into a small dataclass or config "
+        "object, or split the function.",
+        "Prefer one options object over a growing parameter list "
+        "when a function gains its fifth argument."),
+    "todo-marker": (
+        "note",
+        "Do the work, file an issue and reference it, or delete the "
+        "marker if it is stale.",
+        "Write TODOs as TODO(#issue) so each one has an owner and a "
+        "paper trail."),
+}
+_CODE_DOCTOR_TODO_RE = re.compile(r"\b(TODO|FIXME|XXX|HACK)\b")
+
+
+def _code_doctor_files(ctx, base):
+    """Sorted .py files under base (or [base] for a single file).
+
+    Respects the project .gitignore and never descends into VCS,
+    cache, venv or symlinked directories.
+    """
+    if base.is_file():
+        return [base] if base.suffix == ".py" else []
+    rules = _gitignore_rules(ctx.root)
+    found = []
+    for dirpath, dirnames, filenames in os.walk(str(base)):
+        keep = []
+        for name in sorted(dirnames):
+            full = Path(dirpath) / name
+            if name in _CODE_DOCTOR_SKIP_DIRS or full.is_symlink():
+                continue
+            rel = full.relative_to(ctx.root).as_posix()
+            if _is_ignored(rel, True, rules):
+                continue
+            keep.append(name)
+        dirnames[:] = keep
+        for name in sorted(filenames):
+            if not name.endswith(".py"):
+                continue
+            full = Path(dirpath) / name
+            rel = full.relative_to(ctx.root).as_posix()
+            if _is_ignored(rel, False, rules):
+                continue
+            found.append(full)
+    return sorted(found)
+
+
+def _code_doctor_scan(rel, text):
+    """Findings for one Python source text: (severity, rel, line, kind, detail)."""
+    findings = []
+
+    def add(kind, line, detail):
+        findings.append((_CODE_DOCTOR_ADVICE[kind][0], rel, line, kind, detail))
+
+    for lineno, line in enumerate(text.splitlines(), 1):
+        marker = _CODE_DOCTOR_TODO_RE.search(line)
+        if marker and "#" in line[:marker.start() + 1]:
+            add("todo-marker", lineno, "%s marker left in the code"
+                % marker.group(1))
+    try:
+        tree = ast.parse(text)
+    except SyntaxError as e:
+        add("syntax-error", e.lineno or 1,
+            "does not parse: %s" % (e.msg or "syntax error"))
+        return findings
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ExceptHandler):
+            if node.type is None:
+                add("bare-except", node.lineno,
+                    "bare `except:` also catches KeyboardInterrupt and "
+                    "SystemExit")
+            elif (isinstance(node.type, ast.Name)
+                    and node.type.id in ("Exception", "BaseException")
+                    and node.body
+                    and all(isinstance(stmt, ast.Pass)
+                            for stmt in node.body)):
+                add("swallowed-exception", node.lineno,
+                    "`except %s: pass` silently discards every failure"
+                    % node.type.id)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            defaults = list(node.args.defaults) + [
+                d for d in node.args.kw_defaults if d is not None]
+            for default in defaults:
+                if isinstance(default, (ast.List, ast.Dict, ast.Set)) or (
+                        isinstance(default, ast.Call)
+                        and isinstance(default.func, ast.Name)
+                        and default.func.id in ("list", "dict", "set")):
+                    add("mutable-default", default.lineno,
+                        "%s() has a mutable default argument, shared "
+                        "between calls" % node.name)
+            length = (getattr(node, "end_lineno", node.lineno)
+                      - node.lineno + 1)
+            if length > _CODE_DOCTOR_LONG_FUNCTION:
+                add("long-function", node.lineno,
+                    "%s() is %d lines long (over the %d-line guide)"
+                    % (node.name, length, _CODE_DOCTOR_LONG_FUNCTION))
+            params = (len(node.args.posonlyargs) + len(node.args.args)
+                      + len(node.args.kwonlyargs))
+            positional = node.args.posonlyargs + node.args.args
+            if positional and positional[0].arg in ("self", "cls"):
+                params -= 1
+            if params > _CODE_DOCTOR_MAX_ARGS:
+                add("too-many-args", node.lineno,
+                    "%s() takes %d parameters (over the %d-parameter "
+                    "guide)" % (node.name, params, _CODE_DOCTOR_MAX_ARGS))
+    return findings
+
+
+def tool_code_doctor(ctx, path=".", max_findings=50):
+    """Diagnosis / cure / prevention report for the project's Python code."""
+    base = _resolve(ctx, path)
+    if not base.exists():
+        raise ToolError("no such path: %s" % path)
+    try:
+        max_findings = int(max_findings)
+    except (TypeError, ValueError):
+        raise ToolError("max_findings must be an integer")
+    max_findings = max(1, min(max_findings, 200))
+    files = _code_doctor_files(ctx, base)
+    elided_files = max(0, len(files) - _CODE_DOCTOR_MAX_FILES)
+    findings = []
+    scanned = 0
+    unreadable = 0
+    for full in files[:_CODE_DOCTOR_MAX_FILES]:
+        rel = full.relative_to(ctx.root).as_posix()
+        try:
+            raw = full.read_bytes()
+        except OSError:
+            unreadable += 1
+            continue
+        if len(raw) > _CODE_DOCTOR_MAX_BYTES:
+            unreadable += 1
+            continue
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            unreadable += 1
+            continue
+        scanned += 1
+        findings.extend(_code_doctor_scan(rel, text))
+    order = {"error": 0, "warning": 1, "note": 2}
+    findings.sort(key=lambda f: (order[f[0]], f[1], f[2], f[3]))
+    counts = {sev: sum(1 for f in findings if f[0] == sev)
+              for sev in order}
+    lines = ["Code Doctor report for %s: scanned %d Python file(s), "
+             "%d finding(s) (%d error(s), %d warning(s), %d note(s))."
+             % (path, scanned, len(findings), counts["error"],
+                counts["warning"], counts["note"])]
+    if not findings:
+        lines.append("No findings — the scanned code looks healthy.")
+    for severity, rel, lineno, kind, detail in findings[:max_findings]:
+        _sev, cure, prevention = _CODE_DOCTOR_ADVICE[kind]
+        lines.append("")
+        lines.append("[%s] %s:%d %s: %s" % (severity, rel, lineno, kind, detail))
+        lines.append("  cure: %s" % cure)
+        lines.append("  prevention: %s" % prevention)
+    if len(findings) > max_findings:
+        lines.append("")
+        lines.append("... and %d more finding(s) not shown "
+                     "(raise max_findings to see them)."
+                     % (len(findings) - max_findings))
+    if elided_files:
+        lines.append("Note: %d Python file(s) beyond the %d-file cap "
+                     "were not scanned; pass a narrower path."
+                     % (elided_files, _CODE_DOCTOR_MAX_FILES))
+    if unreadable:
+        lines.append("Note: %d file(s) skipped (unreadable, not UTF-8, "
+                     "or over %d bytes)."
+                     % (unreadable, _CODE_DOCTOR_MAX_BYTES))
+    return "\n".join(lines)
+
 
 
 # repo_wiki (issue #299): generated module docs with source-cited Q&A.
@@ -13294,6 +13527,7 @@ TOOL_FUNCS = {
     "repo_style": tool_repo_style,
     "dream": tool_dream,
     "regret_index": tool_regret_index,
+    "code_doctor": tool_code_doctor,
     "setup_manual": tool_setup_manual,
     "project_detect": tool_project_detect,
     "explain_error": tool_explain_error,
@@ -13347,7 +13581,7 @@ WRITE_TOOLS = {"write_file", "edit_file", "delete_file", "move_file", "remember"
 READ_ONLY_TOOLS = frozenset({
     "read_file", "read_many_files", "view_image", "read_pdf", "list_files",
     "repo_digest", "repo_diagram", "ownership_map", "dream", "regret_index",
-    "setup_manual", "project_detect", "explain_error", "grep",
+    "code_doctor", "setup_manual", "project_detect", "explain_error", "grep",
     "search_code", "lsp", "task_output", "read_url", "web_search", "site_info",
     "site_check", "loophalt_scan", "use_skill", "thinking_compiler", "list_automations", "cost_lens",
     "git_info",
