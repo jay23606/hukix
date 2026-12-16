@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `apply_patch` tool (fixes #16). One structured patch document adds, updates (with hunks) and deletes several files atomically: the whole patch is validated first, so a malformed patch or context mismatch returns a precise file/hunk error and writes nothing. Every touched file is checkpointed for `/undo`, and updating or deleting keeps the prior-read rule. 6 new selftests.
+
+
 - Scan-on-write (fixes #90). After each successful `write_file` or
   `edit_file` on a code file, Hukix scans that file with Loophalt and
   appends any critical or high findings, with rule, line and title, to the
