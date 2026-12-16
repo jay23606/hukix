@@ -7043,6 +7043,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("context-budget", skills)
         self.assertIn("video-director", skills)
         self.assertIn("seo", skills)
+        self.assertIn("e2e-testing", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
                      "accessibility", "agent-security-hardening",
                      "self-teacher", "api-connector-builder",
@@ -7545,6 +7546,10 @@ class TestSkills(unittest.TestCase):
         out = la.run_tool(ctx, "use_skill", {"name": "context-budget"})
         self.assertIn("Checkpoint state before compaction", out)
         self.assertIn("When NOT to use", out)
+        out = la.run_tool(ctx, "use_skill", {"name": "e2e-testing"})
+        self.assertIn("money path", out)
+        self.assertIn("no fixed sleeps", out.lower())
+        self.assertIn("When NOT to use", out)
 
         out = la.run_tool(ctx, "use_skill", {"name": "video-director"})
         self.assertIn("story bible", out)
@@ -7553,6 +7558,31 @@ class TestSkills(unittest.TestCase):
         self.assertIn("site_check", out)
         self.assertIn("canonical", out)
         self.assertIn("When NOT to use", out)
+
+    def test_e2e_testing_example_runs_and_fails_loudly(self):
+        # Issue #514 acceptance: the shipped sample check runs against
+        # the local fixture page and fails loudly when the heading is
+        # removed.
+        root = REPO_ROOT / ".hukix" / "skills" / "e2e-testing" / "examples"
+        script = root / "check_heading.py"
+        fixture = root / "fixture.html"
+        self.assertTrue(script.is_file())
+        self.assertTrue(fixture.is_file())
+        proc = subprocess.run([sys.executable, str(script)],
+                              capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("PASS", proc.stdout)
+        broken = Path(self.tmp) / "fixture.html"
+        broken.write_text(
+            fixture.read_text(encoding="utf-8").replace(
+                "<h1>Welcome to the fixture shop</h1>", ""),
+            encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, str(script), "--fixture", str(broken)],
+            capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("FAIL: expected heading", proc.stderr)
+
 
     def test_agent_self_evaluation_skill_files(self):
         # The adapted ECC agent-self-evaluation skill ships with its
