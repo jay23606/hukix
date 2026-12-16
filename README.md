@@ -206,7 +206,7 @@ session would load. Project memory is hierarchical: a user-level file
 project, then one memory file per parent directory from the filesystem
 root down to the project root, nearer directories later so they win on
 conflicts; the loaded set and order show in the startup banner, in
-`/doctor`, and in verbose output. Each file is injected into every
+/doctor, and in verbose output. Each file is injected into every
 session. A memory file can split instructions across focused files with
 an `@path` line (e.g. `@testing.md`), resolved relative to the memory
 file; import cycles are reported and missing files warn instead of
@@ -243,6 +243,8 @@ recurring lessons into auto-memory, and `/diary weekly` does the
 same inside a session — run it weekly (cron works) so the agent
 improves instead of repeating the same mistakes.
 Set `HUKIX_DEBUG=1` to print the effective system prompt to stderr
+the order base, project memory, skills catalogue, sub-agents catalogue,
+appended text. Set `HUKIX_DEBUG=1` to print the effective system prompt to stderr
 at startup and after `/clear`, for reproducibility. For a full trace,
 `--debug-file <path>` appends timestamped logs (provider
 requests/responses, retries, tool dispatch, compaction) to a plain-text
@@ -329,6 +331,9 @@ checked against the parsers in `hukix.py` by the selftest
 | `--no-browser` | `hukix mcp login` | `hukix mcp login remote --no-browser` |
 | `--project` | `hukix skills install/list/update/remove` | `hukix skills install https://github.com/me/my-skills --project` |
 | `--name` | `hukix skills install` | `hukix skills install https://github.com/me/my-skills --name team-skills` |
+## Getting started
+Read the [getting-started guide](docs/getting-started.md) for a walkthrough
+of building your first website with Hukix, from prompt to live preview.
 
 ## VS Code extension
 
