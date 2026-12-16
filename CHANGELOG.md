@@ -228,6 +228,21 @@
   from a version-tag `--to` when omitted), and `--output PATH` writes
   to a file. Refs are validated as plain tag, branch or SHA names
   before they reach git. 9 new selftests (895 total).
+- Import settings from other coding agents (fixes #388). `hukix import`
+  auto-detects Claude Code, Codex, Cursor, Copilot/VS Code, Gemini CLI,
+  OpenCode and Aider setups and converts them into the locations a
+  Hukix session loads: model/provider and hooks into `.hukix.json`,
+  MCP servers into `.mcp.json`, permission rules into
+  `.hukix/permissions.json`, skills, slash commands and sub-agent
+  definitions into `.hukix/skills|commands|agents/`, and instruction
+  files Hukix does not already load into `HUKIX.md`. Project sources
+  win over the same agent's user-level files, existing destination
+  entries are kept unless `--force`, and `--dry-run` only reports the
+  plan. `--user` imports user-level extensions and memory into
+  `~/.hukix/` (JSON settings are project-only in Hukix, so those are
+  reported as skipped there). A malformed destination file aborts
+  before anything is written. 8 new selftests.
+
 
 - `.gitignore` leading-slash patterns now work: `/generated/` and
   `/root-only.txt` anchor to the project root (and `!/important.log`

@@ -24,6 +24,8 @@ hukix run --detach --worktree "fix the failing tests" # same, isolated in its ow
 hukix runs list                             # list detached background runs (logs / attach / stop)
 hukix config validate                       # check every config layer without starting a session
 hukix config show                           # print the effective config with each value's source layer
+hukix config validate                       # check .hukix.json without starting a session
+hukix import                                  # import settings from another coding agent (auto-detects; --from claude picks one)
 hukix doctor                                  # run the setup checkup without starting a session (see below)
 hukix dream                                   # build the nightly repo improvement list (see below)
 hukix wiki [build|ask|status]               # generate the repo wiki: overview + one page per top-level module under .hukix/wiki/ (ask takes a question; see below)
@@ -115,6 +117,7 @@ interactive session.
 | `hukix dream` | `--cwd PATH` (default `.`), `--path PATH` (default `.`), `--limit N` (default `10`), `--output PATH` | Build the nightly repo improvement list (Dreaming Agent, issue #361): stale TODO/FIXME/HACK/XXX markers, Python modules no test file mentions, and files over 500 lines, ranked markers first (see Dream below). Prints the Markdown report; with `--output` also writes it to `PATH`. Exit 0 on success, 2 for a bad path or limit. |
 | `hukix map [path]` | `--depth N` (default 3, max 6), `--cwd PATH` (default `.`) | Print the code map (issue #393): repo structure in one view — totals (files, directories, bytes), language breakdown by extension, entry points and manifests, top-level layout with per-directory file counts, and a directory tree capped at `--depth` levels (deeper directories collapsed with a file count). Respects `.gitignore`, skips noise directories and secret-looking files, reads no file contents. Exit 0 on success, 2 for a usage error (bad path or depth). Same view as the `/map` REPL command and the `code_map` tool. |
 | `hukix health [path]` | `--cwd PATH` (default `.`), `--max-findings` `N` (default 20, at most 100) | Print the Living Code health report (issue #360) for `path` (default: the project root) without starting a session: the weak parts of the tree, strongest first, from file evidence only (see Tools below). Exit 0 on success, 2 for a usage error (a missing or non-directory path, or a bad `--max-findings`). |
+| `hukix import` | `--from` `SOURCE` (`auto` default, or `claude`, `codex`, `cursor`, `copilot`, `gemini`, `opencode`, `aider`), `--user`, `--dry-run`, `--force`, `--cwd` `PATH` (default `.`) | Import settings from another coding agent (see Importing settings below): model/provider and hooks into `.hukix.json`, MCP servers into `.mcp.json`, permission rules into `.hukix/permissions.json`, skills/commands/sub-agents into `.hukix/skills|commands|agents/`, and instruction files into `HUKIX.md`. Project files win over the same agent's user-level files; existing destination entries are kept unless `--force`. `--dry-run` reports the plan and writes nothing. Exit 0 when a supported source was found, 2 when none was found or a destination file is malformed (nothing is written then). |
 | `hukix wiki [build\|ask\|status]` | `--cwd PATH` (default `.`) | Generate the repo wiki (issue #299): index the tree, manifests, entry points and per-directory summaries, cached under `.hukix/wiki/` keyed by git HEAD, and write `.hukix/wiki/overview.md` plus `.hukix/wiki/modules/<module>.md` (one page per top-level module, with a mermaid architecture diagram from the import graph). Steering in `.hukix/wiki.json` excludes paths (`exclude` globs) and forces top-level pages (`top_level` paths). `ask <question>` answers from the index, citing real file paths (and lines for symbols); an answer with no matching source is labelled inference. `status` reports whether the cached index matches the current HEAD. Exit 0 on success, 2 for a usage error. |
 | `hukix knowledge-debt [path]` | `--threshold` N, `--limit` N, `--cwd` PATH (default `.`) | Measure knowledge debt (issue #373) without starting a session: scan the Python files under `path` (default: the project root) and report the share of public modules, classes, functions and methods that no docstring explains, overall and per file, plus the worst files and the unexplained units as `file:line`. Private names (leading underscore) are not counted, and `.gitignore` rules are respected. `--threshold` N sets the maximum acceptable percentage: exit 1 when the debt exceeds it, 0 when it is within budget (or no threshold is given). `--limit` N caps each list (default 15). Exit 2 for a usage error (bad path, invalid threshold). |
 | `hukix release-notes` | `--from REF`, `--to REF`, `--version VERSION`, `--only-prs`, `--output PATH`, `--cwd PATH` (default `.`) | Draft release notes from the merged pull requests between two refs (issue #420): read the merged first-parent history (`--from` exclusive, `--to` inclusive; defaults: the most recent tag before `--to`, and `HEAD`). Squash merges (`feat: ... (#123)`), merge commits (PR title from the commit body) and conventional-commit or bracket prefixes are grouped into Breaking changes, Features, Bug Fixes, Performance, Documentation, Refactoring, Tests, Maintenance and Other changes, each entry keeping its PR number. `--version` sets the heading (default: the `--to` ref when it looks like a version tag, else `Unreleased`); `--only-prs` keeps only entries carrying a PR number; `--output PATH` writes to a file instead of stdout. Refs must be plain tag, branch or SHA names. Exit 0 on success, 2 for a usage error (not a git repository, an unknown ref, an unwritable `--output`). The `release_notes` tool does the same thing inside a session and is read-only. |
@@ -465,6 +468,84 @@ its errors, and `hukix doctor` fails its Config check on them.
 | `pricing` | object mapping `"provider/model"` or `"provider"` to `{input, output, cached_input}` USD rates per 1M tokens | built-in price table | Override the per-model prices used for cost estimates (see Cost estimates below). Rates are non-negative numbers; `cached_input` is optional and defaults to the `input` rate. |
 | `diff_summary` | boolean | `true` | Print a plain-language diff summary after each task that changed files (see Diff summary after each task below). `false` turns it off. |
 | `workspace_roots` | array of non-empty path strings | `[]` | Additional multi-repo workspace roots the file tools may address alongside the project root (see Multi-repo workspace below). Relative paths are taken relative to the project root. Config-declared roots only take effect in a trusted folder (see Folder trust below); the `--workspace-root` flag adds roots regardless. |
+
+## Importing settings from other agents
+
+`hukix import` (issue #388) converts another terminal agent's settings
+into the Hukix locations a session actually loads. With no `--from` it
+auto-detects every supported agent found in the project or the user's
+home; `--from claude` (also `codex`, `cursor`, `copilot`, `gemini`,
+`opencode`, `aider`, plus the aliases `claude-code`, `github-copilot`,
+`vscode`, `google-gemini`) imports just that one.
+
+What is read, per source (project scope, the default):
+
+| Source | Settings read | Becomes |
+|---|---|---|
+| `claude` | `.claude/settings.json` (+ `settings.local.json`), `~/.claude/settings.json` | model/provider (a `claude-*` model implies the `anthropic` provider), `mcpServers`, `permissions`, `hooks` |
+| `codex` | `.codex/config.toml`, `~/.codex/config.toml` (`model`, `model_provider`, `[mcp_servers.<name>]`) | model/provider when the provider is one Hukix knows, MCP servers |
+| `cursor` | `.cursor/mcp.json`, `~/.cursor/mcp.json` | MCP servers |
+| `copilot` | `.vscode/mcp.json` (`servers`) | MCP servers |
+| `gemini` | `.gemini/settings.json`, `~/.gemini/settings.json` (`mcpServers`, `model`) | MCP servers, model with the `gemini` provider |
+| `opencode` | `opencode.json` / `opencode.jsonc` (`model`, `small_model`, `mcp`) | model/provider (split on `/`, `google` maps to `gemini`), MCP servers (disabled ones skipped) |
+| `aider` | `.aider.conf.yml` (`model`, `editor-model`) | model/provider split on `/`, small model |
+
+Project files take precedence over the same agent's user-level files
+(`~/.claude/`, `~/.codex/`, ...), which fill the gaps. In auto-detect
+mode the first source (in the order claude, codex, cursor, copilot,
+gemini, opencode, aider) wins a contested key, name or file; MCP
+servers from every source merge by name.
+
+Extension and instruction files import from every source that has
+them: skills (`<agent>/skills/<name>/SKILL.md` and flat `<name>.md`,
+plus the shared `.agents/skills/`), slash commands (Claude
+`.claude/commands/`, Codex `~/.codex/prompts/`, Gemini
+`.gemini/commands/*.toml` prompt strings with `{{args}}` becoming
+`$ARGUMENTS`, Copilot `.github/prompts/*.prompt.md`, OpenCode
+`.opencode/command/`), sub-agent definitions (Claude/Gemini
+`agents/*.md`, Codex `agents/*.toml`, Copilot `.github/agents/*.agent.md`,
+OpenCode `.opencode/agent/`, with each agent's tool names mapped to
+the closest Hukix tool and abstract model aliases such as `sonnet`
+dropped), and instruction files Hukix does not already load
+(`GEMINI.md`, `.cursorrules` and `.cursor/rules/*.mdc`,
+`.github/copilot-instructions.md` and `.github/instructions/*.md`,
+`CONVENTIONS.md`) concatenated or copied into `HUKIX.md`. Command
+frontmatter (Claude's `description`/`argument-hint`) is stripped,
+because Hukix command files are the template itself.
+
+Merge rules: imported `provider`/`model` land in `.hukix.json` only
+as a pair into free keys (a kept local provider is never paired with
+a foreign model), hooks fill missing events, MCP servers merge into
+`.mcp.json` by name against both `.mcp.json` and `.hukix.json`
+entries, permission rules append to `.hukix/permissions.json` without
+duplicates, and skills/commands/agents/memory are skipped when the
+destination already exists. `--force` replaces those entries (for
+MCP it also drops a shadowing `.hukix.json` entry of the same name);
+`--dry-run` prints the same plan prefixed `would import`/`skipped`
+and writes nothing. A malformed destination `.hukix.json`,
+`.mcp.json` or `permissions.json` aborts with exit 2 before anything
+is written. Claude permission patterns convert only where Hukix has
+an equivalent: `Bash(cmd:*)` becomes a `run_shell` rule with the args
+glob `cmd *`, bare tool names map (`Read` becomes `read_file`), and
+path-pattern forms are reported as skipped rather than widened.
+
+Memory files Hukix already loads are never copied: when the
+destination directory already has `HUKIX.md`, `AGENTS.md` or
+`CLAUDE.md`, the import reports the memory as skipped (it is already
+in every session). `--force` overwrites only an existing `HUKIX.md`.
+
+`--user` imports user-level sources into the user-level locations
+Hukix loads (`~/.hukix/skills/`, `~/.hukix/commands/`,
+`~/.hukix/agents/`, and `~/.hukix/HUKIX.md` from `~/.claude/CLAUDE.md`,
+`~/.gemini/GEMINI.md`, `~/.codex/AGENTS.md` or `~/.config/opencode/AGENTS.md`).
+It does not import JSON settings: Hukix reads `.hukix.json`,
+`.mcp.json` and `permissions.json` from the project only, so those
+are reported as skipped with a pointer to re-run without `--user`.
+
+Imported hooks and permission allow rules are project-supplied, so
+the normal folder-trust gate still applies to them on the next
+session (see Folder trust below); the import itself runs no imported
+command and connects to no imported MCP server.
 
 ## Environment variables
 

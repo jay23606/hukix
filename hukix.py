@@ -41,6 +41,7 @@ Usage:
   hukix --output-format json "..."         # same as --json
   hukix --output-format stream-json "..."  # one-shot; NDJSON events as they happen
   hukix skills install <git-url>   # install a skill pack (list / update / remove manage it)
+  hukix import [--from claude]     # import settings from another coding agent (auto-detects by default)
   hukix wiki [build|ask|status]   # generate the repo wiki under .hukix/wiki/ (overview + module pages)
   hukix health [path]             # Living Code health report: the weak parts of a tree, on demand
   hukix diary [list|add|weekly]   # error diary: list it, record an error, or run the weekly review
@@ -27430,6 +27431,1465 @@ def _expand_mcp_server_config(cfg):
 
 
 # --------------------------------------------------------------------------
+# Import settings from other coding agents (issue #388)
+#
+# `hukix import` brings an existing setup from another terminal agent
+# into Hukix locations, in the smallest useful form:
+#
+#   claude    Claude Code: .claude/settings.json (+ settings.local.json),
+#             CLAUDE.md, .claude/skills/, .claude/commands/, .claude/agents/
+#   codex     Codex: .codex/config.toml, AGENTS.md, .codex/skills/,
+#             .agents/skills/, ~/.codex/prompts/, .codex/agents/*.toml
+#   cursor    Cursor: .cursor/mcp.json, .cursorrules, .cursor/rules/*.mdc,
+#             .cursor/skills/
+#   copilot   GitHub Copilot / VS Code: .vscode/mcp.json,
+#             .github/copilot-instructions.md, .github/instructions/,
+#             .github/skills/, .github/prompts/, .github/agents/
+#   gemini    Gemini CLI: .gemini/settings.json, GEMINI.md,
+#             .gemini/skills/, .gemini/commands/*.toml, .gemini/agents/
+#   opencode  OpenCode: opencode.json(c), AGENTS.md, .opencode/skills/,
+#             .opencode/command/, .opencode/agent/
+#   aider     Aider: .aider.conf.yml (model), CONVENTIONS.md
+#
+# Project scope (the default) reads project files first and fills gaps
+# from the same agent's user-level files (~/.claude/, ~/.codex/, ...),
+# then writes only Hukix locations in the project: .hukix.json (model,
+# provider, hooks), .mcp.json (MCP servers, the shareable file
+# `hukix mcp add` also writes), .hukix/permissions.json,
+# .hukix/skills/, .hukix/commands/, .hukix/agents/ and HUKIX.md.
+# Existing destination entries are kept unless --force is given, and
+# --dry-run reports the plan without writing. Malformed destination
+# files abort the import before anything is written.
+#
+# User scope (--user) writes only the locations Hukix actually loads
+# user-level: ~/.hukix/skills/, ~/.hukix/commands/, ~/.hukix/agents/
+# and the user memory file. JSON settings (model, MCP servers, hooks,
+# permissions) are reported as skipped in that scope, because Hukix
+# has no user-level config file; run the import in a project instead.
+#
+# Memory files Hukix already loads (HUKIX.md / AGENTS.md / CLAUDE.md in
+# the destination directory) are never copied over: the import reports
+# them as skipped. Files Hukix does not load (GEMINI.md, .cursorrules,
+# Copilot instructions, CONVENTIONS.md, user-level CLAUDE.md/AGENTS.md
+# from another agent's home) become HUKIX.md.
+# --------------------------------------------------------------------------
+
+IMPORT_SOURCE_NAMES = ("claude", "codex", "cursor", "copilot", "gemini",
+                       "opencode", "aider")
+_IMPORT_SOURCE_ALIASES = {"claude-code": "claude", "github-copilot": "copilot",
+                          "vscode": "copilot", "google-gemini": "gemini"}
+
+# Agent tool names in other agents' agent definitions, mapped to the
+# closest Hukix tool. Names not listed are kept verbatim (the agent
+# loader records them as invalid instead of dropping the restriction).
+_IMPORT_CLAUDE_TOOL_MAP = {
+    "Read": "read_file", "Write": "write_file", "Edit": "edit_file",
+    "MultiEdit": "edit_file", "Bash": "run_shell", "Grep": "grep",
+    "Glob": "list_files", "LS": "list_files", "WebFetch": "read_url",
+    "WebSearch": "web_search", "TodoWrite": "todo_write",
+    "NotebookRead": "read_file", "NotebookEdit": "edit_file",
+    "Task": "spawn_agent",
+}
+_IMPORT_OPENCODE_TOOL_MAP = {
+    "read": "read_file", "write": "write_file", "edit": "edit_file",
+    "bash": "run_shell", "grep": "grep", "glob": "list_files",
+    "list": "list_files", "webfetch": "read_url", "websearch": "web_search",
+    "task": "spawn_agent", "todowrite": "todo_write", "lsp": "lsp",
+}
+_IMPORT_COPILOT_TOOL_GROUPS = {
+    "read": ("read_file", "list_files", "grep", "search_code", "git_info"),
+    "edit": ("edit_file", "write_file"),
+    "execute": ("run_shell",),
+    "search": ("grep", "search_code"),
+    "web": ("read_url", "web_search"),
+    "todo": ("todo_write",),
+}
+_IMPORT_ABSTRACT_MODELS = {"sonnet", "opus", "haiku", "inherit", "best",
+                           "fast", "small", "large"}
+
+
+def _normalize_import_source(value):
+    source = (value or "auto").strip().lower()
+    source = _IMPORT_SOURCE_ALIASES.get(source, source)
+    if source != "auto" and source not in IMPORT_SOURCE_NAMES:
+        raise ToolError("unknown import source %r (expected auto, %s)"
+                        % (value, ", ".join(IMPORT_SOURCE_NAMES)))
+    return source
+
+
+def _import_read_text(path):
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def _import_read_json(path, notes, label):
+    """Parsed JSON object at path, or None (with a note) when missing
+    semantics are not the caller's concern: a malformed file is a
+    note, never a crash, so one bad source file cannot block the rest."""
+    text = _import_read_text(path)
+    if text is None:
+        return None
+    try:
+        data = json.loads(text)
+    except ValueError as e:
+        notes.append("%s: skipped %s (not valid JSON: %s)" % (label, path, e))
+        return None
+    if not isinstance(data, dict):
+        notes.append("%s: skipped %s (top level is not a JSON object)"
+                     % (label, path))
+        return None
+    return data
+
+
+def _import_parse_jsonc(text):
+    """JSON with // and /* */ comments and trailing commas (OpenCode
+    writes opencode.jsonc); plain JSON parses on the first try."""
+    try:
+        return json.loads(text)
+    except ValueError:
+        pass
+    out = []
+    i = 0
+    in_string = False
+    while i < len(text):
+        ch = text[i]
+        if in_string:
+            out.append(ch)
+            if ch == "\\" and i + 1 < len(text):
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+        elif text.startswith("//", i):
+            while i < len(text) and text[i] != "\n":
+                i += 1
+        elif text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            i = len(text) if end == -1 else end + 2
+        else:
+            out.append(ch)
+            i += 1
+    cleaned = re.sub(r",(\s*[}\]])", r"\1", "".join(out))
+    return json.loads(cleaned)
+
+
+def _toml_logical_lines(text):
+    """Split TOML text into logical lines: a newline ends a line only
+    outside a string and at bracket depth zero, so multi-line arrays
+    and triple-quoted strings stay in one piece."""
+    lines = []
+    buf = []
+    state = None
+    depth = 0
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if state in ('"""', "'''"):
+            if text.startswith(state, i):
+                buf.append(state)
+                i += 3
+                state = None
+            else:
+                buf.append(ch)
+                i += 1
+            continue
+        if state == '"':
+            buf.append(ch)
+            if ch == "\\" and i + 1 < len(text):
+                buf.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                state = None
+            i += 1
+            continue
+        if state == "'":
+            buf.append(ch)
+            if ch == "'":
+                state = None
+            i += 1
+            continue
+        if text.startswith('"""', i) or text.startswith("'''", i):
+            state = text[i:i + 3]
+            buf.append(state)
+            i += 3
+            continue
+        if ch in ('"', "'"):
+            state = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "#":
+            while i < len(text) and text[i] != "\n":
+                i += 1
+            continue
+        if ch in "[{":
+            depth += 1
+        elif ch in "]}":
+            depth = max(0, depth - 1)
+        if ch == "\n":
+            if depth == 0:
+                lines.append("".join(buf))
+                buf = []
+            else:
+                buf.append(ch)
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    if buf:
+        lines.append("".join(buf))
+    return lines
+
+
+def _toml_split_top(text, separator=","):
+    """Split on a separator outside strings and nested brackets."""
+    parts = []
+    buf = []
+    state = None
+    depth = 0
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if state in ('"""', "'''"):
+            if text.startswith(state, i):
+                buf.append(state)
+                i += 3
+                state = None
+            else:
+                buf.append(ch)
+                i += 1
+            continue
+        if state == '"':
+            buf.append(ch)
+            if ch == "\\" and i + 1 < len(text):
+                buf.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                state = None
+            i += 1
+            continue
+        if state == "'":
+            buf.append(ch)
+            if ch == "'":
+                state = None
+            i += 1
+            continue
+        if text.startswith('"""', i) or text.startswith("'''", i):
+            state = text[i:i + 3]
+            buf.append(state)
+            i += 3
+            continue
+        if ch in ('"', "'"):
+            state = ch
+        elif ch in "[{":
+            depth += 1
+        elif ch in "]}":
+            depth -= 1
+        elif ch == separator and depth == 0:
+            parts.append("".join(buf))
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    parts.append("".join(buf))
+    return parts
+
+
+def _toml_unquote(text):
+    text = text.strip()
+    for quote in ('"""', "'''"):
+        if text.startswith(quote) and quote in text[len(quote):]:
+            return text[len(quote):text.rindex(quote)].lstrip("\n")
+    if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+        try:
+            return json.loads(text)
+        except ValueError:
+            return (text[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+                    .replace("\\n", "\n").replace("\\t", "\t"))
+    if len(text) >= 2 and text[0] == "'" and text[-1] == "'":
+        return text[1:-1]
+    return text
+
+
+def _toml_value(text):
+    """One TOML value from the subset import needs: strings, booleans,
+    numbers, string arrays and inline string tables."""
+    text = text.strip()
+    if text.startswith('"""') or text.startswith("'''"):
+        return _toml_unquote(text)
+    if text[:1] in ('"', "'"):
+        return _toml_unquote(text)
+    if text == "true":
+        return True
+    if text == "false":
+        return False
+    if text.startswith("[") and text.endswith("]"):
+        inner = text[1:-1].strip()
+        if not inner:
+            return []
+        return [_toml_value(part) for part in _toml_split_top(inner)
+                if part.strip()]
+    if text.startswith("{") and text.endswith("}"):
+        inner = text[1:-1].strip()
+        table = {}
+        if inner:
+            for part in _toml_split_top(inner):
+                key, sep, value = part.partition("=")
+                if sep:
+                    table[_toml_unquote(key)] = _toml_value(value)
+        return table
+    try:
+        return int(text)
+    except ValueError:
+        pass
+    try:
+        return float(text)
+    except ValueError:
+        return text
+
+
+def _toml_key_parts(text):
+    parts = []
+    for part in _toml_split_top(text, "."):
+        part = part.strip()
+        if part:
+            parts.append(_toml_unquote(part) if part[:1] in ('"', "'") else part)
+    return parts
+
+
+def _parse_toml_subset(text):
+    """Parse the TOML subset other agents' config files use for the
+    keys import reads (top-level scalars, [mcp_servers.<name>] tables,
+    prompt strings). Python 3.10 has no tomllib and Hukix is
+    zero-dependency, so this deliberately small parser covers string,
+    boolean, number, array and inline-table values; anything else is
+    kept as a raw string instead of failing the import."""
+    result = {}
+    current = result
+    for raw in _toml_logical_lines(text or ""):
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("[") and "=" not in line:
+            header = line.strip("[]").strip()
+            current = result
+            if line.startswith("[["):
+                current = {}  # array-of-tables: not read by import
+                continue
+            for part in _toml_key_parts(header):
+                nxt = current.get(part)
+                if not isinstance(nxt, dict):
+                    nxt = {}
+                    current[part] = nxt
+                current = nxt
+            continue
+        key, sep, value = line.partition("=")
+        if not sep:
+            continue
+        parts = _toml_key_parts(key)
+        if not parts:
+            continue
+        target = current
+        for part in parts[:-1]:
+            nxt = target.get(part)
+            if not isinstance(nxt, dict):
+                nxt = {}
+                target[part] = nxt
+            target = nxt
+        target[parts[-1]] = _toml_value(value)
+    return result
+
+
+def _import_empty():
+    return {"found": False, "config": {}, "mcp_servers": {}, "hooks": {},
+            "permissions": [], "memory": [], "skills": [], "commands": [],
+            "agents": [], "notes": []}
+
+
+def _import_model_keys(value, default_provider=None, aliases=None):
+    """Config keys for a foreign model string: "anthropic/claude-..."
+    splits into provider + model when the provider is one Hukix knows
+    (aliases first, e.g. OpenCode's google -> gemini); a bare name
+    keeps the default provider (Claude's claude-* models are Anthropic)."""
+    if not isinstance(value, str) or not value.strip():
+        return {}
+    value = value.strip()
+    aliases = aliases or {}
+    if "/" in value:
+        provider, model = value.split("/", 1)
+        provider = aliases.get(provider.strip().lower(),
+                               provider.strip().lower())
+        if provider in CONFIG_PROVIDERS and model.strip():
+            return {"provider": provider, "model": model.strip()}
+    keys = {"model": value}
+    if default_provider:
+        keys = {"provider": default_provider, "model": value}
+    return keys
+
+
+def _import_env_dict(raw):
+    if not isinstance(raw, dict):
+        return None
+    env = {}
+    for key, value in raw.items():
+        if isinstance(value, str):
+            env[str(key)] = value
+        elif isinstance(value, (int, float)) and not isinstance(value, bool):
+            env[str(key)] = str(value)
+        else:
+            return None
+    return env
+
+
+def _import_mcp_entry(entry, style="common"):
+    """One foreign MCP server entry -> a Hukix entry, or None when the
+    shape cannot be represented (no command and no URL, a websocket
+    transport, a non-string mapping). Common shapes cover Claude,
+    Cursor, Gemini and Codex (command string + args), VS Code
+    (command string, type http/sse) and OpenCode (type local/remote,
+    command list, environment)."""
+    if not isinstance(entry, dict):
+        return None
+    if style == "opencode" and entry.get("enabled") is False:
+        return None
+    url = entry.get("url")
+    if isinstance(url, str) and url.strip():
+        kind = str(entry.get("transport") or entry.get("type") or "").lower()
+        if kind in ("websocket", "ws", "stdio", "local"):
+            return None
+        out = {"url": url.strip()}
+        if kind == "sse":
+            out["transport"] = "sse"
+        headers = _import_env_dict(entry.get("headers"))
+        if entry.get("headers") and headers is None:
+            return None
+        if headers:
+            out["headers"] = headers
+        return out
+    command = entry.get("command")
+    args = entry.get("args") or []
+    if isinstance(command, str) and command.strip():
+        if not isinstance(args, list) or any(
+                not isinstance(arg, str) for arg in args):
+            return None
+        argv = [command.strip()] + list(args)
+    elif isinstance(command, list) and command and all(
+            isinstance(item, str) and item.strip() for item in command):
+        argv = list(command)
+    else:
+        return None
+    out = {"command": argv}
+    env = _import_env_dict(entry.get("env") or entry.get("environment"))
+    if (entry.get("env") or entry.get("environment")) and env is None:
+        return None
+    if env:
+        out["env"] = env
+    timeout = entry.get("timeout")
+    if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) \
+            and timeout > 0:
+        out["timeout"] = timeout
+    return out
+
+
+def _import_mcp_servers(raw, style, notes, label):
+    servers = {}
+    if not isinstance(raw, dict):
+        if raw:
+            notes.append("%s: skipped MCP servers (expected an object)" % label)
+        return servers
+    for name, entry in raw.items():
+        if style == "opencode" and isinstance(entry, dict) \
+                and entry.get("enabled") is False:
+            notes.append("%s: skipped MCP server %r (disabled there)" % (label, name))
+            continue
+        converted = _import_mcp_entry(entry, style)
+        if converted is None:
+            notes.append("%s: skipped MCP server %r (shape Hukix cannot use)"
+                         % (label, name))
+            continue
+        _warnings, errors = _validate_mcp_server_entries({name: converted}, label)
+        if errors:
+            notes.append("%s: skipped MCP server %r (%s)"
+                         % (label, name, errors[0]))
+            continue
+        servers[str(name)] = converted
+    return servers
+
+
+def _import_memory_file(paths, contrib, label):
+    for path in paths:
+        text = _import_read_text(path)
+        if text is not None and text.strip():
+            contrib["found"] = True
+            contrib["memory"].append((label, path, text))
+            return
+
+
+def _import_collect_dirs(paths):
+    return [Path(p) for p in paths if Path(p).is_dir()]
+
+
+def _import_skills_from(dirs):
+    items = []
+    for directory in _import_collect_dirs(dirs):
+        for sub in sorted(directory.iterdir(), key=lambda p: p.name):
+            if sub.is_dir() and (sub / "SKILL.md").is_file():
+                items.append((sub.name, sub))
+            elif sub.is_file() and sub.suffix == ".md":
+                items.append((sub.stem, sub))
+    return items
+
+
+def _import_command_text(path):
+    """A command file's template with any --- frontmatter stripped:
+    Hukix command files are the template itself, so Claude's
+    description/argument-hint block would otherwise be sent to the
+    model as prompt text."""
+    text = _import_read_text(path)
+    if text is None:
+        return None
+    _meta, body = _parse_skill(text)
+    return body if text.startswith("---") else text
+
+
+def _import_build_agent_text(meta, body, tool_map=None, preserve=False):
+    """Render a Hukix sub-agent definition from parsed foreign
+    frontmatter: tool names mapped, abstract model aliases (sonnet,
+    opus, inherit) dropped rather than handed to a provider."""
+    tool_map = tool_map or {}
+    lines = []
+    for key in ("name", "description"):
+        value = meta.get(key)
+        if isinstance(value, str) and value.strip() and "\n" not in value:
+            lines.append("%s: %s" % (key, value.strip()))
+
+    def _names(raw):
+        if isinstance(raw, list):
+            names = [str(item) for item in raw]
+        elif isinstance(raw, str):
+            names = [t for t in re.split(r"[\s,]+", raw.strip()
+                                         .strip("[]")) if t]
+        else:
+            names = []
+        mapped = []
+        for name in names:
+            mapped_name = tool_map.get(name, name)
+            if mapped_name not in mapped:
+                mapped.append(mapped_name)
+        return mapped
+
+    tools = _names(meta.get("tools") or meta.get("allowed_tools"))
+    if tools:
+        lines.append("tools: %s" % ", ".join(tools))
+    disallowed = _names(meta.get("disallowed_tools"))
+    if disallowed:
+        lines.append("disallowed_tools: %s" % ", ".join(disallowed))
+    model = meta.get("model")
+    if isinstance(model, str) and model.strip() \
+            and model.strip().lower() not in _IMPORT_ABSTRACT_MODELS:
+        lines.append("model: %s" % model.strip())
+    if preserve:
+        handled = {"name", "description", "tools", "allowed_tools",
+                   "disallowed_tools", "model"}
+        for key in sorted(set(meta) - handled):
+            value = meta[key]
+            if isinstance(value, str) and value.strip() and "\n" not in value:
+                lines.append("%s: %s" % (key, value.strip()))
+    if not lines:
+        return body
+    return "---\n%s\n---\n\n%s" % ("\n".join(lines), body.lstrip("\n"))
+
+
+def _import_agents_from(dirs, tool_map, notes, label, transform=None):
+    items = []
+    for directory in _import_collect_dirs(dirs):
+        for path in sorted(directory.glob("*.md")):
+            text = _import_read_text(path)
+            if text is None or not text.strip():
+                continue
+            if transform:
+                rendered = transform(text, path)
+            else:
+                meta, body = _parse_skill(text)
+                meta.setdefault("name", path.stem)
+                rendered = _import_build_agent_text(meta, body, tool_map,
+                                                    preserve=True)
+            items.append((path.stem, rendered))
+    return items
+
+
+def _import_claude_hooks(raw, notes, label):
+    hooks = {}
+    dropped = []
+    if not isinstance(raw, dict):
+        return hooks
+    for event, groups in raw.items():
+        if event not in HOOK_EVENTS:
+            dropped.append(event)
+            continue
+        commands = []
+        if isinstance(groups, str) and groups.strip():
+            commands = [groups.strip()]
+        elif isinstance(groups, list):
+            for group in groups:
+                if not isinstance(group, dict):
+                    continue
+                for hook in group.get("hooks") or []:
+                    if isinstance(hook, dict) \
+                            and hook.get("type", "command") == "command" \
+                            and isinstance(hook.get("command"), str) \
+                            and hook["command"].strip():
+                        commands.append(hook["command"].strip())
+        if commands:
+            hooks[event] = commands[0]
+            if len(commands) > 1:
+                notes.append("%s: hook %s kept its first command (%d more "
+                             "dropped; Hukix runs one command per event)"
+                             % (label, event, len(commands) - 1))
+    if dropped:
+        notes.append("%s: dropped hook event(s) Hukix does not have: %s"
+                     % (label, ", ".join(sorted(dropped))))
+    return hooks
+
+
+def _import_claude_permissions(raw, notes, label):
+    rules = []
+    skipped = 0
+    if not isinstance(raw, dict):
+        return rules
+    for action in ("allow", "deny"):
+        entries = raw.get(action)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, str) or not entry.strip():
+                skipped += 1
+                continue
+            match = re.match(r"^([A-Za-z0-9_]+)(?:\((.*)\))?$",
+                             entry.strip(), re.S)
+            if not match:
+                skipped += 1
+                continue
+            foreign, pattern = match.group(1), match.group(2)
+            tool = _IMPORT_CLAUDE_TOOL_MAP.get(foreign)
+            if tool is None:
+                skipped += 1
+                continue
+            rule = {"tool": tool, "action": action}
+            if pattern is not None and foreign == "Bash":
+                pattern = pattern.strip()
+                if pattern.endswith(":*"):
+                    pattern = pattern[:-2] + " *"
+                if pattern:
+                    rule["args"] = pattern
+            elif pattern is not None:
+                # A Claude path glob (Read(src/**)) is not a Hukix
+                # args glob; widening it to every path would change
+                # what was allowed, so only the bare tool carries over.
+                skipped += 1
+            rules.append(rule)
+    if skipped:
+        notes.append("%s: skipped %d permission entr%s with no Hukix "
+                     "equivalent (unknown tool or path-pattern form)"
+                     % (label, skipped, "y" if skipped == 1 else "ies"))
+    return rules
+
+
+def _import_from_claude(root, home_path, scope):
+    contrib = _import_empty()
+    notes = contrib["notes"]
+    label = "claude"
+    if scope == "user":
+        settings_paths = [home_path / ".claude" / "settings.json",
+                          home_path / ".claude" / "settings.local.json"]
+        skills_dirs = [home_path / ".claude" / "skills"]
+        command_dirs = [home_path / ".claude" / "commands"]
+        agent_dirs = [home_path / ".claude" / "agents"]
+        memory_paths = [home_path / ".claude" / "CLAUDE.md"]
+    else:
+        settings_paths = [home_path / ".claude" / "settings.json",
+                          root / ".claude" / "settings.json",
+                          root / ".claude" / "settings.local.json"]
+        skills_dirs = [root / ".claude" / "skills",
+                       home_path / ".claude" / "skills"]
+        command_dirs = [root / ".claude" / "commands",
+                        home_path / ".claude" / "commands"]
+        agent_dirs = [root / ".claude" / "agents",
+                      home_path / ".claude" / "agents"]
+        memory_paths = [root / "CLAUDE.md", home_path / ".claude" / "CLAUDE.md"]
+    merged = {}
+    for path in settings_paths:
+        data = _import_read_json(path, notes, label)
+        if data is None:
+            continue
+        contrib["found"] = True
+        for key in ("model", "env", "permissions", "hooks"):
+            if key in data:
+                merged[key] = data[key]
+        servers = _import_mcp_servers(data.get("mcpServers"), "common",
+                                      notes, label)
+        contrib["mcp_servers"].update(servers)
+    if isinstance(merged.get("model"), str):
+        contrib["config"].update(_import_model_keys(
+            merged["model"], default_provider="anthropic"))
+    env = merged.get("env") if isinstance(merged.get("env"), dict) else {}
+    if "model" not in contrib["config"] \
+            and isinstance(env.get("ANTHROPIC_MODEL"), str):
+        contrib["config"].update(_import_model_keys(
+            env["ANTHROPIC_MODEL"], default_provider="anthropic"))
+    if isinstance(env.get("ANTHROPIC_SMALL_FAST_MODEL"), str):
+        contrib["config"].setdefault("small_model",
+                                     env["ANTHROPIC_SMALL_FAST_MODEL"].strip())
+    contrib["hooks"].update(_import_claude_hooks(merged.get("hooks"),
+                                                  notes, label))
+    contrib["permissions"].extend(_import_claude_permissions(
+        merged.get("permissions"), notes, label))
+    _import_memory_file(memory_paths, contrib, label)
+    contrib["skills"].extend(_import_skills_from(skills_dirs))
+    for directory in _import_collect_dirs(command_dirs):
+        for path in sorted(directory.glob("*.md")):
+            text = _import_command_text(path)
+            if text is not None and text.strip():
+                contrib["found"] = True
+                contrib["commands"].append((path.stem, text))
+    agents = _import_agents_from(agent_dirs, _IMPORT_CLAUDE_TOOL_MAP,
+                                 notes, label)
+    if agents:
+        contrib["found"] = True
+        contrib["agents"].extend(agents)
+    if contrib["skills"]:
+        contrib["found"] = True
+    return contrib
+
+
+def _import_from_codex(root, home_path, scope):
+    contrib = _import_empty()
+    notes = contrib["notes"]
+    label = "codex"
+    if scope == "user":
+        config_paths = [home_path / ".codex" / "config.toml"]
+        skills_dirs = [home_path / ".codex" / "skills",
+                       home_path / ".agents" / "skills"]
+        prompt_dirs = [home_path / ".codex" / "prompts"]
+        agent_dirs = [home_path / ".codex" / "agents"]
+        memory_paths = [home_path / ".codex" / "AGENTS.md",
+                        home_path / ".agents" / "AGENTS.md"]
+    else:
+        config_paths = [home_path / ".codex" / "config.toml",
+                        root / ".codex" / "config.toml"]
+        skills_dirs = [root / ".codex" / "skills",
+                       root / ".agents" / "skills",
+                       home_path / ".codex" / "skills",
+                       home_path / ".agents" / "skills"]
+        prompt_dirs = [root / ".codex" / "prompts",
+                       home_path / ".codex" / "prompts"]
+        agent_dirs = [root / ".codex" / "agents",
+                      home_path / ".codex" / "agents"]
+        memory_paths = [root / "AGENTS.md"]
+    parsed = {}
+    for path in config_paths:
+        text = _import_read_text(path)
+        if text is None:
+            continue
+        contrib["found"] = True
+        data = _parse_toml_subset(text)
+        for key in ("model", "model_provider"):
+            if key in data:
+                parsed[key] = data[key]
+        raw_servers = data.get("mcp_servers")
+        if isinstance(raw_servers, dict):
+            contrib["mcp_servers"].update(_import_mcp_servers(
+                raw_servers, "common", notes, label))
+    provider = parsed.get("model_provider")
+    if isinstance(parsed.get("model"), str):
+        default = provider.lower() if isinstance(provider, str) \
+            and provider.lower() in CONFIG_PROVIDERS else None
+        contrib["config"].update(_import_model_keys(parsed["model"],
+                                                    default_provider=default))
+        if isinstance(provider, str) and provider \
+                and default is None and "/" not in parsed["model"]:
+            notes.append("codex: model_provider %r is not a Hukix provider; "
+                         "kept the model name only" % provider)
+    _import_memory_file(memory_paths, contrib, label)
+    contrib["skills"].extend(_import_skills_from(skills_dirs))
+    for directory in _import_collect_dirs(prompt_dirs):
+        for path in sorted(directory.glob("*.md")):
+            text = _import_command_text(path)
+            if text is not None and text.strip():
+                contrib["found"] = True
+                contrib["commands"].append((path.stem, text))
+
+    def _codex_agent(text, path):
+        data = _parse_toml_subset(text)
+        body = data.get("developer_instructions") or data.get("instructions") \
+            or data.get("prompt") or ""
+        if not isinstance(body, str) or not body.strip():
+            return None
+        meta = {"name": data.get("name") if isinstance(data.get("name"), str)
+                else path.stem,
+                "description": data.get("description")
+                if isinstance(data.get("description"), str) else ""}
+        if str(data.get("sandbox_mode") or "").lower() in (
+                "read-only", "read_only"):
+            meta["tools"] = sorted(READ_ONLY_TOOLS)
+        return _import_build_agent_text(meta, body)
+
+    for directory in _import_collect_dirs(agent_dirs):
+        for path in sorted(directory.glob("*.toml")):
+            rendered = _codex_agent(_import_read_text(path) or "", path)
+            if rendered:
+                contrib["found"] = True
+                contrib["agents"].append((path.stem, rendered))
+    if contrib["skills"]:
+        contrib["found"] = True
+    return contrib
+
+
+def _import_from_cursor(root, home_path, scope):
+    contrib = _import_empty()
+    notes = contrib["notes"]
+    label = "cursor"
+    if scope == "user":
+        mcp_paths = [home_path / ".cursor" / "mcp.json"]
+        skills_dirs = [home_path / ".cursor" / "skills"]
+        rules_dirs = [home_path / ".cursor" / "rules"]
+        memory_paths = []
+    else:
+        mcp_paths = [home_path / ".cursor" / "mcp.json",
+                     root / ".cursor" / "mcp.json"]
+        skills_dirs = [root / ".cursor" / "skills",
+                       home_path / ".cursor" / "skills"]
+        rules_dirs = [root / ".cursor" / "rules", home_path / ".cursor" / "rules"]
+        memory_paths = [root / ".cursorrules"]
+    for path in mcp_paths:
+        data = _import_read_json(path, notes, label)
+        if data is None:
+            continue
+        contrib["found"] = True
+        contrib["mcp_servers"].update(_import_mcp_servers(
+            data.get("mcpServers"), "common", notes, label))
+    parts = []
+    for path in memory_paths:
+        text = _import_read_text(path)
+        if text is not None and text.strip():
+            parts.append((".cursorrules", text))
+    for directory in _import_collect_dirs(rules_dirs):
+        for path in sorted(directory.glob("*.mdc")) + sorted(directory.glob("*.md")):
+            text = _import_read_text(path)
+            if text is None or not text.strip():
+                continue
+            _meta, body = _parse_skill(text)
+            if body.strip():
+                parts.append((str(Path(".cursor") / "rules" / path.name), body))
+    if parts:
+        contrib["found"] = True
+        if len(parts) == 1:
+            contrib["memory"].append((label, parts[0][0], parts[0][1]))
+        else:
+            joined = "\n\n".join("--- %s ---\n%s" % (name, body.strip())
+                                 for name, body in parts)
+            contrib["memory"].append((label, ".cursor/rules", joined))
+    contrib["skills"].extend(_import_skills_from(skills_dirs))
+    if contrib["skills"]:
+        contrib["found"] = True
+    return contrib
+
+
+def _import_copilot_agent(text, path):
+    meta, body = _parse_skill(text)
+    meta = dict(meta)
+    meta.setdefault("name", path.stem)
+    block_match = re.search(r"^tools:\s*\n((?:[ \t]+-[ \t]+.+\n?)+)",
+                            text, re.MULTILINE)
+    names = []
+    if block_match:
+        names = [line.strip().lstrip("- ").strip()
+                 for line in block_match.group(1).splitlines() if line.strip()]
+    elif isinstance(meta.get("tools"), str):
+        names = [t.strip() for t in meta["tools"].strip("[]").split(",")
+                 if t.strip()]
+    expanded = []
+    for name in names:
+        for tool in _IMPORT_COPILOT_TOOL_GROUPS.get(name.lower(), (name,)):
+            if tool not in expanded:
+                expanded.append(tool)
+    meta["tools"] = expanded
+    meta.pop("allowed_tools", None)
+    return _import_build_agent_text(meta, body)
+
+
+def _import_from_copilot(root, home_path, scope):
+    contrib = _import_empty()
+    notes = contrib["notes"]
+    label = "copilot"
+    if scope == "user":
+        mcp_paths = [home_path / ".config" / "Code" / "User" / "mcp.json"]
+        skills_dirs = [home_path / ".copilot" / "skills",
+                       home_path / ".agents" / "skills"]
+        prompt_dirs = []
+        agent_dirs = [home_path / ".copilot" / "agents"]
+        memory_paths = [home_path / ".copilot" / "AGENTS.md"]
+        instruction_dirs = []
+    else:
+        mcp_paths = [root / ".vscode" / "mcp.json",
+                     home_path / ".config" / "Code" / "User" / "mcp.json"]
+        skills_dirs = [root / ".github" / "skills", root / ".agents" / "skills",
+                       home_path / ".copilot" / "skills",
+                       home_path / ".agents" / "skills"]
+        prompt_dirs = [root / ".github" / "prompts"]
+        agent_dirs = [root / ".github" / "agents",
+                      home_path / ".copilot" / "agents"]
+        memory_paths = [root / ".github" / "copilot-instructions.md"]
+        instruction_dirs = [root / ".github" / "instructions"]
+    for path in mcp_paths:
+        data = _import_read_json(path, notes, label)
+        if data is None:
+            continue
+        contrib["found"] = True
+        contrib["mcp_servers"].update(_import_mcp_servers(
+            data.get("servers"), "common", notes, label))
+    parts = []
+    for path in memory_paths:
+        text = _import_read_text(path)
+        if text is not None and text.strip():
+            parts.append((str(path), text))
+    for directory in _import_collect_dirs(instruction_dirs):
+        for path in sorted(directory.glob("*.instructions.md")):
+            text = _import_read_text(path)
+            if text is None or not text.strip():
+                continue
+            _meta, body = _parse_skill(text)
+            if body.strip():
+                parts.append((path.name, body))
+    if parts:
+        contrib["found"] = True
+        joined = "\n\n".join("--- %s ---\n%s" % (name, body.strip())
+                             for name, body in parts) if len(parts) > 1 else parts[0][1]
+        contrib["memory"].append((label, parts[0][0], joined))
+    contrib["skills"].extend(_import_skills_from(skills_dirs))
+    for directory in _import_collect_dirs(prompt_dirs):
+        for path in sorted(directory.glob("*.prompt.md")):
+            text = _import_command_text(path)
+            if text is not None and text.strip():
+                contrib["found"] = True
+                contrib["commands"].append(
+                    (path.name[: -len(".prompt.md")], text))
+    agents = _import_agents_from(agent_dirs, {}, notes, label,
+                                 transform=_import_copilot_agent)
+    if agents:
+        contrib["found"] = True
+        contrib["agents"].extend(agents)
+    if contrib["skills"]:
+        contrib["found"] = True
+    return contrib
+
+
+def _import_from_gemini(root, home_path, scope):
+    contrib = _import_empty()
+    notes = contrib["notes"]
+    label = "gemini"
+    if scope == "user":
+        settings_paths = [home_path / ".gemini" / "settings.json"]
+        skills_dirs = [home_path / ".gemini" / "skills"]
+        command_dirs = [home_path / ".gemini" / "commands"]
+        agent_dirs = [home_path / ".gemini" / "agents"]
+        memory_paths = [home_path / ".gemini" / "GEMINI.md"]
+    else:
+        settings_paths = [home_path / ".gemini" / "settings.json",
+                          root / ".gemini" / "settings.json"]
+        skills_dirs = [root / ".gemini" / "skills",
+                       home_path / ".gemini" / "skills"]
+        command_dirs = [root / ".gemini" / "commands",
+                        home_path / ".gemini" / "commands"]
+        agent_dirs = [root / ".gemini" / "agents",
+                      home_path / ".gemini" / "agents"]
+        memory_paths = [root / "GEMINI.md", home_path / ".gemini" / "GEMINI.md"]
+    for path in settings_paths:
+        data = _import_read_json(path, notes, label)
+        if data is None:
+            continue
+        contrib["found"] = True
+        contrib["mcp_servers"].update(_import_mcp_servers(
+            data.get("mcpServers"), "common", notes, label))
+        model = data.get("model")
+        if isinstance(model, dict):
+            model = model.get("name") or model.get("model")
+        if isinstance(model, str) and "model" not in contrib["config"]:
+            contrib["config"].update(_import_model_keys(
+                model, default_provider="gemini"))
+    _import_memory_file(memory_paths, contrib, label)
+    contrib["skills"].extend(_import_skills_from(skills_dirs))
+    for directory in _import_collect_dirs(command_dirs):
+        for path in sorted(directory.glob("*.toml")):
+            text = _import_read_text(path)
+            if text is None:
+                continue
+            prompt = _parse_toml_subset(text).get("prompt")
+            if isinstance(prompt, str) and prompt.strip():
+                contrib["found"] = True
+                contrib["commands"].append(
+                    (path.stem, prompt.replace("{{args}}", "$ARGUMENTS")))
+            else:
+                notes.append("%s: skipped command %s (no prompt string)"
+                             % (label, path))
+    agents = _import_agents_from(agent_dirs, _IMPORT_CLAUDE_TOOL_MAP,
+                                 notes, label)
+    if agents:
+        contrib["found"] = True
+        contrib["agents"].extend(agents)
+    if contrib["skills"]:
+        contrib["found"] = True
+    return contrib
+
+
+def _import_opencode_agent(text, path):
+    meta, body = _parse_skill(text)
+    meta = dict(meta)
+    meta.setdefault("name", path.stem)
+    allowed, denied = [], []
+    in_tools = False
+    for line in text.splitlines():
+        if line.startswith("tools:") and not line[6:].strip():
+            in_tools = True
+            continue
+        if in_tools:
+            match = re.match(r"^([ \t]+)([A-Za-z0-9_-]+):\s*(\S+)\s*$", line)
+            if match:
+                name, verdict = match.group(2), match.group(3).lower()
+                if verdict == "true":
+                    allowed.append(name)
+                elif verdict == "false":
+                    denied.append(name)
+                continue
+            if line.strip():
+                in_tools = False
+    meta["tools"] = allowed
+    if denied:
+        meta["disallowed_tools"] = denied
+    return _import_build_agent_text(meta, body, _IMPORT_OPENCODE_TOOL_MAP)
+
+
+def _import_from_opencode(root, home_path, scope):
+    contrib = _import_empty()
+    notes = contrib["notes"]
+    label = "opencode"
+    user_config = home_path / ".config" / "opencode"
+    if scope == "user":
+        config_paths = [user_config / "opencode.json",
+                        user_config / "opencode.jsonc"]
+        skills_dirs = [user_config / "skills", home_path / ".agents" / "skills"]
+        command_dirs = [user_config / "command"]
+        agent_dirs = [user_config / "agent"]
+        memory_paths = [user_config / "AGENTS.md",
+                        home_path / ".config" / "opencode" / "AGENTS.md"]
+    else:
+        config_paths = [user_config / "opencode.json",
+                        user_config / "opencode.jsonc",
+                        root / "opencode.json", root / "opencode.jsonc"]
+        skills_dirs = [root / ".opencode" / "skills",
+                       root / ".agents" / "skills",
+                       user_config / "skills", home_path / ".agents" / "skills"]
+        command_dirs = [root / ".opencode" / "command",
+                        user_config / "command"]
+        agent_dirs = [root / ".opencode" / "agent", user_config / "agent"]
+        memory_paths = [root / "AGENTS.md", user_config / "AGENTS.md"]
+    aliases = {"google": "gemini"}
+    for path in config_paths:
+        text = _import_read_text(path)
+        if text is None:
+            continue
+        try:
+            data = _import_parse_jsonc(text)
+        except ValueError as e:
+            notes.append("%s: skipped %s (not valid JSON: %s)" % (label, path, e))
+            continue
+        if not isinstance(data, dict):
+            notes.append("%s: skipped %s (top level is not a JSON object)"
+                         % (label, path))
+            continue
+        contrib["found"] = True
+        for key, target in (("model", "model"), ("small_model", "small_model")):
+            if isinstance(data.get(key), str):
+                keys = _import_model_keys(data[key], aliases=aliases)
+                for imported_key, value in keys.items():
+                    contrib["config"].setdefault(
+                        target if imported_key == "model" else imported_key,
+                        value)
+        contrib["mcp_servers"].update(_import_mcp_servers(
+            data.get("mcp"), "opencode", notes, label))
+    _import_memory_file(memory_paths, contrib, label)
+    contrib["skills"].extend(_import_skills_from(skills_dirs))
+    for directory in _import_collect_dirs(command_dirs):
+        for path in sorted(directory.glob("*.md")):
+            text = _import_command_text(path)
+            if text is not None and text.strip():
+                contrib["found"] = True
+                contrib["commands"].append((path.stem, text))
+    agents = _import_agents_from(agent_dirs, {}, notes, label,
+                                 transform=_import_opencode_agent)
+    if agents:
+        contrib["found"] = True
+        contrib["agents"].extend(agents)
+    if contrib["skills"]:
+        contrib["found"] = True
+    return contrib
+
+
+def _import_from_aider(root, home_path, scope):
+    contrib = _import_empty()
+    notes = contrib["notes"]
+    label = "aider"
+
+    def _simple_yaml(path):
+        text = _import_read_text(path)
+        if text is None:
+            return None
+        values = {}
+        for line in text.splitlines():
+            match = re.match(r"^([A-Za-z0-9_-]+):\s*(.*?)\s*$", line)
+            if not match or line[:1] in (" ", "\t", "-"):
+                continue
+            value = match.group(2)
+            if " #" in value:
+                value = value.split(" #", 1)[0].strip()
+            values[match.group(1)] = value.strip("'\"")
+        return values
+
+    if scope == "user":
+        config_paths = [home_path / ".aider.conf.yml"]
+        memory_paths = [home_path / "CONVENTIONS.md"]
+    else:
+        config_paths = [home_path / ".aider.conf.yml",
+                        root / ".aider.conf.yml", root / ".aider.conf.yaml"]
+        memory_paths = [root / "CONVENTIONS.md"]
+    for path in config_paths:
+        values = _simple_yaml(path)
+        if values is None:
+            continue
+        contrib["found"] = True
+        if values.get("model"):
+            contrib["config"].update(_import_model_keys(values["model"]))
+        if values.get("editor-model") \
+                and "small_model" not in contrib["config"]:
+            keys = _import_model_keys(values["editor-model"])
+            if keys.get("model"):
+                contrib["config"]["small_model"] = keys["model"]
+    _import_memory_file(memory_paths, contrib, label)
+    return contrib
+
+
+_IMPORT_ADAPTERS = {
+    "claude": _import_from_claude,
+    "codex": _import_from_codex,
+    "cursor": _import_from_cursor,
+    "copilot": _import_from_copilot,
+    "gemini": _import_from_gemini,
+    "opencode": _import_from_opencode,
+    "aider": _import_from_aider,
+}
+
+
+def _import_write_text(path, text, dry_run):
+    if dry_run:
+        return
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write_text(Path(path), text)
+
+
+def run_import(source="auto", cwd=".", user=False, dry_run=False,
+               force=False, print_fn=print, home=None):
+    """`hukix import [--from SOURCE] [--user] [--dry-run] [--force]`.
+
+    Returns an exit code: 0 when a source was found and the plan ran
+    (entries already present are reported as skipped, not errors),
+    2 for an unknown source, no source found, or a malformed
+    destination file (nothing is written in that case)."""
+    try:
+        source = _normalize_import_source(source)
+    except ToolError as e:
+        print_fn("error: %s" % e)
+        return 2
+    root = Path(cwd)
+    home_path = Path(home) if home is not None else Path.home()
+    scope = "user" if user else "project"
+    selected = IMPORT_SOURCE_NAMES if source == "auto" else (source,)
+    merged = _import_empty()
+    notes = []
+    for name in selected:
+        contrib = _IMPORT_ADAPTERS[name](root, home_path, scope)
+        if not contrib["found"]:
+            continue
+        merged["found"] = True
+        for key, value in contrib["config"].items():
+            merged["config"].setdefault(key, value)
+        for key, value in contrib["mcp_servers"].items():
+            merged["mcp_servers"].setdefault(key, value)
+        for key, value in contrib["hooks"].items():
+            merged["hooks"].setdefault(key, value)
+        merged["permissions"].extend(contrib["permissions"])
+        merged["memory"].extend(contrib["memory"])
+        merged["skills"].extend(contrib["skills"])
+        merged["commands"].extend(contrib["commands"])
+        merged["agents"].extend(contrib["agents"])
+        notes.extend(contrib["notes"])
+    if not merged["found"]:
+        searched = "any supported agent" if source == "auto" else source
+        print_fn("error: no %s settings found (looked in %s and %s)"
+                 % (searched, root, home_path))
+        print_fn("Supported sources: %s" % ", ".join(IMPORT_SOURCE_NAMES))
+        return 2
+    for note in notes:
+        print_fn("note: %s" % note)
+
+    imported = 0
+    skipped = 0
+    verb = "would import" if dry_run else "imported"
+
+    def _done(message):
+        nonlocal imported
+        imported += 1
+        print_fn("%s %s" % (verb, message))
+
+    def _skip(message):
+        nonlocal skipped
+        skipped += 1
+        print_fn("skipped %s" % message)
+
+    if user:
+        hukix_home = home_path / ".hukix"
+        skills_dir = hukix_home / "skills"
+        commands_dir = hukix_home / "commands"
+        agents_dir = hukix_home / "agents"
+        memory_dir = hukix_home
+        config_bits = []
+        if merged["config"]:
+            config_bits.append("model/provider settings")
+        if merged["mcp_servers"]:
+            config_bits.append("%d MCP server(s)" % len(merged["mcp_servers"]))
+        if merged["hooks"]:
+            config_bits.append("hooks")
+        if merged["permissions"]:
+            config_bits.append("permission rules")
+        if config_bits:
+            print_fn("note: --user does not import %s: Hukix reads "
+                     "JSON settings from the project .hukix.json/.mcp.json "
+                     "only; re-run without --user to import them into "
+                     "this project" % ", ".join(config_bits))
+            skipped += 1
+    else:
+        skills_dir = root / ".hukix" / "skills"
+        commands_dir = root / ".hukix" / "commands"
+        agents_dir = root / ".hukix" / "agents"
+        memory_dir = root
+        # Destination JSON must parse before anything is written.
+        _path, existing_config, _warn, errors = _read_config_file(root)
+        if errors:
+            for error in errors:
+                print_fn("error: %s" % error)
+            return 2
+        try:
+            mcp_data, existing_mcp = _load_mcp_servers_file(
+                root / ".mcp.json", "mcpServers")
+            _main_path, main_servers = _load_mcp_servers_file(
+                root / ".hukix.json", "mcp_servers")
+        except ToolError as e:
+            print_fn("error: %s" % e)
+            return 2
+        permissions_path = root / ".hukix" / "permissions.json"
+        existing_rules = []
+        if permissions_path.is_file():
+            try:
+                perm_data = json.loads(
+                    permissions_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as e:
+                print_fn("error: %s: expected valid JSON: %s"
+                         % (permissions_path, e))
+                return 2
+            if isinstance(perm_data, dict) \
+                    and isinstance(perm_data.get("rules"), list):
+                existing_rules = perm_data["rules"]
+            else:
+                print_fn("error: %s: expected an object with a rules array"
+                         % permissions_path)
+                return 2
+        # Config keys and hooks: fill gaps, --force replaces.
+        new_config = dict(existing_config)
+        config_changed = False
+        # provider/model can arrive as a pair; apply it only when both
+        # keys are free (or forced), so a kept local provider is never
+        # silently paired with another agent's model (or vice versa).
+        pair_blocked = (
+            not force
+            and {"provider", "model"} <= set(merged["config"])
+            and any(key in new_config for key in ("provider", "model")))
+        for key in ("provider", "model", "small_model"):
+            if key not in merged["config"]:
+                continue
+            if pair_blocked and key in ("provider", "model"):
+                kept = new_config.get(key)
+                _skip("%s %r (already configured as %r)"
+                      % (key, merged["config"][key], kept))
+                continue
+            if key in new_config and not force:
+                _skip("%s %r (already configured)" % (key, new_config[key]))
+            else:
+                new_config[key] = merged["config"][key]
+                config_changed = True
+                _done("%s %r from another agent's settings"
+                      % (key, merged["config"][key]))
+        if merged["hooks"]:
+            hooks = dict(new_config.get("hooks") or {}) \
+                if isinstance(new_config.get("hooks"), dict) else {}
+            for event in sorted(merged["hooks"]):
+                if event in hooks and not force:
+                    _skip("hook %s (already configured)" % event)
+                else:
+                    hooks[event] = merged["hooks"][event]
+                    config_changed = True
+                    _done("hook %s" % event)
+            if hooks:
+                new_config["hooks"] = hooks
+        if config_changed:
+            _warn2, config_errors = validate_config_data(new_config,
+                                                           ".hukix.json")
+            if config_errors:
+                for error in config_errors:
+                    print_fn("error: %s" % error)
+                return 2
+        # MCP servers land in the shareable .mcp.json, merged per name
+        # against both files (a name in .hukix.json shadows .mcp.json).
+        known_servers = dict(existing_mcp)
+        known_servers.update(main_servers or {})
+        new_mcp = dict(existing_mcp)
+        mcp_changed = False
+        for name in sorted(merged["mcp_servers"]):
+            if name in known_servers and not force:
+                _skip("MCP server %r (already configured)" % name)
+                continue
+            new_mcp[name] = merged["mcp_servers"][name]
+            mcp_changed = True
+            _done("MCP server %r" % name)
+        if mcp_changed and force and isinstance(
+                new_config.get("mcp_servers"), dict):
+            # A forced .mcp.json entry is still shadowed by the same
+            # name in .hukix.json; drop the shadowing entry (the same
+            # accounting `hukix mcp add --force` does).
+            main_copy = dict(new_config["mcp_servers"])
+            for name in list(main_copy):
+                if name in merged["mcp_servers"]:
+                    del main_copy[name]
+                    config_changed = True
+            new_config["mcp_servers"] = main_copy
+        if config_changed:
+            _import_write_text(root / ".hukix.json",
+                               json.dumps(new_config, indent=2) + "\n",
+                               dry_run)
+        if mcp_changed:
+            _warn3, mcp_errors = _validate_mcp_server_entries(
+                new_mcp, ".mcp.json", "mcpServers")
+            if mcp_errors:
+                for error in mcp_errors:
+                    print_fn("error: %s" % error)
+                return 2
+            mcp_data["mcpServers"] = new_mcp
+            _import_write_text(root / ".mcp.json",
+                               json.dumps(mcp_data, indent=2) + "\n",
+                               dry_run)
+        if merged["permissions"]:
+            rules = list(existing_rules)
+            for rule in merged["permissions"]:
+                if rule not in rules:
+                    rules.append(rule)
+                    _done("permission rule %s %s"
+                          % (rule["action"], rule["tool"]))
+            if len(rules) != len(existing_rules):
+                _import_write_text(
+                    permissions_path,
+                    json.dumps({"rules": rules}, indent=2) + "\n", dry_run)
+
+    # Memory: one file, only into a directory with no memory file
+    # Hukix already loads (see the section comment above).
+    if merged["memory"]:
+        label, src, text = merged["memory"][0]
+        existing_memory = _memory_file_in(memory_dir)
+        dest = memory_dir / "HUKIX.md"
+        if existing_memory is not None and not (
+                force and existing_memory.name == "HUKIX.md"):
+            _skip("memory from %s (%s already exists and Hukix loads it)"
+                  % (label, existing_memory.name))
+        else:
+            _import_write_text(dest, text if text.endswith("\n") else text + "\n",
+                               dry_run)
+            _done("memory from %s (%s)" % (label, src))
+        for extra_label, extra_src, _text in merged["memory"][1:]:
+            _skip("memory from %s (%s); the first memory source (%s) was used"
+                  % (extra_label, extra_src, src))
+
+    seen_skill_names = set()
+    for name, src in merged["skills"]:
+        src = Path(src)
+        dest = skills_dir / src.name
+        if name in seen_skill_names:
+            _skip("skill %r (another agent provided it first)" % name)
+            continue
+        seen_skill_names.add(name)
+        if dest.exists() or dest.is_symlink():
+            if not force:
+                _skip("skill %r (already installed)" % name)
+                continue
+        if not dry_run:
+            try:
+                if dest.is_symlink() or dest.is_file():
+                    dest.unlink()
+                elif dest.is_dir():
+                    shutil.rmtree(dest)
+                skills_dir.mkdir(parents=True, exist_ok=True)
+                if src.is_dir():
+                    shutil.copytree(
+                        src, dest,
+                        ignore=shutil.ignore_patterns(".git", "__pycache__",
+                                                      "*.pyc"))
+                else:
+                    shutil.copyfile(str(src), str(dest))
+            except OSError as e:
+                print_fn("error: could not import skill %r: %s" % (name, e))
+                return 2
+        _done("skill %r" % name)
+    for kind, items, directory in (("command", merged["commands"], commands_dir),
+                                   ("agent", merged["agents"], agents_dir)):
+        seen = set()
+        for name, text in items:
+            if name in seen:
+                _skip("%s %r (another agent provided it first)" % (kind, name))
+                continue
+            seen.add(name)
+            dest = directory / (name + ".md")
+            if dest.exists() and not force:
+                _skip("%s %r (already installed)" % (kind, name))
+                continue
+            _import_write_text(dest, text if text.endswith("\n") else text + "\n",
+                               dry_run)
+            _done("%s %r" % (kind, name))
+    print_fn("%s: %d imported, %d skipped%s"
+             % ("Dry run (nothing written)" if dry_run else "Import complete",
+                imported, skipped,
+                "; run again without --dry-run to apply" if dry_run else ""))
+    return 0
+
+
+# --------------------------------------------------------------------------
 # Folder trust (issue #86)
 #
 # Cloning a stranger's repo and running Hukix in it used to execute that
@@ -29175,6 +30635,38 @@ def _build_show_parser():
     show_ap.add_argument("--cwd", default=".",
                          help="project root (default: current directory)")
     return show_ap
+def _build_import_parser():
+    import_ap = argparse.ArgumentParser(
+        prog="hukix import",
+        description="Import settings from another coding agent "
+                    "(issue #388): model/provider, MCP servers, hooks, "
+                    "permission rules, skills, slash commands, sub-agent "
+                    "definitions and instruction/memory files become "
+                    "Hukix's .hukix.json, .mcp.json, .hukix/permissions.json, "
+                    ".hukix/skills/, .hukix/commands/, .hukix/agents/ and "
+                    "HUKIX.md. Existing entries are kept unless --force; "
+                    "--dry-run only reports the plan.")
+    import_ap.add_argument("--from", dest="source", default="auto",
+                           choices=("auto",) + IMPORT_SOURCE_NAMES
+                           + tuple(sorted(_IMPORT_SOURCE_ALIASES)),
+                           metavar="SOURCE",
+                           help="which agent to import from (default: auto, "
+                                "detect every supported agent with settings "
+                                "on this machine)")
+    import_ap.add_argument("--user", action="store_true",
+                           help="import user-level extensions and memory "
+                                "into ~/.hukix/ instead of this project "
+                                "(JSON settings need a project, see "
+                                "docs/cli-reference.md)")
+    import_ap.add_argument("--dry-run", action="store_true",
+                           help="report what would be imported without "
+                                "writing anything")
+    import_ap.add_argument("--force", action="store_true",
+                           help="replace existing entries of the same "
+                                "name/key")
+    import_ap.add_argument("--cwd", default=".",
+                           help="project root (default: current directory)")
+    return import_ap
 
 
 def _build_plugins_parser():
@@ -29770,6 +31262,7 @@ def _bash_completions_script():
     validate_flags = " ".join(_completion_flags(_build_validate_parser()))
     health_flags = " ".join(_completion_flags(_build_health_parser()))
     skills_flags = " ".join(_subcommand_flags(_build_skills_parser()))
+    import_flags = " ".join(_completion_flags(_build_import_parser()))
     providers = " ".join(sorted(CONFIG_PROVIDERS))
     path_flags = " || ".join('"$prev" == "%s"' % f for f in _PATH_FLAGS)
     return """# bash completion for hukix / hukix.
@@ -29813,6 +31306,9 @@ _hukix_complete() {
             skills)
                 COMPREPLY=( $(compgen -W "%(skills_flags)s" -- "$cur") )
                 ;;
+            import)
+                COMPREPLY=( $(compgen -W "%(import_flags)s" -- "$cur") )
+                ;;
             *)
                 COMPREPLY=( $(compgen -W "%(flags)s" -- "$cur") )
                 ;;
@@ -29821,6 +31317,7 @@ _hukix_complete() {
     fi
     if [[ $COMP_CWORD -eq 1 ]]; then
         COMPREPLY=( $(compgen -W "completions config diary doctor health mcp plugins run runs sessions skills trust" -- "$cur") )
+        COMPREPLY=( $(compgen -W "completions config diary doctor health import mcp plugins run runs sessions skills trust" -- "$cur") )
         return 0
     fi
     case "${COMP_WORDS[1]}" in
@@ -29890,6 +31387,14 @@ _hukix_complete() {
             fi
             return 0
             ;;
+        import)
+            if [[ $COMP_CWORD -eq 2 ]]; then
+                COMPREPLY=( $(compgen -W "auto claude codex cursor copilot gemini opencode aider" -- "$cur") )
+            else
+                COMPREPLY=( $(compgen -W "%(import_flags)s" -- "$cur") )
+            fi
+            return 0
+            ;;
     esac
     COMPREPLY=( $(compgen -W "%(flags)s" -- "$cur") )
     return 0
@@ -29898,7 +31403,8 @@ complete -F _hukix_complete hukix hukix
 """ % {"providers": providers, "path_flags": path_flags,
        "export_flags": export_flags, "validate_flags": validate_flags,
        "health_flags": health_flags,
-       "skills_flags": skills_flags, "flags": flags}
+       "skills_flags": skills_flags, "import_flags": import_flags,
+       "flags": flags}
 
 
 def _zsh_completions_script():
@@ -29941,7 +31447,8 @@ _hukix() {
             'completions:print shell completion scripts' \
             'plugins:validate and list plugin bundles' \
             'mcp:log in to a remote MCP server (OAuth)' \
-            'skills:install and manage skill packs from a git URL' \
+            'skills:install and manage skill packs from a git URL' \\
+            'import:import settings from another coding agent' \\
             'trust:manage folder trust'
         return
     fi
@@ -30054,6 +31561,16 @@ _hukix() {
                 '--help[show help]'
             return
             ;;
+        import)
+            _arguments \\
+                '--from[source agent]:source:(auto claude codex cursor copilot gemini opencode aider)' \\
+                '--user[import user-level extensions and memory into ~/.hukix/]' \\
+                '--dry-run[report the plan without writing]' \\
+                '--force[replace existing entries of the same name]' \\
+                '--cwd[project root]:path:_files -/' \\
+                '--help[show help]'
+            return
+            ;;
         runs)
             if (( CURRENT == 3 )); then
                 _describe -t commands 'runs subcommand' \\
@@ -30083,6 +31600,7 @@ def _fish_completions_script():
     validate_flags = _completion_flags(_build_validate_parser())
     health_flags = _completion_flags(_build_health_parser())
     skills_flags = _subcommand_flags(_build_skills_parser())
+    import_flags = _completion_flags(_build_import_parser())
     providers = " ".join(sorted(CONFIG_PROVIDERS))
     lines = [
         "# fish completion for hukix / hukix.",
@@ -30096,7 +31614,7 @@ def _fish_completions_script():
     for cmd in ("hukix", "hukix"):
         lines += [
             "complete -c %s -f" % cmd,
-            "complete -c %s -n 'not __fish_seen_subcommand_from completions config diary doctor health mcp plugins run runs sessions skills trust' -a 'completions config diary doctor health mcp plugins run runs sessions skills trust'" % cmd,
+            "complete -c %s -n 'not __fish_seen_subcommand_from completions config diary doctor health import mcp plugins run runs sessions skills trust' -a 'completions config diary doctor health import mcp plugins run runs sessions skills trust'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from diary' -a 'list add weekly'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from sessions' -a 'export'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from config' -a 'validate show'" % cmd,
@@ -30123,6 +31641,11 @@ def _fish_completions_script():
             lines.append("complete -c %s -n '__fish_seen_subcommand_from health' -l %s" % (cmd, flag.lstrip("-")))
         for flag in skills_flags:
             lines.append("complete -c %s -n '__fish_seen_subcommand_from skills' -l %s" % (cmd, flag.lstrip("-")))
+        for flag in import_flags:
+            if flag == "--from":
+                lines.append("complete -c %s -n '__fish_seen_subcommand_from import' -l from -a 'auto claude codex cursor copilot gemini opencode aider'" % cmd)
+            else:
+                lines.append("complete -c %s -n '__fish_seen_subcommand_from import' -l %s" % (cmd, flag.lstrip("-")))
     return "\n".join(lines) + "\n"
 
 
@@ -30779,6 +32302,11 @@ def main(argv=None):
     if args[:2] == ["config", "show"]:
         show_ns = _build_show_parser().parse_args(args[2:])
         return show_config(show_ns.cwd)
+    if args[:1] == ["import"]:
+        import_ns = _build_import_parser().parse_args(args[1:])
+        return run_import(import_ns.source, cwd=import_ns.cwd,
+                          user=import_ns.user, dry_run=import_ns.dry_run,
+                          force=import_ns.force)
     if args[:1] == ["mcp"]:
         rest = args[1:]
         if rest[:1] == ["add"]:
