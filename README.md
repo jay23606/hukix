@@ -129,6 +129,7 @@ hukix --allowed-tools read_file,grep,list_files "explain the auth flow"   # expl
 hukix --disallowed-tools web_search,read_url "update the API docs"        # drop web tools (MCP: full name, e.g. mcp__docs__search)
 hukix --resume my-session                   # pick a saved session back up
 hukix health                                # Living Code health report: weak parts list on demand
+hukix --workspace-root ../api "fix the shared client in both repos"  # multi-repo workspace (repeatable; see below)
 hukix --automate "check PRs every 15m"      # design + save an automation (see below)
 hukix --run-automations                     # run every due automation once (for cron)
 hukix run --detach --worktree "fix the failing tests" # background run isolated in its own git worktree, so parallel runs cannot corrupt each other; its changes come back as .hukix/runs/<id>/changes.patch
@@ -281,7 +282,7 @@ origin.
 `--system-prompt` / `--system-prompt-file` replace the built-in base
 prompt, and `--append-system-prompt` / `--append-system-prompt-file`
 append extra instructions; the effective prompt is always composed in
-the order base, project memory, skills catalogue, sub-agents catalogue, appended text.
+the order base, project memory, skills catalogue, sub-agents catalogue, workspace roots (when declared), appended text.
 The agent also keeps an error diary (`.hukix/error-diary.md`): failed
 tool calls are recorded automatically, and the `log_error` tool adds
 the lesson learned from fixing a failure. `/diary` lists it,
@@ -293,6 +294,17 @@ Set `HUKIX_DEBUG=1` to print the effective system prompt to stderr
 the order base, project memory, skills catalogue, sub-agents catalogue,
 appended text. Set `HUKIX_DEBUG=1` to print the effective system prompt to stderr
 at startup and after `/clear`, for reproducibility. For a full trace,
+at startup and after `/clear`, for reproducibility. A multi-repo
+workspace widens the file tools beyond the project root: declare
+sibling repositories with `--workspace-root PATH` (repeatable) or
+`"workspace_roots": ["../api", "../web"]` in `.hukix.json` (relative
+paths are taken relative to the project root), and the agent can
+read, edit, list, search and check git state
+(`git_info` with a `path`) in those roots too; the startup banner
+and the system prompt list them. Config-declared roots only take
+effect in a trusted folder; `--workspace-root` flags always apply.
+See "Multi-repo workspace" in
+[docs/cli-reference.md](docs/cli-reference.md). For a full trace,
 `--debug-file <path>` appends timestamped logs (provider
 requests/responses, retries, tool dispatch, compaction) to a plain-text
 file, and `--verbose` writes the same events to stderr; API keys and
@@ -357,6 +369,7 @@ checked against the parsers in `hukix.py` by the selftest
 | `--threshold` | knowledge-debt | `hukix knowledge-debt --threshold 20` |
 | `--to` | release-notes | `hukix release-notes --to v1.0.0` |
 | `--webhook-url` | main | `hukix --webhook-url https://example.com/hook "build a page"` |
+| `--workspace-root` | main | `hukix --workspace-root ../api "fix both repos"` |
 | `--worktree` | run --detach | `hukix run --detach --worktree "fix the tests"` |
 | `--token-budget-warn-threshold` | main | `hukix --session-token-budget 200000 --token-budget-warn-threshold 0.5 "..."` |
 | `--shell-timeout` | main | `hukix --shell-timeout 60 "run the quick checks"` |
@@ -443,6 +456,7 @@ project-root confinement, on-disk state) in one page.
 | Tool | What it does |
 |---|---|
 | `read_file` / `read_many_files` / `view_image` / `write_file` / `edit_file` / `delete_file` / `move_file` | File work, confined to the project root; deletes and moves are undoable. `read_file` renders a Jupyter notebook (`.ipynb`) cell by cell, summarising cell outputs instead of dumping them, and summarises a CSV/TSV file as columns, row count and sample rows instead of dumping raw rows (a line range still shows the raw file). `read_many_files` reads several files (each optionally a line range) in one call, with a per-file error section for missing or unreadable files. `view_image` shows a local image (png/jpg/gif/webp) to the model for visual verification of a site it built. `write_file` accepts an optional one-line `purpose` when creating a new file and prepends it as a `Why: ...` comment header in the file's comment syntax — skipped for JSON, lockfiles and other files with no safe comment syntax, and never added when overwriting an existing file |
+| `read_file` / `read_many_files` / `view_image` / `write_file` / `edit_file` / `delete_file` / `move_file` | File work, confined to the project root and any declared workspace roots (`--workspace-root` / `workspace_roots`); deletes and moves are undoable. `read_file` renders a Jupyter notebook (`.ipynb`) cell by cell, summarising cell outputs instead of dumping them. `read_many_files` reads several files (each optionally a line range) in one call, with a per-file error section for missing or unreadable files. `view_image` shows a local image (png/jpg/gif/webp) to the model for visual verification of a site it built |
 | `read_pdf` | Extract the text of a local PDF page by page with the standard library only (Flate, ASCII85 and ASCIIHex streams, object streams, `ToUnicode` CMaps), confined to the project root like `read_file`; at most 50 pages per call, with `start_page`/`end_page` for a range. Encrypted PDFs, scanned images and fonts without a Unicode mapping get an error that says so instead of garbled text |
 | `remember` | Save one distilled fact to auto-memory (plain Markdown) so later sessions load it into context: `scope: "project"` (default) writes `.hukix/memory.md` for project knowledge, `scope: "user"` writes `~/.hukix/memory.md` for facts about the user that load in every project; secret-looking facts are refused, and `/memory` lists facts from both scopes with their origin |
 | `log_error` | Record a failure and the lesson learned from fixing it in the error diary (`.hukix/error-diary.md`); failed tool calls are also recorded automatically, and `hukix diary weekly` promotes recurring lessons into auto-memory so later sessions start with them loaded |
@@ -493,6 +507,7 @@ project-root confinement, on-disk state) in one page.
 | `git_info` | Read-only git state without shelling out: `status` (branch with ahead/behind its upstream, staged, modified and untracked files) or `log` (recent commits, `count` capped at 50). Runs fixed git commands only, so it stays available in plan mode and to the read-only sub-agent roles |
 | `trust_score` | A deterministic 0-100 trust score with itemised reasons. Action `answer` scores a piece of text: `file:line` citations checked against the project tree, links, reported tests/build/scan verification and honest uncertainty raise it; citations to missing files, absolute claims without a citation and vague assurance lower it. Action `changes` (default) scores the working-tree changes (git diff against HEAD plus untracked files) or a diff passed in `text`: scope, churn, secret-looking/sensitive paths, deletions, binaries and merge conflicts lower it, test files changed alongside source raise it. Read-only; runs nothing and writes nothing, so it is safe to run on an answer or a diff before trusting either |
 | `release_notes` | Draft release notes from the merged pull requests between two refs (default: the last tag to HEAD): squash merges, merge commits (PR title from the body) and conventional prefixes, grouped into features, bug fixes, docs and other sections with PR numbers. Read-only; `only_pull_requests` keeps only entries carrying a PR number. Also available without a session as `hukix release-notes` |
+| `git_info` | Read-only git state without shelling out: `status` (branch with ahead/behind its upstream, staged, modified and untracked files) or `log` (recent commits, `count` capped at 50); pass `path` to inspect another workspace repo. Runs fixed git commands only, so it stays available in plan mode and to the read-only sub-agent roles |
 | `make_automation` | Create a scheduled automation (spec in `.hukix/automations/`) |
 | `list_automations` | List automations and their latest outcomes, or view a job's run history |
 | `remove_automation` | Delete an automation by name |
