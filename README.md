@@ -342,17 +342,20 @@ checked against the parsers in `hukix.py` by the selftest
 | `--category` | diary add | `hukix diary add --category testing "ran the suite"` |
 | `--depth` | map | `hukix map --depth 2` |
 | `--dry-run` | main | `hukix --dry-run "rename the auth module"` |
+| `--from` | release-notes / import | `hukix release-notes --from v0.1.0` |
 | `--lesson` | diary add | `hukix diary add --lesson "pin the version" "fixed the build"` |
 | `--max-findings` | health | `hukix health --max-findings 10` |
 | `--max-sub-agent-depth` | main | `hukix --max-sub-agent-depth 2 "split the work"` |
 | `--no-promote` | diary add | `hukix diary add --no-promote "scratch note"` |
 | `--offline` | main | `hukix --offline "fix the failing tests"` |
+| `--only-prs` | release-notes | `hukix release-notes --only-prs` |
 | `--path` | dream | `hukix dream --path src` |
 | `--require-run-before-ship` | main | `hukix --require-run-before-ship "ship it"` |
 | `--task-budget-usd` | main | `hukix --task-budget-usd 1.00 "build a page"` |
 | `--task-token-budget` | main | `hukix --task-token-budget 50000 "build a page"` |
 | `--text-tool-calls` | main | `hukix --text-tool-calls "fix the tests"` |
 | `--threshold` | knowledge-debt | `hukix knowledge-debt --threshold 20` |
+| `--to` | release-notes | `hukix release-notes --to v1.0.0` |
 | `--webhook-url` | main | `hukix --webhook-url https://example.com/hook "build a page"` |
 | `--worktree` | run --detach | `hukix run --detach --worktree "fix the tests"` |
 | `--token-budget-warn-threshold` | main | `hukix --session-token-budget 200000 --token-budget-warn-threshold 0.5 "..."` |
@@ -489,6 +492,7 @@ project-root confinement, on-disk state) in one page.
 | `run_before_ship` | Execute the generated code before declaring done: run the project's test/build command (`package.json` test/build script, Makefile test/check, `go test ./...`, `cargo test`, Python unittest discovery or `main.py`, an explicit `command`, or the `run_before_ship_command` config key) and return PASS/FAIL with output. Approved like `run_shell`; with `--require-run-before-ship` (or `require_run_before_ship: true`) the turn cannot finish until such a run passes after the last code change |
 | `git_info` | Read-only git state without shelling out: `status` (branch with ahead/behind its upstream, staged, modified and untracked files) or `log` (recent commits, `count` capped at 50). Runs fixed git commands only, so it stays available in plan mode and to the read-only sub-agent roles |
 | `trust_score` | A deterministic 0-100 trust score with itemised reasons. Action `answer` scores a piece of text: `file:line` citations checked against the project tree, links, reported tests/build/scan verification and honest uncertainty raise it; citations to missing files, absolute claims without a citation and vague assurance lower it. Action `changes` (default) scores the working-tree changes (git diff against HEAD plus untracked files) or a diff passed in `text`: scope, churn, secret-looking/sensitive paths, deletions, binaries and merge conflicts lower it, test files changed alongside source raise it. Read-only; runs nothing and writes nothing, so it is safe to run on an answer or a diff before trusting either |
+| `release_notes` | Draft release notes from the merged pull requests between two refs (default: the last tag to HEAD): squash merges, merge commits (PR title from the body) and conventional prefixes, grouped into features, bug fixes, docs and other sections with PR numbers. Read-only; `only_pull_requests` keeps only entries carrying a PR number. Also available without a session as `hukix release-notes` |
 | `make_automation` | Create a scheduled automation (spec in `.hukix/automations/`) |
 | `list_automations` | List automations and their latest outcomes, or view a job's run history |
 | `remove_automation` | Delete an automation by name |
