@@ -260,6 +260,75 @@ The system prompt also requires the agent itself to admit a failure
 in its reply before fixing it, to name the evidence that proves a
 fix, and to list mistakes and their fixes (or anything still broken)
 in its final summary rather than claiming a clean finish.
+## CLI flags
+
+Every flag Hukix accepts, with an example. Flags without a
+subcommand go on the main `hukix` command; the rest belong to the
+subcommand named in the second column. The full semantics (defaults,
+config-file equivalents, exit codes) live in
+[docs/cli-reference.md](docs/cli-reference.md), and this table is
+checked against the parsers in `hukix.py` by the selftest
+(`TestReadmeCliFlags`), so a new flag cannot ship undocumented here.
+
+| Flag | Where | Example |
+|------|-------|---------|
+| `--help` | main | `hukix --help` |
+| `--version` | main | `hukix --version` |
+| `--provider` | main | `hukix --provider anthropic "fix the tests"` |
+| `--model` | main | `hukix --model claude-sonnet-4-5 "fix the tests"` |
+| `--small-model` | main | `hukix --small-model claude-haiku-4-5 "refactor auth"` |
+| `--cwd` | main and most subcommands | `hukix --cwd ./my-app "add a login form"` |
+| `--yes` | main | `hukix --yes "run the test suite and fix failures"` |
+| `--no-network` | main | `hukix --no-network "fix the failing tests"` |
+| `--allow-shell-env` | main | `hukix --allow-shell-env DATABASE_URL "run migrations"` |
+| `--plan` | main | `hukix --plan "redesign the checkout flow"` |
+| `--resume` | main | `hukix --resume my-session` |
+| `--continue` | main | `hukix --continue` |
+| `--rewind` | main | `hukix --rewind` (list checkpoints) or `hukix --rewind <id>` |
+| `--allowed-tools` | main | `hukix --allowed-tools read_file,grep "explain the auth flow"` |
+| `--disallowed-tools` | main | `hukix --disallowed-tools web_search,read_url "update the docs"` |
+| `--max-steps` | main | `hukix --max-steps 10 "fix the typo in README"` |
+| `--max-budget-usd` | main | `hukix --max-budget-usd 2.50 "build a landing page"` |
+| `--session-token-budget` | main | `hukix --session-token-budget 200000 "refactor the API"` |
+| `--category` | diary add | `hukix diary add --category testing "ran the suite"` |
+| `--depth` | map | `hukix map --depth 2` |
+| `--dry-run` | main | `hukix --dry-run "rename the auth module"` |
+| `--lesson` | diary add | `hukix diary add --lesson "pin the version" "fixed the build"` |
+| `--max-sub-agent-depth` | main | `hukix --max-sub-agent-depth 2 "split the work"` |
+| `--no-promote` | diary add | `hukix diary add --no-promote "scratch note"` |
+| `--path` | dream | `hukix dream --path src` |
+| `--task-budget-usd` | main | `hukix --task-budget-usd 1.00 "build a page"` |
+| `--task-token-budget` | main | `hukix --task-token-budget 50000 "build a page"` |
+| `--text-tool-calls` | main | `hukix --text-tool-calls "fix the tests"` |
+| `--token-budget-warn-threshold` | main | `hukix --session-token-budget 200000 --token-budget-warn-threshold 0.5 "..."` |
+| `--shell-timeout` | main | `hukix --shell-timeout 60 "run the quick checks"` |
+| `--scanner` | main | `hukix --scanner ./loophalt.py "build a checkout page"` |
+| `--system-prompt` | main | `hukix --system-prompt "You are terse." "summarise this repo"` |
+| `--system-prompt-file` | main | `hukix --system-prompt-file prompts/reviewer.md "review auth"` |
+| `--append-system-prompt` | main | `hukix --append-system-prompt "Prefer small diffs." "fix the bug"` |
+| `--append-system-prompt-file` | main | `hukix --append-system-prompt-file extra.md "fix the bug"` |
+| `--review` | main | `hukix --review main` or `hukix --review 123` |
+| `--post` | main, with `--review` | `hukix --review 123 --post` |
+| `--automate` | main | `hukix --automate "check PRs every 15m"` |
+| `--run-automations` | main | `hukix --run-automations` |
+| `--output-format` | main | `hukix --output-format stream-json "add a login form"` |
+| `--json` | main | `hukix --json "add a login form"` |
+| `--debug-file` | main | `hukix --debug-file /tmp/hukix.log "why did that fail?"` |
+| `--verbose` | main | `hukix --verbose "fix the failing tests"` |
+| `--detach` | `hukix run` | `hukix run --detach "refactor the auth module"` |
+| `--tail` | `hukix runs logs` | `hukix runs logs <id> --tail 50` |
+| `--output` | `hukix sessions export` | `hukix sessions export my-session --output session.md` |
+| `--limit` | `hukix sessions search` | `hukix sessions search bakery menu --limit 5` |
+| `--url` | `hukix mcp add` | `hukix mcp add docs --url https://example.com/mcp` |
+| `--transport` | `hukix mcp add` | `hukix mcp add docs --url https://example.com/mcp --transport sse` |
+| `--env` | `hukix mcp add` | `hukix mcp add db --env DATABASE_URL=postgres://localhost/app -- npx -y db-mcp` |
+| `--header` | `hukix mcp add` | `hukix mcp add docs --url https://example.com/mcp --header "Accept: application/json"` |
+| `--timeout` | `hukix mcp add` | `hukix mcp add docs --url https://example.com/mcp --timeout 30` |
+| `--main-config` | `hukix mcp add` | `hukix mcp add docs --main-config -- npx -y some-mcp-server` |
+| `--force` | `hukix mcp add`, `hukix skills install` | `hukix skills install https://github.com/me/my-skills --force` |
+| `--no-browser` | `hukix mcp login` | `hukix mcp login remote --no-browser` |
+| `--project` | `hukix skills install/list/update/remove` | `hukix skills install https://github.com/me/my-skills --project` |
+| `--name` | `hukix skills install` | `hukix skills install https://github.com/me/my-skills --name team-skills` |
 
 ## VS Code extension
 
