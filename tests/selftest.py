@@ -2796,6 +2796,7 @@ class TestTrustScore(unittest.TestCase):
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
+        (self.root / "app.py").unlink(missing_ok=True)
         text = ("import os\nimport sys\n\nDEAD_CONST = 3\n\n"
                 "def dead_helper():\n    return 1\n\n"
                 "def used_helper():\n    return 2\n\n"
@@ -2817,6 +2818,7 @@ class TestTrustScore(unittest.TestCase):
             encoding="utf-8"), text)
 
     def test_used_and_dynamic_references_suppress_candidates(self):
+        (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
@@ -2874,6 +2876,7 @@ class TestTrustScore(unittest.TestCase):
         out = la.run_tool(self.ctx, "code_diet", {"path": ".."})
 
     def test_safe_removal_proven_by_rescan(self):
+        (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
@@ -11201,6 +11204,210 @@ class TestLifecycleHooks(unittest.TestCase):
             {"hooks": {"PreToolUse": "echo hi", "after_write": "echo hi"}},
             "test")
         self.assertEqual(warnings, [])
+
+
+class TestWebhookNotifications(unittest.TestCase):
+    """Webhook notifications on task completion (issue #386): a JSON
+    POST to each configured URL when a turn finishes, best-effort."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="hukix-webhook-")
+        self.out = []
+        self.hits = []  # (path, headers dict, body bytes)
+        hits = self.hits
+        self._status = {"code": 200}
+        status = self._status
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length) if length else b""
+                hits.append((self.path, dict(self.headers), body))
+                self.send_response(status["code"])
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(
+            ("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever,
+                                       daemon=True)
+        self.thread.start()
+        self.url = "http://127.0.0.1:%d/hook" % self.port
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _ctx(self, webhooks, **kw):
+        return la.Context(self.tmp, print_fn=self.out.append,
+                          webhooks=webhooks, **kw)
+
+    def _payloads(self):
+        return [json.loads(body) for _p, _h, body in self.hits]
+
+    def test_completed_turn_posts_json_payload(self):
+        ctx = self._ctx([self.url])
+        provider = ScriptedProvider(
+            [{"text": "all done", "tool_calls": []}])
+        final = la.agent_turn(provider, ctx, [], "build the thing",
+                              system="sys")
+        self.assertEqual(final, "all done")
+        self.assertEqual(len(self.hits), 1)
+        path, headers, _body = self.hits[0]
+        self.assertEqual(path, "/hook")
+        self.assertEqual(headers.get("Content-Type"), "application/json")
+        self.assertEqual(headers.get("X-Hukix-Event"), "task.completed")
+        payload = self._payloads()[0]
+        self.assertEqual(payload["event"], "task.completed")
+        self.assertEqual(payload["stop_reason"], "completed")
+        self.assertTrue(payload["completed"])
+        self.assertEqual(payload["exit_code"], 0)
+        self.assertEqual(payload["prompt"], "build the thing")
+        self.assertEqual(payload["result"], "all done")
+        self.assertEqual(payload["steps"], 1)
+        self.assertEqual(payload["session"], "last")
+        self.assertEqual(payload["cwd"], str(Path(self.tmp).resolve()))
+
+    def test_non_completed_skipped_by_default_fires_when_configured(self):
+        ctx = self._ctx([self.url])
+        result = la.TurnResult("partial", stop_reason=la.TURN_STEP_CAP,
+                               steps=3)
+        self.assertEqual(la.notify_task_completed(ctx, result, "task"), [])
+        self.assertEqual(self.hits, [])
+        # events naming the stop reason fires, with task.stopped.
+        ctx = self._ctx([{"url": self.url, "events": ["step_cap"]}])
+        delivered = la.notify_task_completed(ctx, result, "task")
+        self.assertEqual(len(delivered), 1)
+        self.assertTrue(delivered[0]["ok"])
+        payload = self._payloads()[0]
+        self.assertEqual(payload["event"], "task.stopped")
+        self.assertEqual(payload["stop_reason"], "step_cap")
+        self.assertFalse(payload["completed"])
+        self.assertEqual(payload["exit_code"], 3)
+        # "all" fires for any finished-turn stop reason.
+        ctx = self._ctx([{"url": self.url, "events": ["all"]}])
+        budget = la.TurnResult("", stop_reason=la.TURN_BUDGET_CAP)
+        self.hits.clear()
+        delivered = la.notify_task_completed(ctx, budget, "task")
+        self.assertTrue(delivered[0]["ok"])
+        self.assertEqual(self._payloads()[0]["stop_reason"], "budget_cap")
+
+    def test_signature_and_custom_headers(self):
+        import hmac as hmac_mod
+        ctx = self._ctx([{"url": self.url, "secret": "s3cr3t-value",
+                          "headers": {"X-Team": "bakery"}}])
+        result = la.TurnResult("done", stop_reason=la.TURN_COMPLETED)
+        delivered = la.notify_task_completed(ctx, result, "task")
+        self.assertTrue(delivered[0]["ok"])
+        _path, headers, body = self.hits[0]
+        expected = "sha256=" + hmac_mod.new(
+            b"s3cr3t-value", body, hashlib.sha256).hexdigest()
+        self.assertEqual(headers.get("X-Hukix-Signature"), expected)
+        self.assertEqual(headers.get("X-Team"), "bakery")
+
+    def test_failure_never_crashes_and_warns_once(self):
+        self._status["code"] = 500
+        ctx = self._ctx([self.url])
+        for _ in range(2):
+            provider = ScriptedProvider(
+                [{"text": "done", "tool_calls": []}])
+            final = la.agent_turn(provider, ctx, [], "task", system="sys")
+            self.assertEqual(final, "done")
+        self.assertEqual(len(self.hits), 2)
+        warnings = [line for line in self.out
+                    if "webhook notification" in line]
+        self.assertEqual(len(warnings), 1, self.out)
+        # An unreachable endpoint is a failed delivery, not an error.
+        ctx = self._ctx(["http://127.0.0.1:1/hook"])
+        done = la.TurnResult("done", stop_reason=la.TURN_COMPLETED)
+        delivered = la.notify_task_completed(ctx, done, "task")
+        self.assertEqual(len(delivered), 1)
+        self.assertFalse(delivered[0]["ok"])
+
+    def test_no_network_and_sub_agent_turns_skip(self):
+        done = la.TurnResult("done", stop_reason=la.TURN_COMPLETED)
+        ctx = self._ctx([self.url], no_network=True)
+        self.assertEqual(la.notify_task_completed(ctx, done, "task"), [])
+        ctx = self._ctx([self.url], depth=1)
+        self.assertEqual(la.notify_task_completed(ctx, done, "task"), [])
+        self.assertEqual(self.hits, [])
+
+    def test_payload_redacts_secrets_and_truncates(self):
+        ctx = self._ctx([self.url])
+        provider = ScriptedProvider([])
+        provider.api_key = "sk-live-123456789"
+        provider.model = "m1"
+        ctx.provider = provider
+        result = la.TurnResult(
+            "key sk-live-123456789 " + "x" * 5000,
+            stop_reason=la.TURN_COMPLETED)
+        payload = la.build_webhook_payload(
+            ctx, result, "prompt sk-live-123456789", [provider.api_key])
+        self.assertNotIn("sk-live", payload["prompt"])
+        self.assertNotIn("sk-live", payload["result"])
+        self.assertLessEqual(len(payload["result"]),
+                             la.WEBHOOK_TEXT_LIMIT + len("...[truncated]"))
+        self.assertTrue(payload["result"].endswith("...[truncated]"))
+        self.assertEqual(payload["model"], "m1")
+
+    def test_config_validation(self):
+        warnings, errors = la.validate_config_data(
+            {"webhooks": [
+                "https://example.test/hook",
+                {"url": "https://example.test/x",
+                 "events": ["completed", "all"], "secret": "s",
+                 "headers": {"X-A": "b"}, "timeout": 5}]}, "test")
+        self.assertEqual(errors, [])
+        self.assertEqual(warnings, [])
+        for bad in ("https://example.test/hook",
+                    [{"url": "ftp://example.test/x"}],
+                    [{}],
+                    [{"url": "https://example.test/x",
+                      "events": ["nope"]}],
+                    [{"url": "https://example.test/x", "timeout": 0}],
+                    [{"url": "https://example.test/x",
+                      "headers": {"A": 1}}],
+                    [{"url": "https://example.test/x", "bogus": 1}]):
+            _w, errors = la.validate_config_data({"webhooks": bad}, "test")
+            self.assertTrue(errors, bad)
+            self.assertTrue(any("webhooks" in e for e in errors), errors)
+
+    def test_untrusted_config_drops_webhooks_and_trust_lists_url(self):
+        cfg = {"model": "m", "webhooks": [self.url]}
+        kept = la.apply_untrusted_config(cfg)
+        self.assertNotIn("webhooks", kept)
+        self.assertEqual(kept["model"], "m")
+        items = la.project_trust_items(
+            self.tmp, {"webhooks": [{"url": self.url, "secret": "shh"}]})
+        self.assertTrue(any(item.startswith("webhook ")
+                            and self.url in item for item in items), items)
+        self.assertNotIn("shh", "\n".join(items))
+
+    def test_configured_webhooks_merge_and_expand_env(self):
+        with patch.dict(os.environ, {"HOOK_HOST": "127.0.0.1"}):
+            entries = la._configured_webhooks(
+                ["https://cfg.test/a"], flag_urls=["https://flag.test/b"],
+                env_url="http://$HOOK_HOST:9/env")
+        self.assertEqual([e["url"] for e in entries],
+                         ["https://cfg.test/a", "http://127.0.0.1:9/env",
+                          "https://flag.test/b"])
+        self.assertTrue(all(e["events"] is None for e in entries))
+        with self.assertRaises(la.ToolError):
+            la._configured_webhooks([], flag_urls=["ftp://x"], env_url="")
+
+    def test_normalize_shorthand_defaults(self):
+        entries = la.normalize_webhooks("https://example.test/h")
+        self.assertEqual(len(entries), 1)
+        self.assertIsNone(entries[0]["events"])
+        self.assertIsNone(entries[0]["secret"])
+        self.assertEqual(entries[0]["headers"], {})
+        self.assertEqual(entries[0]["timeout"], la.WEBHOOK_TIMEOUT)
+        self.assertEqual(la.Context(self.tmp).webhooks, [])
 
 
 class TestHookRecipes(unittest.TestCase):

@@ -353,6 +353,7 @@ checked against the parsers in `hukix.py` by the selftest
 | `--task-token-budget` | main | `hukix --task-token-budget 50000 "build a page"` |
 | `--text-tool-calls` | main | `hukix --text-tool-calls "fix the tests"` |
 | `--threshold` | knowledge-debt | `hukix knowledge-debt --threshold 20` |
+| `--webhook-url` | main | `hukix --webhook-url https://example.com/hook "build a page"` |
 | `--worktree` | run --detach | `hukix run --detach --worktree "fix the tests"` |
 | `--token-budget-warn-threshold` | main | `hukix --session-token-budget 200000 --token-budget-warn-threshold 0.5 "..."` |
 | `--shell-timeout` | main | `hukix --shell-timeout 60 "run the quick checks"` |
@@ -630,6 +631,23 @@ Models without native function calling work too: `--text-tool-calls`
 as a documented text protocol — one fenced `tool_call` JSON block
 per call — and parses calls back from the model's replies, with the
 same capped re-ask when a block cannot be parsed.
+
+## Webhook notifications
+
+Point Hukix at an endpoint and it POSTs one JSON notification when a
+task completes: `"webhooks": ["https://…"]` in `.hukix.json`,
+`HUKIX_WEBHOOK_URL`, or `--webhook-url` (repeatable) all work, and
+entries can also set `events` (which stop reasons notify; default
+`completed` only), extra `headers`, an HMAC `secret` (sent as
+`X-Hukix-Signature`), and a `timeout`. The payload carries the stop
+reason, prompt and result (secret-redacted, truncated), steps, token
+usage and estimated cost, so a chat bot, CI step or phone alert can
+react when a long unattended run finishes. Delivery is best-effort:
+an unreachable endpoint warns once and never fails the task, and
+`--no-network` skips it entirely. Project-supplied entries load only
+in a trusted folder (like hooks), since the payload carries prompt
+and result text. See [Webhook notifications](docs/cli-reference.md#webhook-notifications)
+in the CLI reference for the full payload and entry format.
 
 ## The family
 
