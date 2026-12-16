@@ -7017,6 +7017,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("redirect-map", skills)
         self.assertIn("speed-audit", skills)
         self.assertIn("form-safety", skills)
+        self.assertIn("graphic-design", skills)
         self.assertIn("upload-safety", skills)
         self.assertIn("link-check", skills)
         self.assertIn("mermaid-diagrams", skills)
@@ -7053,6 +7054,7 @@ class TestSkills(unittest.TestCase):
                      "postgres-patterns", "mobile-first",
                      "speed-audit", "image-optimize",
                      "form-safety", "upload-safety",
+                     "graphic-design",
                      "docker-patterns", "motion-graphics", "cache-plan"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
@@ -7203,6 +7205,11 @@ class TestSkills(unittest.TestCase):
         for needle in ('Client validation for speed', 'Server validation for truth', 'one source', 'Inline errors', 'hidden fields', 'tampered', 'Worked example', 'Proof check', 'When NOT to use'):
             self.assertIn(needle, form_safety_body, needle)
         self.assertLessEqual(len(form_safety_body), 16000)
+        # graphic-design (fixes #505): detailed skill —
+        graphic_design_body = skills["graphic-design"]["body"]
+        for needle in ('One message per piece', 'hierarchy', 'thumbnail size', 'two families max', 'safe margins', 'full-size', 'Proof check', 'When NOT to use'):
+            self.assertIn(needle, graphic_design_body, needle)
+        self.assertLessEqual(len(graphic_design_body), 16000)
         # upload-safety (fixes #541): detailed web skill —
         upload_safety_body = skills["upload-safety"]["body"]
         for needle in ('allowlist', 'by content', 'outside the web root', 'random names', 'quotas', 'renamed executable', 'Worked example', 'Proof check', 'When NOT to use'):
@@ -7396,6 +7403,8 @@ class TestSkills(unittest.TestCase):
         self.assertIn("Measure before optimising", out)
         out = la.run_tool(ctx, "use_skill", {"name": "form-safety"})
         self.assertIn("Server validation for truth", out)
+        out = la.run_tool(ctx, "use_skill", {"name": "graphic-design"})
+        self.assertIn("One message per piece", out)
         out = la.run_tool(ctx, "use_skill", {"name": "upload-safety"})
         self.assertIn("Allowlist types by content", out)
         out = la.run_tool(ctx, "use_skill", {"name": "link-check"})
