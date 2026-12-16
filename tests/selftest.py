@@ -977,12 +977,23 @@ class TestFileEditTools(unittest.TestCase):
     TestPriorReadEnforcement and TestStaleWriteProtection. Every test
     drives the real dispatcher (run_tool) so refusal messages, file
     contents and checkpoint state are all checked end to end."""
+class TestCodeMap(unittest.TestCase):
+    """code_map (issue #393): repo structure in one view."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.ctx = la.Context(self.root, auto_yes=True,
                               print_fn=lambda s: None)
+        (self.root / "src" / "deep" / "nested").mkdir(parents=True)
+        (self.root / "src" / "app.py").write_text("print('hi')\n")
+        (self.root / "src" / "deep" / "nested" / "mod.py").write_text("")
+        (self.root / "tests").mkdir()
+        (self.root / "tests" / "test_app.py").write_text("")
+        (self.root / "README.md").write_text("# Demo\n")
+        (self.root / "pyproject.toml").write_text(
+            '[project]\nname = "demo"\n')
+        (self.root / ".env").write_text("SECRET=1\n")
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -1197,6 +1208,58 @@ class TestFileEditTools(unittest.TestCase):
                 result)
         self.assertFalse((self.root / "x.txt").exists())
         self.assertEqual(self.ctx.checkpoints, [])
+    def test_one_view_summary_languages_entries_and_tree(self):
+        out = la.run_tool(self.ctx, "code_map", {})
+        self.assertIn("Code map: .", out)
+        self.assertIn("Files: 5 in 4 directorie(s)", out)
+        self.assertIn("Languages (by extension): .py (3), .md (1), "
+                      ".toml (1)", out)
+        self.assertIn("Entry points / manifests: README.md, "
+                      "pyproject.toml", out)
+        self.assertIn("Top-level layout:", out)
+        self.assertIn("  src: 2 file(s)", out)
+        self.assertIn("  (root files): 2 file(s)", out)
+        self.assertIn("Tree (depth 3):", out)
+        self.assertIn("app.py", out)
+        # Depth 3 collapses src/deep/nested instead of listing mod.py.
+        self.assertIn("nested/ (1 file(s) below)", out)
+        self.assertNotIn("mod.py", out)
+        # Secret-looking files are counted, never named or read.
+        self.assertIn("Skipped: 1 secret-looking file(s) not listed.", out)
+        self.assertNotIn(".env", out)
+        self.assertNotIn("SECRET=1", out)
+        self.assertIn("code_map", la.READ_ONLY_TOOLS)
+        self.assertNotIn("code_map", la.WRITE_TOOLS)
+
+    def test_depth_subdir_and_errors(self):
+        out = la.run_tool(self.ctx, "code_map", {"max_depth": 1})
+        self.assertIn("Tree (depth 1):", out)
+        self.assertIn("src/ (2 file(s) below)", out)
+        out = la.run_tool(self.ctx, "code_map", {"max_depth": 6})
+        self.assertIn("mod.py", out)
+        out = la.run_tool(self.ctx, "code_map", {"path": "src"})
+        self.assertIn("Code map: src", out)
+        self.assertIn("Files: 2 in 2 directorie(s)", out)
+        self.assertIn("app.py", out)
+        out = la.run_tool(self.ctx, "code_map", {"max_depth": 0})
+        self.assertIn("between 1 and 6", out)
+        out = la.run_tool(self.ctx, "code_map", {"max_depth": "x"})
+        self.assertIn("max_depth must be an integer", out)
+        out = la.run_tool(self.ctx, "code_map", {"path": "nope"})
+        self.assertIn("not a directory", out)
+
+    def test_cli_map_command(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = la.main(["map", "--cwd", str(self.root)])
+        self.assertEqual(rc, 0)
+        self.assertIn("Code map: .", out.getvalue())
+        self.assertIn("app.py", out.getvalue())
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = la.main(["map", "--cwd", str(self.root), "--depth", "9"])
+        self.assertEqual(rc, 2)
+        self.assertIn("between 1 and 6", err.getvalue())
 
 
 class TestRepoWiki(unittest.TestCase):
@@ -2947,6 +3010,21 @@ class TestReplCommands(unittest.TestCase):
         result, out = self._run("/explain")
         self.assertTrue(result)
         self.assertIn("error: /explain needs the error text", out)
+    def test_map_command_prints_code_map(self):
+        (self.root / "src").mkdir()
+        (self.root / "src" / "app.py").write_text("print('hi')\n")
+        (self.root / "README.md").write_text("# Demo\n")
+        result, out = self._run("/map")
+        self.assertTrue(result)
+        self.assertIn("Code map: .", out)
+        self.assertIn("src/", out)
+        self.assertIn("app.py", out)
+        result, out = self._run("/codemap src")
+        self.assertTrue(result)
+        self.assertIn("Code map: src", out)
+        result, out = self._run("/map nope")
+        self.assertTrue(result)
+        self.assertIn("error: not a directory", out)
 
     def test_copy_emits_exact_osc52_of_last_response(self):
         self.messages.append({"role": "user", "content": "more"})
