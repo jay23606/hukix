@@ -7051,23 +7051,21 @@ class TestSkills(unittest.TestCase):
         self.assertIn("database-migrations", skills)
         self.assertIn("interface-motion", skills)
         self.assertIn("deep-research", skills)
+        self.assertIn("prompt-optimizer", skills)
+        self.assertIn("ssl-check", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
                      "accessibility", "agent-security-hardening",
                      "self-teacher", "api-connector-builder",
                      "agent-self-evaluation", "detail-team-process",
                      "browser-qa", "error-pages", "security-review",
                      "codebase-onboarding", "deployment-patterns",
-                     "python-testing", "react-patterns",
-                     "python-patterns",
-                     "sitemap-care",
-                     "schema-markup", "admin-panel", "payment-flow",
-                     "human-writing",
-                     "mermaid-diagrams",
+                     "python-testing", "react-patterns", "python-patterns",
+                     "sitemap-care", "schema-markup", "admin-panel",
+                     "payment-flow", "human-writing", "mermaid-diagrams",
                      "research-writing", "arena-review", "redirect-map",
                      "voice-clone", "email-delivery", "route-guard",
-                     "typescript-patterns",
-                     "backup-site", "tdd-workflow", "link-check",
-                     "document-to-markdown",
+                     "typescript-patterns", "backup-site", "tdd-workflow",
+                     "link-check", "document-to-markdown",
                      "postgres-patterns", "git-workflow", "mobile-first",
                      "pixel-art", "database-migrations",
                      "speed-audit", "image-optimize",
@@ -7078,7 +7076,14 @@ class TestSkills(unittest.TestCase):
                      "prompt-optimizer",
                      "verification-loop",
                      "verification-loop", "interface-motion",
-                     "verification-loop", "interface-motion", "deep-research"):
+                     "verification-loop", "interface-motion", "deep-research",
+                     "pixel-art", "database-migrations", "speed-audit",
+                     "image-optimize", "form-safety", "upload-safety",
+                     "graphic-design", "docker-patterns", "motion-graphics",
+                     "cache-plan", "auth-flow", "context-budget",
+                     "video-director", "seo", "verification-loop",
+                     "interface-motion", "deep-research", "prompt-optimizer",
+                     "ssl-check"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -7495,6 +7500,25 @@ class TestSkills(unittest.TestCase):
                        "When NOT to use"):
             self.assertIn(needle, dr_body, needle)
         self.assertLessEqual(len(dr_body), 16000)
+
+        # prompt-optimizer (fixes #526): adapted from ECC, rewritten
+        # for Hukix — goal/constraints/output format, at most three
+        # clarifying questions, user's words kept for names/numbers.
+        prompt_optimizer_body = skills["prompt-optimizer"]["body"]
+        for needle in ('ECC', 'goal', 'constraints', 'output format',
+                       'at most three', 'clarifying questions',
+                       "user's words", 'names and numbers',
+                       'sharpened prompt', 'Worked example',
+                       'Proof check', 'When NOT to use'):
+            self.assertIn(needle, prompt_optimizer_body, needle)
+        self.assertLessEqual(len(prompt_optimizer_body), 16000)
+        ssl_body = skills["ssl-check"]["body"]
+        self.assertIn("30 days", ssl_body)
+        self.assertIn("14 days", ssl_body)
+        self.assertIn("intermediate", ssl_body)
+        self.assertIn("days-to-expiry", ssl_body)
+        self.assertIn("When NOT to use", ssl_body)
+        self.assertLessEqual(len(ssl_body), 16000)
 
     def test_shipped_api_connector_builder_is_hukix_native(self):
         # Adapted from ECC (fixes #406): the shipped skill must name
