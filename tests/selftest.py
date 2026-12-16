@@ -7033,6 +7033,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("image-optimize", skills)
         self.assertIn("mobile-first", skills)
         self.assertIn("docker-patterns", skills)
+        self.assertIn("motion-graphics", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
                      "accessibility", "agent-security-hardening",
                      "self-teacher", "api-connector-builder",
@@ -7051,7 +7052,7 @@ class TestSkills(unittest.TestCase):
                      "postgres-patterns", "mobile-first",
                      "speed-audit", "image-optimize",
                      "form-safety", "upload-safety",
-                     "docker-patterns"):
+                     "docker-patterns", "motion-graphics"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -7320,6 +7321,14 @@ class TestSkills(unittest.TestCase):
                        'When NOT to use'):
             self.assertIn(needle, image_optimize_body, needle)
         self.assertLessEqual(len(image_optimize_body), 16000)
+        # motion-graphics (fixes #507): detailed design skill —
+        mg_body = skills["motion-graphics"]["body"]
+        for needle in ("storyboard", "safe area", "16:9", "9:16",
+                       "proof frame", "original", "Worked example",
+                       "Proof check", "When NOT to use",
+                       "prefers-reduced-motion", "clipped"):
+            self.assertIn(needle, mg_body, needle)
+        self.assertLessEqual(len(mg_body), 16000)
 
     def test_shipped_api_connector_builder_is_hukix_native(self):
         # Adapted from ECC (fixes #406): the shipped skill must name
@@ -7444,6 +7453,10 @@ class TestSkills(unittest.TestCase):
 
         out = la.run_tool(ctx, "use_skill", {"name": "docker-patterns"})
         self.assertIn("multi-stage", out)
+        self.assertIn("When NOT to use", out)
+
+        out = la.run_tool(ctx, "use_skill", {"name": "motion-graphics"})
+        self.assertIn("proof frame", out)
         self.assertIn("When NOT to use", out)
 
     def test_agent_self_evaluation_skill_files(self):
