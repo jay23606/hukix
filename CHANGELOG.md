@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Scan-on-write (fixes #90). After each successful `write_file` or
+  `edit_file` on a code file, Hukix scans that file with Loophalt and
+  appends any critical or high findings, with rule, line and title, to the
+  tool result, so the model can fix them in the next step. Clean files add
+  nothing. Turn it off with `"scan_on_write": false` in `.hukix.json`.
+  Non-code files are not scanned, and when no scanner is installed the
+  write result is unchanged. 7 new selftests.
+
 - `deployment-patterns` skill (fixes #520): new shipped skill
   at `.hukix/skills/deployment-patterns/SKILL.md`, adapted from
   the ECC `deployment-patterns` skill and rewritten from
