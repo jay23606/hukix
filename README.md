@@ -170,6 +170,8 @@ mistakes; six worked examples (`release-notes`, `test-writing`,
 Hukix's Flask, FastAPI, Express and Next.js scaffolds,
 `change-impact`, `api-connector-builder`, and
 `agent-self-evaluation`) ship in the repo.
+mistakes; five worked examples (`release-notes`, `test-writing`,
+`change-impact`, and `future-self-review`) ship in the repo.
 Sub-agent definitions are the same idea for reusable
 agent roles. Three built-in roles ship with the agent — `explore`
 (read-only search that reports back with file:line findings), `plan`
