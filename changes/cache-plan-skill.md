@@ -1,0 +1,1 @@
+- New `cache-plan` skill (fixes #533): hashed static assets cached aggressively and immutably, pages cached by freshness need, private/authenticated responses never shared publicly, and a named invalidation trigger for every cached thing, proved with response headers; registered in the writing-skills guide and covered by the shipped-examples selftests.
