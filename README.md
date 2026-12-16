@@ -628,7 +628,13 @@ per-model price table (docs/cli-reference.md). It also declares
 MCP servers (`mcp_servers`: a stdio `command` with env, or a remote
 `url` with `transport` (`streamable-http`, default, or legacy `sse`)
 and optional `headers`; plus an optional per-call `timeout` in
-seconds, default 60). A remote server behind OAuth declares an
+seconds, default 60). Stdio servers connect lazily by default:
+their tool specs are registered from cached discovery
+(`~/.hukix/mcp-tools-cache.json`) and the process only starts on the
+first call to one of its tools, so an unused or broken server costs
+nothing at launch; a server with no cached tool list connects once to
+discover and cache its tools. Set `"mcp_eager": true` (or per-server
+`"eager": true`) for fail-fast startup. A remote server behind OAuth declares an
 `oauth` block instead of a static `Authorization` header: run
 `hukix mcp login <name>` once (authorisation-code flow with PKCE
 in your browser) and the token is kept in

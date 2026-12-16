@@ -466,6 +466,8 @@ rather than failing the session; `hukix config validate` reports
 its errors, and `hukix doctor` fails its Config check on them.
 | `require_prior_read` | boolean | `true` | Require a file to be read before it can be edited. |
 | `scan_on_write` | boolean | `true` | After each `write_file` / `edit_file` of a code file, run the Loophalt scanner on that file and add any critical/high findings to the tool result. A scanner failure or timeout never fails the write. |
+| `mcp_lazy` | boolean | `true` | Start stdio MCP servers lazily: tools are discovered from the on-disk cache at startup and the server process launches on first use. Set `false` for eager startup. |
+| `mcp_eager` | boolean | `false` | Force eager MCP startup (launch every stdio server and discover tools at session start), overriding `mcp_lazy`. A server entry may also set `"eager": true` / `"lazy": true` per server. |
 | `pricing` | object mapping `"provider/model"` or `"provider"` to `{input, output, cached_input}` USD rates per 1M tokens | built-in price table | Override the per-model prices used for cost estimates (see Cost estimates below). Rates are non-negative numbers; `cached_input` is optional and defaults to the `input` rate. |
 | `diff_summary` | boolean | `true` | Print a plain-language diff summary after each task that changed files (see Diff summary after each task below). `false` turns it off. |
 | `workspace_roots` | array of non-empty path strings | `[]` | Additional multi-repo workspace roots the file tools may address alongside the project root (see Multi-repo workspace below). Relative paths are taken relative to the project root. Config-declared roots only take effect in a trusted folder (see Folder trust below); the `--workspace-root` flag adds roots regardless. |
@@ -568,6 +570,8 @@ also listed per provider in docs/providers.md.
 | `HUKIX_CREDENTIALS_FILE` | `~/.hukix/credentials.json` | Where MCP OAuth tokens are stored (see `hukix mcp login`). |
 | `HUKIX_TRUST_FILE` | `~/.hukix/trusted-folders.json` | Where folder trust is stored (see Folder trust below). |
 | `HUKIX_DEBUG` | unset | When set, retry and debug diagnostics are also written to stderr. |
+| `HUKIX_MCP_CACHE` | — | Path of the lazy-MCP tool-discovery cache file (default `~/.hukix/mcp-tools-cache.json`). |
+| `NEXVORA_MCP_CACHE` | — | Legacy name for `HUKIX_MCP_CACHE`, still honoured. |
 | `NEXVORA_USAGE_LIMIT_WAIT_SECONDS` | — | Legacy name for the usage-limit watchdog wait override, still honoured. |
 | `CI` | unset | When set, a run never prompts for folder trust: an unremembered folder runs untrusted, built-in tools only (see Folder trust below). |
 | `LOOPHALT_SCANNER` | auto-detected | Path to `loophalt.py`; the `--scanner` flag overrides it. |
