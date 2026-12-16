@@ -19713,6 +19713,116 @@ class TestSilentHelper(unittest.TestCase):
         self.assertNotIn("silent_helper", la.READ_ONLY_TOOLS)
 
 
+class TestSilentTests(unittest.TestCase):
+    # Issue #404: silent_tests writes probe tests derived from a
+    # Python module itself (import, public surface, docstring
+    # examples, literal-default calls), runs them quietly, and
+    # surfaces only failures. Approval-gated like run_shell.
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=lambda s: None)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write(self, path, content):
+        p = self.root / path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+
+    def test_quiet_when_probes_pass_and_file_is_kept(self):
+        self.write("calc.py",
+                   '"""Calc.\n\n>>> add(2, 3)\n5\n"""\n\n'
+                   "def add(a=1, b=2):\n"
+                   '    """Add.\n\n    >>> add(10, 5)\n    15\n    """\n'
+                   "    return a + b\n\n"
+                   "class Widget:\n    pass\n\n"
+                   "def _hidden():\n    pass\n")
+        out = la.run_tool(self.ctx, "silent_tests", {"path": "calc.py"})
+        self.assertIn("quiet — 5 probe(s) for calc.py passed", out)
+        self.assertIn("docstring examples", out)
+        generated = (self.root / ".hukix" / "silent-tests"
+                      / "test_silent_calc.py")
+        self.assertTrue(generated.is_file())
+        text = generated.read_text(encoding="utf-8")
+        self.assertIn("test_public_add_is_callable", text)
+        self.assertIn("test_add_runs_with_its_defaults", text)
+        self.assertNotIn("_hidden", text)
+
+    def test_broken_docstring_example_surfaces(self):
+        self.write("bad.py",
+                   "def f():\n"
+                   '    """\n    >>> f()\n    99\n    """\n'
+                   "    return 1\n")
+        out = la.run_tool(self.ctx, "silent_tests", {"path": "bad.py"})
+        self.assertIn("something broke", out)
+        self.assertIn("test_docstring_examples_hold", out)
+        self.assertNotIn("quiet", out)
+
+    def test_default_call_that_raises_surfaces(self):
+        self.write("boom.py",
+                   "def go(x=1):\n    raise RuntimeError('kaboom')\n"
+                   "def main():\n    raise RuntimeError('never probed')\n"
+                   "def needs_arg(x):\n    raise RuntimeError('no')\n")
+        out = la.run_tool(self.ctx, "silent_tests", {"path": "boom.py"})
+        self.assertIn("something broke", out)
+        self.assertIn("kaboom", out)
+        # main() and required-argument functions are never called.
+        self.assertNotIn("never probed", out)
+        generated = (self.root / ".hukix" / "silent-tests"
+                      / "test_silent_boom.py").read_text(
+                          encoding="utf-8")
+        self.assertNotIn("test_main_runs_with_its_defaults", generated)
+        self.assertNotIn("test_needs_arg_runs", generated)
+
+    def test_import_failure_surfaces(self):
+        self.write("broken.py", "raise RuntimeError('at import')\n")
+        out = la.run_tool(self.ctx, "silent_tests",
+                          {"path": "broken.py"})
+        self.assertIn("something broke", out)
+        self.assertIn("at import", out)
+
+    def test_declined_approval_runs_nothing(self):
+        self.write("calc.py", "def add(a=1):\n    return a\n")
+        ctx = la.Context(self.root, auto_yes=False,
+                         print_fn=lambda s: None,
+                         input_fn=lambda prompt: "n")
+        out = la.run_tool(ctx, "silent_tests", {"path": "calc.py"})
+        self.assertIn("user declined", out)
+        self.assertFalse((self.root / ".hukix" / "silent-tests"
+                          / "test_silent_calc.py").exists())
+
+    def test_subdirectory_module_and_errors(self):
+        self.write("pkg/mod.py", "def ok():\n    return True\n")
+        out = la.run_tool(self.ctx, "silent_tests",
+                          {"path": "pkg/mod.py"})
+        self.assertIn("quiet", out)
+        self.assertTrue((self.root / ".hukix" / "silent-tests"
+                         / "test_silent_pkg_mod.py").is_file())
+        self.write("syntax.py", "def broken(:\n")
+        out = la.run_tool(self.ctx, "silent_tests",
+                          {"path": "syntax.py"})
+        self.assertIn("does not parse", out)
+        self.assertIn("path escapes the project root",
+                      la.run_tool(self.ctx, "silent_tests",
+                                  {"path": "../outside.py"}))
+        self.assertIn("not a .py file",
+                      la.run_tool(self.ctx, "silent_tests",
+                                  {"path": "missing.py"}))
+
+    def test_tool_registration(self):
+        self.assertIn("silent_tests", la.TOOL_FUNCS)
+        self.assertIn("silent_tests",
+                      {s["name"] for s in la.TOOL_SPECS})
+        # It writes a file and executes project code: a write tool,
+        # never read-only, so plan mode and read-only roles refuse it.
+        self.assertIn("silent_tests", la.WRITE_TOOLS)
+        self.assertNotIn("silent_tests", la.READ_ONLY_TOOLS)
+        self.assertIn("silent_tests", la.SYSTEM_PROMPT)
+
+
 class TestCostAccounting(unittest.TestCase):
     # Issue #35: session cost accounting — a built-in price table
     # (overridable in config) converts usage to an estimated USD
