@@ -29,6 +29,7 @@ hukix wiki [build|ask|status]               # generate the repo wiki: overview +
 hukix map [path] [--depth N]                # code map: repo structure in one view (summary, languages, entry points, tree)
 hukix knowledge-debt [path]                # measure knowledge debt: the share of public Python code that no docstring explains (see below)
 hukix health [path]                         # Living Code health report: weak parts list on demand (see Tools below)
+hukix release-notes --from v0.1.0 --to v1.0.0 --version v1.0.0  # draft release notes from merged PRs (see below)
 hukix sessions export my-session            # render a saved session as Markdown (see below)
 hukix completions bash                      # print a bash completion script (zsh and fish also available)
 hukix mcp login remote                      # OAuth login for a remote MCP server (hukix mcp logout remote removes the token)
@@ -113,6 +114,7 @@ interactive session.
 | `hukix health [path]` | `--cwd PATH` (default `.`), `--max-findings` `N` (default 20, at most 100) | Print the Living Code health report (issue #360) for `path` (default: the project root) without starting a session: the weak parts of the tree, strongest first, from file evidence only (see Tools below). Exit 0 on success, 2 for a usage error (a missing or non-directory path, or a bad `--max-findings`). |
 | `hukix wiki [build\|ask\|status]` | `--cwd PATH` (default `.`) | Generate the repo wiki (issue #299): index the tree, manifests, entry points and per-directory summaries, cached under `.hukix/wiki/` keyed by git HEAD, and write `.hukix/wiki/overview.md` plus `.hukix/wiki/modules/<module>.md` (one page per top-level module, with a mermaid architecture diagram from the import graph). Steering in `.hukix/wiki.json` excludes paths (`exclude` globs) and forces top-level pages (`top_level` paths). `ask <question>` answers from the index, citing real file paths (and lines for symbols); an answer with no matching source is labelled inference. `status` reports whether the cached index matches the current HEAD. Exit 0 on success, 2 for a usage error. |
 | `hukix knowledge-debt [path]` | `--threshold` N, `--limit` N, `--cwd` PATH (default `.`) | Measure knowledge debt (issue #373) without starting a session: scan the Python files under `path` (default: the project root) and report the share of public modules, classes, functions and methods that no docstring explains, overall and per file, plus the worst files and the unexplained units as `file:line`. Private names (leading underscore) are not counted, and `.gitignore` rules are respected. `--threshold` N sets the maximum acceptable percentage: exit 1 when the debt exceeds it, 0 when it is within budget (or no threshold is given). `--limit` N caps each list (default 15). Exit 2 for a usage error (bad path, invalid threshold). |
+| `hukix release-notes` | `--from REF`, `--to REF`, `--version VERSION`, `--only-prs`, `--output PATH`, `--cwd PATH` (default `.`) | Draft release notes from the merged pull requests between two refs (issue #420): read the merged first-parent history (`--from` exclusive, `--to` inclusive; defaults: the most recent tag before `--to`, and `HEAD`). Squash merges (`feat: ... (#123)`), merge commits (PR title from the commit body) and conventional-commit or bracket prefixes are grouped into Breaking changes, Features, Bug Fixes, Performance, Documentation, Refactoring, Tests, Maintenance and Other changes, each entry keeping its PR number. `--version` sets the heading (default: the `--to` ref when it looks like a version tag, else `Unreleased`); `--only-prs` keeps only entries carrying a PR number; `--output PATH` writes to a file instead of stdout. Refs must be plain tag, branch or SHA names. Exit 0 on success, 2 for a usage error (not a git repository, an unknown ref, an unwritable `--output`). The `release_notes` tool does the same thing inside a session and is read-only. |
 | `hukix run <task...>` | `--detach`, `--cwd PATH` (default `.`) | Run one task: in the foreground exactly like a bare one-shot prompt, or detached in the background with `--detach` (see Detached background runs below). Exit 2 when no provider can be built. |
 | `hukix run <task...>` | `--detach`, `--worktree`, `--cwd PATH` (default `.`) | Run one task: in the foreground exactly like a bare one-shot prompt, or detached in the background with `--detach` (see Detached background runs below). `--worktree` only applies with `--detach` (using it in the foreground is a usage error, exit 2). Exit 2 when no provider can be built. |
 | `hukix runs list` | `--cwd PATH` (default `.`) | List detached background runs, newest first, with status, start time and task. |
@@ -375,6 +377,16 @@ same report without a session, and `/health [path]` in the REPL does
 too. `max_findings` (default 20, at most 100) caps the list length.
 It is read-only, so it stays available in plan mode and to the
 read-only sub-agent roles.
+The `release_notes` tool drafts release notes from the merged pull
+requests between two refs (`from_ref` defaults to the most recent tag
+before `to_ref`, stepping back one commit when `to_ref` is exactly
+that tag; `to_ref` defaults to `HEAD`). It reads only the first-parent
+history, recognises squash merges (`feat: ... (#123)`), merge commits
+(title from the body) and conventional or bracket prefixes, and
+groups the entries the way `hukix release-notes` prints them (see the
+subcommand row above). Refs are validated as plain tag, branch or SHA
+names before they reach git. It is read-only, so it stays available
+in plan mode and to the read-only sub-agent roles.
 
 ## Configuration file (`.hukix.json`)
 

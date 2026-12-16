@@ -13,7 +13,12 @@ never invent a change, a version number or a date.
    the last release tag (or the last `## x.y.z` heading in the
    CHANGELOG when there is no tag). Every Unreleased entry should
    trace to a merged change; flag any entry you cannot trace instead
-   of dropping it silently.
+   of dropping it silently. To draft the merged-PR list itself, use
+   the `release_notes` tool (or `hukix release-notes` from a shell):
+   it reads the merged first-parent history between two refs and
+   groups squash merges, merge commits and conventional prefixes
+   with their PR numbers. Cross-check its draft against the
+   CHANGELOG list above before presenting anything.
 3. Group the notes the way the CHANGELOG does — features first, then
    fixes, then anything else — and write each entry in user-facing
    language: what changed for the user, not which function moved.
