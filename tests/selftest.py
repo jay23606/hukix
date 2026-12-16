@@ -7056,6 +7056,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("ssl-check", skills)
         self.assertIn("reverse-engineering", skills)
         self.assertIn("future-self-review", skills)
+        self.assertIn("api-design", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
                      "accessibility", "agent-security-hardening",
                      "self-teacher", "api-connector-builder",
@@ -7088,7 +7089,8 @@ class TestSkills(unittest.TestCase):
                      "interface-motion", "deep-research", "prompt-optimizer",
                      "ssl-check", "github-ops",
                      "reverse-engineering",
-                     "future-self-review"):
+                     "future-self-review",
+                     "api-design"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -7826,6 +7828,20 @@ class TestSkills(unittest.TestCase):
         out = la.run_tool(ctx, "use_skill",
                           {"name": "future-self-review"})
         self.assertIn("two years", out)
+        out = la.run_tool(ctx, "use_skill", {"name": "api-design"})
+        self.assertIn("/api/v1", out)
+    def test_shipped_api_design_example(self):
+        # The api-design example (adapted from the ECC api-design
+        # skill, rewritten for Hukix) must carry the contract points
+        # a Hukix-built API is held to, stated as steps the agent
+        # follows in this repo's projects, not generic prose.
+        skills = la.load_skills(REPO_ROOT)
+        body = skills["api-design"]["body"]
+        for needle in ("201", "204", "401", "403", "404", "409",
+                       "422", "429", "per_page", "cursor",
+                       "/api/v1", "loophalt_scan", "serve_site"):
+            self.assertIn(needle, body, needle)
+        self.assertIn("REST APIs", skills["api-design"]["description"])
 
     def test_guide_exists_and_matches_examples(self):
         guide = REPO_ROOT / "docs" / "writing-skills.md"
@@ -7836,10 +7852,13 @@ class TestSkills(unittest.TestCase):
                        "change-impact", "api-connector-builder",
                        "agent-self-evaluation", "frontmatter",
                        "reverse-engineering", "future-self-review",
+                       "api-design",
                        "slash command", "common mistakes", "16,000"):
             self.assertIn(needle, lowered, needle)
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn("docs/writing-skills.md", readme)
+        self.assertIn("backend-patterns", readme)
+        self.assertIn("api-design", readme)
 
 
 class TestReverseEngineeringSkill(unittest.TestCase):
