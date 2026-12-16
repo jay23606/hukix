@@ -7014,6 +7014,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("schema-markup", skills)
         self.assertIn("admin-panel", skills)
         self.assertIn("payment-flow", skills)
+        self.assertIn("human-writing", skills)
         self.assertIn("redirect-map", skills)
         self.assertIn("speed-audit", skills)
         self.assertIn("form-safety", skills)
@@ -7044,6 +7045,7 @@ class TestSkills(unittest.TestCase):
                      "python-patterns",
                      "sitemap-care",
                      "schema-markup", "admin-panel", "payment-flow",
+                     "human-writing",
                      "mermaid-diagrams",
                      "research-writing", "arena-review", "redirect-map",
                      "voice-clone", "email-delivery", "route-guard",
@@ -7181,6 +7183,11 @@ class TestSkills(unittest.TestCase):
         for needle in ('full total', 'decline', 'duplicate', 'webhook', 'signature', 'Reconcile', 'When NOT to use'):
             self.assertIn(needle, payment_flow_body, needle)
         self.assertLessEqual(len(payment_flow_body), 16000)
+        # human-writing (fixes #501): detailed skill —
+        human_writing_body = skills["human-writing"]["body"]
+        for needle in ('concrete nouns', 'sentence length', 'filler openers', 'voice sample', 'no source', 'Before:', 'After:', 'Proof check', 'When NOT to use'):
+            self.assertIn(needle, human_writing_body, needle)
+        self.assertLessEqual(len(human_writing_body), 16000)
         # redirect-map (fixes #539): detailed web skill —
         redirect_map_body = skills["redirect-map"]["body"]
         for needle in ('One hop', '301', 'version control', 'loops', 'internal links', 'When NOT to use'):
@@ -7390,6 +7397,8 @@ class TestSkills(unittest.TestCase):
         self.assertIn("audit log", out)
         out = la.run_tool(ctx, "use_skill", {"name": "payment-flow"})
         self.assertIn("full total", out)
+        out = la.run_tool(ctx, "use_skill", {"name": "human-writing"})
+        self.assertIn("concrete nouns", out)
         out = la.run_tool(ctx, "use_skill", {"name": "redirect-map"})
         self.assertIn("One hop", out)
         out = la.run_tool(ctx, "use_skill", {"name": "speed-audit"})
