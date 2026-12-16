@@ -6991,6 +6991,23 @@ class TestSkills(unittest.TestCase):
         self.assertIn("Step 1: check titles.", skills["seo-audit"]["body"])
         self.assertEqual(skills["release"]["description"], "")
 
+    def test_quoted_frontmatter_values_lose_their_quotes(self):
+        base = Path(self.tmp) / ".hukix" / "skills"
+        (base / "quoted.md").write_text(
+            "---\nname: \"pr-review\"\n"
+            "description: 'Use when: a PR needs review'\n---\nReview it.\n",
+            encoding="utf-8")
+        skills = la.load_skills(self.tmp)
+        self.assertIn("pr-review", skills)
+        self.assertEqual(skills["pr-review"]["description"], "Use when: a PR needs review")
+
+    def test_frontmatter_value_keeps_unmatched_or_inner_quotes(self):
+        meta, _ = la._parse_skill(
+            "---\nname: it's\ndescription: \"half\nmodel: a \"b\" c\n---\nbody")
+        self.assertEqual(meta["name"], "it's")
+        self.assertEqual(meta["description"], "\"half")
+        self.assertEqual(meta["model"], "a \"b\" c")
+
     def test_use_skill_tool(self):
         ctx = la.Context(self.tmp, print_fn=lambda s: None)
         ctx.skills = la.load_skills(self.tmp)
