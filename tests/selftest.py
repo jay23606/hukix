@@ -2876,6 +2876,7 @@ class TestTrustScore(unittest.TestCase):
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
+        (self.root / "app.py").unlink(missing_ok=True)
         text = ("import os\nimport sys\n\nDEAD_CONST = 3\n\n"
                 "def dead_helper():\n    return 1\n\n"
                 "def used_helper():\n    return 2\n\n"
@@ -2897,6 +2898,7 @@ class TestTrustScore(unittest.TestCase):
             encoding="utf-8"), text)
 
     def test_used_and_dynamic_references_suppress_candidates(self):
+        (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
@@ -2970,6 +2972,7 @@ class TestTrustScore(unittest.TestCase):
         out = la.run_tool(self.ctx, "code_diet", {"path": ".."})
 
     def test_safe_removal_proven_by_rescan(self):
+        (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
@@ -4349,6 +4352,95 @@ class TestCloudProviders(unittest.TestCase):
                          [{"id": "t1", "name": "grep",
                            "args": {"pattern": "x"}}])
         self.assertEqual(out["usage"], {"input": 7, "output": 4})
+
+
+class TestHukixRename(unittest.TestCase):
+    """Issue #97: Hukix names primary, Nexvora names still load."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self._old_home = os.environ.get("HOME")
+        os.environ["HOME"] = str(self.root / "home")
+        (self.root / "home").mkdir()
+        self.proj = self.root / "proj"
+        self.proj.mkdir()
+
+    def tearDown(self):
+        if self._old_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = self._old_home
+        self.tmp.cleanup()
+
+    def test_hukix_config_preferred_legacy_still_loads(self):
+        (self.proj / ".nexvora.json").write_text(
+            json.dumps({"provider": "ollama"}), encoding="utf-8")
+        la._LEGACY_NOTICES_SHOWN.discard("config")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            cfg = la.load_config(self.proj)
+            la.load_config(self.proj)  # notice is one-time
+        self.assertEqual(cfg.get("provider"), "ollama")
+        self.assertEqual(err.getvalue().count("legacy config"), 1)
+        self.assertIn(".hukix.json", err.getvalue())
+        (self.proj / ".hukix.json").write_text(
+            json.dumps({"provider": "gemini"}), encoding="utf-8")
+        self.assertEqual(la.load_config(self.proj).get("provider"),
+                         "gemini")
+
+    def test_hukix_memory_preferred_legacy_still_loads(self):
+        (self.proj / "NEXVORA.md").write_text("Legacy rule.\\n",
+                                              encoding="utf-8")
+        name, text = la.load_memory(self.proj)
+        self.assertEqual(name, "NEXVORA.md")
+        self.assertIn("Legacy rule", text)
+        (self.proj / "HUKIX.md").write_text("Hukix rule.\\n",
+                                            encoding="utf-8")
+        name, text = la.load_memory(self.proj)
+        self.assertEqual(name, "HUKIX.md")
+        self.assertIn("Hukix rule", text)
+        self.assertNotIn("Legacy rule", text)
+
+    def test_user_memory_hukix_dir_then_legacy_dir(self):
+        legacy = self.root / "home" / ".nexvora"
+        legacy.mkdir()
+        (legacy / "NEXVORA.md").write_text("Legacy user rule.\\n",
+                                           encoding="utf-8")
+        entries = la.load_memory_files(self.proj)
+        self.assertEqual(entries[0][0], "~/.nexvora/NEXVORA.md")
+        current = self.root / "home" / ".hukix"
+        current.mkdir()
+        (current / "HUKIX.md").write_text("Hukix user rule.\\n",
+                                          encoding="utf-8")
+        entries = la.load_memory_files(self.proj)
+        self.assertEqual(entries[0][0], "~/.hukix/HUKIX.md")
+        self.assertIn("Hukix user rule", entries[0][1])
+
+    def test_legacy_session_loads_new_saves_use_hukix_dir(self):
+        legacy = self.root / "home" / ".nexvora" / "sessions"
+        legacy.mkdir(parents=True)
+        (legacy / "old.json").write_text(json.dumps(
+            {"messages": [{"role": "user", "content": "from before"}],
+             "root": str(self.proj.resolve())}), encoding="utf-8")
+        self.assertEqual(la.load_session("old"),
+                         [{"role": "user", "content": "from before"}])
+        self.assertIn("old",
+                      [s["name"] for s in la.list_saved_sessions()])
+        path = la.save_session("new", [{"role": "user", "content": "hi"}],
+                               root=self.proj)
+        self.assertEqual(path.parent,
+                         self.root / "home" / ".hukix" / "sessions")
+        self.assertEqual(
+            {s["name"] for s in la.list_saved_sessions()}, {"old", "new"})
+
+    def test_hukix_entry_point_and_packaging(self):
+        import hukix
+        self.assertIs(hukix.main, la.main)
+        pyproject = (REPO_ROOT / "pyproject.toml").read_text(
+            encoding="utf-8")
+        self.assertIn('hukix = "hukix:main"', pyproject)
+        self.assertIn('nexvora = "hukix:main"', pyproject)
 
 
 class TestV03Features(unittest.TestCase):
