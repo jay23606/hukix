@@ -223,6 +223,10 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   Hukix from the ECC `seo` skill (affaan-m/ECC), rewritten from
   scratch around `site_info`, `site_check`, `serve_site` +
   `browser_qa` and `loophalt_scan`.
+- `ssl-check` — check TLS certificate expiry for every hostname
+  (including `www`, `mail` and `staging`), verify the full chain,
+  confirm renewal automation actually runs and reloads, and alert
+  at 30/14/3 days with a per-hostname report.
 - `api-connector-builder` — add an API connector or provider by
   matching the host repo's existing integration pattern (adapted
   from ECC for Hukix's provider, MCP, tool and plugin surfaces).
