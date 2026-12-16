@@ -46,6 +46,10 @@ documented in the [CLI reference](docs/cli-reference.md).
 An install
 troubleshooting page covers the errors a fresh setup hits:
 [docs/troubleshooting.md](docs/troubleshooting.md).
+documented in the [CLI reference](docs/cli-reference.md). If the
+install fails, see [docs/troubleshooting.md](docs/troubleshooting.md)
+for the common errors (old Python, `externally-managed-environment`,
+`hukix: command not found`, missing scanner) and their fixes.
 
 ## Configure a model
 
