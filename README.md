@@ -128,6 +128,7 @@ hukix --offline "fix the failing tests"     # local models only, no network at a
 hukix --allowed-tools read_file,grep,list_files "explain the auth flow"   # exploration run, no writes or shell
 hukix --disallowed-tools web_search,read_url "update the API docs"        # drop web tools (MCP: full name, e.g. mcp__docs__search)
 hukix --resume my-session                   # pick a saved session back up
+hukix health                                # Living Code health report: weak parts list on demand
 hukix --automate "check PRs every 15m"      # design + save an automation (see below)
 hukix --run-automations                     # run every due automation once (for cron)
 hukix run --detach --worktree "fix the failing tests" # background run isolated in its own git worktree, so parallel runs cannot corrupt each other; its changes come back as .hukix/runs/<id>/changes.patch
@@ -175,6 +176,9 @@ description — `/doctor` (setup checkup), `/plan`,
 `/scan`, `/map` (code map: repo structure in one view; also
 `hukix map [path]`), `/undo` / `/undo-task` (checkpoint rollback of
 the last file change, or of the whole last task),
+description — `/doctor` (setup checkup), `/plan`,
+`/scan`, `/health` (Living Code health report), `/undo` / `/undo-task`
+(checkpoint rollback of the last file change, or of the whole last task),
 `/save` / `/resume`, `/sessions` (list saved sessions with message
 count and model) and `/sessions search <query>` (full-text search over
 saved sessions), `/compact`, `/skills`, `/agents`, `/exit`. `/model` shows
@@ -339,6 +343,7 @@ checked against the parsers in `hukix.py` by the selftest
 | `--depth` | map | `hukix map --depth 2` |
 | `--dry-run` | main | `hukix --dry-run "rename the auth module"` |
 | `--lesson` | diary add | `hukix diary add --lesson "pin the version" "fixed the build"` |
+| `--max-findings` | health | `hukix health --max-findings 10` |
 | `--max-sub-agent-depth` | main | `hukix --max-sub-agent-depth 2 "split the work"` |
 | `--no-promote` | diary add | `hukix diary add --no-promote "scratch note"` |
 | `--offline` | main | `hukix --offline "fix the failing tests"` |
@@ -456,6 +461,7 @@ project-root confinement, on-disk state) in one page.
 | `explain_error` | Error Teacher mode: explain in plain words why an error happened, from the error text alone (a traceback, build or test failure, or shell error), plus an optional note of what was running. Returns what happened, the likely cause, where it was raised when the text names a file, and what to try next. Deterministic and read-only; an error matching no known pattern is reported as unclassified instead of guessed at. Also available in the REPL as `/explain <error>` |
 | `bug_prophecy` | Name the likely next bug with file and line: a deterministic, read-only scan ranks visible risk signals (bare or swallowing `except`, mutable default arguments, `eval`/`exec`, `TODO`/`FIXME`/`HACK` markers, `type: ignore`, empty `catch`, a file that no longer parses, an overlong Python function) and puts the strongest first as `file:line` with the reason and a score. With no signals it says so instead of inventing a prediction |
 | `code_diet` | Find dead-code candidates in Python files with proof, without deleting anything: unused imports, top-level definitions/variables with zero references across the scanned files, and unreachable statements after `return`/`raise`/`break`/`continue`. Every candidate carries file:line and its reference count (string literals, attribute uses and cross-file imports count as references; decorated definitions, `main`, `test_*` functions, TestCase subclasses and `__init__.py` re-exports are never flagged). Read-only: remove one candidate at a time, run the tests, then re-run `code_diet` to prove it is gone |
+| `code_health` | Living Code health report on demand: scan a directory and list its weak parts strongest first (oversized files, TODO/FIXME/HACK/XXX markers with line numbers, long lines; for Python, long functions, deep nesting, wide parameter lists, bare or pass-only except blocks, unparseable files) plus files of 50+ lines with no matching test file. Deterministic thresholds and points are printed with the report; respects `.gitignore`, scans source suffixes only, counts test files without listing them; read-only |
 | `search_code` | Regex search via ripgrep (pure-Python fallback); file:line matches with one line of context, optional glob, respects `.gitignore`, capped at 100 matches |
 | `lsp` | Ask a Python language server (pyright or jedi-language-server, started lazily on first use and shut down with the session) for the definition, references or hover text of the symbol at a 1-based line/column, a file's diagnostics, or a project-wide rename (`new_name`; edits are checkpointed so `/undo` reverts them and edits outside the project root are refused, and rename is blocked in plan mode); locations come back as file:line:column with the source line, capped at 100. Needs a server installed (`pip install pyright` or `pip install jedi-language-server`; override the command with `HUKIX_LSP_PYTHON`) — without one it returns a clear error naming what to install |
 | `run_shell` | Shell commands — approval first unless allowed by config; on Windows runs through PowerShell and the approval shows the full PowerShell invocation; `run_in_background` starts a long command (dev server, build, watcher) and returns a task id at once. Secret-looking environment variables are scrubbed from the command's environment (allowlist by name with `shell_env_allowlist` / `--allow-shell-env`), and `--no-network` blocks outbound network access where the platform supports it |

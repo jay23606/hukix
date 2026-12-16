@@ -2506,6 +2506,8 @@ class TestBugProphecy(unittest.TestCase):
     """bug_prophecy names the likely next bug with file and line (#374)."""
 class TestCodeDiet(unittest.TestCase):
     """code_diet reports dead code with proof and deletes nothing (#372)."""
+class TestCodeHealth(unittest.TestCase):
+    """code_health lists weak parts on demand (issue #360)."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -2792,6 +2794,7 @@ class TestTrustScore(unittest.TestCase):
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
+        (self.root / "app.py").unlink(missing_ok=True)
         text = ("import os\nimport sys\n\nDEAD_CONST = 3\n\n"
                 "def dead_helper():\n    return 1\n\n"
                 "def used_helper():\n    return 2\n\n"
@@ -2813,6 +2816,7 @@ class TestTrustScore(unittest.TestCase):
             encoding="utf-8"), text)
 
     def test_used_and_dynamic_references_suppress_candidates(self):
+        (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
@@ -2868,6 +2872,7 @@ class TestTrustScore(unittest.TestCase):
         out = la.run_tool(self.ctx, "code_diet", {"path": ".."})
 
     def test_safe_removal_proven_by_rescan(self):
+        (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
@@ -2991,6 +2996,106 @@ class TestTrustScore(unittest.TestCase):
     def test_changes_without_a_repo_or_diff_errors(self):
         out = la.run_tool(self.ctx, "trust_score", {})
         self.assertIn("is not inside a git repository", out)
+        self.assertIn("code_health", la.TOOL_FUNCS)
+        names = [s["name"] for s in la.all_tool_specs()]
+        self.assertIn("code_health", names)
+        self.assertIn("code_health", la.READ_ONLY_TOOLS)
+        self.assertNotIn("code_health", la.WRITE_TOOLS)
+
+    def test_weak_parts_ranked_and_test_detection(self):
+        self._write("src/big.py",
+                    "# TODO tidy this module\n"
+                    + "".join("value_%d = %d\n" % (i, i)
+                              for i in range(520)))
+        self._write("src/clean.py",
+                    "# a tested module\n" + "pass\n" * 60)
+        self._write("tests/test_clean.py", "def test_clean():\n    pass\n")
+        out = la.tool_code_health(self.ctx)
+        self.assertIn("Living Code health report for .", out)
+        self.assertIn("1 test files counted, not listed", out)
+        self.assertIn("Largest file: src/big.py (521 lines)", out)
+        self.assertIn("1. src/big.py - 16 pts - 521 lines - large file; "
+                      "1 marker(s) (1 TODO) at lines 1; "
+                      "no matching test file", out)
+        self.assertNotIn("src/clean.py -", out)
+        self.assertIn("Read-only: nothing was written", out)
+
+    def test_python_signals(self):
+        long_body = "".join("    total += 1\n" for _ in range(85))
+        deep = ("def deep(a):\n" + "".join(
+            "    " * (i + 1) + "if a:\n" for i in range(6))
+            + "    " * 7 + "return 1\n    return 0\n")
+        self._write("messy.py",
+                    "def wide(a, b, c, d, e, f, g, h):\n"
+                    "    try:\n"
+                    "        return a\n"
+                    "    except:\n"
+                    "        pass\n"
+                    "\n"
+                    "def swallowing():\n"
+                    "    try:\n"
+                    "        return 1\n"
+                    "    except ValueError:\n"
+                    "        pass\n"
+                    "\n"
+                    + deep + "\n"
+                    "def long_one():\n    total = 0\n" + long_body
+                    + "    return total\n")
+        out = la.tool_code_health(self.ctx)
+        self.assertIn("messy.py -", out)
+        self.assertIn("long function long_one", out)
+        self.assertIn("nested 6 levels deep", out)
+        self.assertIn("has 8 parameters", out)
+        self.assertIn("1 bare except block(s)", out)
+        self.assertIn("except block(s) that only pass", out)
+
+    def test_empty_dir_and_clean_file(self):
+        (self.root / "app.py").unlink(missing_ok=True)
+        out = la.tool_code_health(self.ctx)
+        self.assertIn("Source files scanned: 0", out)
+        self.assertIn("Weak parts: none found by these signals.", out)
+        self._write("tiny.py", "def ok():\n    return 1\n")
+        out = la.tool_code_health(self.ctx)
+        self.assertIn("Source files scanned: 1", out)
+        self.assertIn("Weak parts: none found by these signals.", out)
+        self.assertNotIn("tiny.py -", out)
+
+    def test_refuses_bad_inputs_and_caps_findings(self):
+        out = la.run_tool(self.ctx, "code_health", {"path": "nope"})
+        out = la.run_tool(self.ctx, "code_health", {"path": ".."})
+        out = la.run_tool(self.ctx, "code_health", {"max_findings": 0})
+        self.assertIn("max_findings must be between 1 and 100", out)
+        self._write("a.py", "# TODO one\n")
+        self._write("b.py", "# FIXME two\n")
+        out = la.tool_code_health(self.ctx, max_findings=1)
+        self.assertIn("1. a.py -", out)
+        self.assertIn("1 more weak parts omitted (max_findings=1)", out)
+        self.assertNotIn("2. b.py -", out)
+
+    def test_cli_and_repl(self):
+        self._write("src/weak.py", "# TODO later\n" + "x = 1\n" * 60)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = la.main(["health", "--cwd", str(self.root)])
+        self.assertEqual(rc, 0)
+        self.assertIn("Living Code health report for .", out.getvalue())
+        self.assertIn("src/weak.py -", out.getvalue())
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = la.main(["health", "nope", "--cwd", str(self.root)])
+        self.assertEqual(rc, 2)
+        self.assertIn("needs a directory", err.getvalue())
+        self.ctx.skills = {}
+        provider = ScriptedProvider([])
+        provider.model = "mock-model"
+        session = la.ReplSession(provider, self.ctx, [],
+                                 la.build_system_prompt(self.ctx), {}, 40)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            result = la.handle_repl_command("/health", session)
+        self.assertTrue(result)
+        self.assertIn("Living Code health report for .", out.getvalue())
+        self.assertIn("src/weak.py -", out.getvalue())
 
 
 class TestReadManyFiles(unittest.TestCase):
@@ -19436,7 +19541,8 @@ class TestShellCompletions(unittest.TestCase):
     def test_bash_completes_subcommands_providers_and_sessions(self):
         self.assertEqual(
             self._bash_complete(["hukix", ""], 1),
-            ["completions", "config", "diary", "doctor", "mcp", "plugins",
+            ["completions", "config", "diary", "doctor", "health", "mcp",
+             "plugins",
              "run", "runs", "sessions", "skills", "trust"])
         self.assertEqual(
             self._bash_complete(["hukix", "diary", ""], 2),
