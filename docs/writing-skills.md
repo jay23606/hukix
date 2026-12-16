@@ -58,6 +58,14 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   justified dependency additions, reported by severity with
   file/line references. Adapted for Hukix from the ECC
   `security-review` skill (affaan-m/ECC), rewritten from scratch.
+- `react-patterns` — build or review React/Next.js components
+  in Hukix scaffolds: composition over prop drilling, state
+  lifted only as far as needed, effect discipline (derive,
+  don't sync), keys that survive reordering, and accessible
+  native interactive elements, with an anti-pattern/fix pair
+  rendering the same UI. Adapted for Hukix from the ECC
+  `react-patterns` skill (affaan-m/ECC), rewritten from
+  scratch.
 - `seo-basics` — check titles, descriptions, canonical URLs, crawler
   access and Open Graph previews for public pages, with a worked
   example that connects the delivered HTML to the sitemap.
