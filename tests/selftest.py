@@ -7055,6 +7055,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("prompt-optimizer", skills)
         self.assertIn("ssl-check", skills)
         self.assertIn("reverse-engineering", skills)
+        self.assertIn("future-self-review", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
                      "accessibility", "agent-security-hardening",
                      "self-teacher", "api-connector-builder",
@@ -7086,7 +7087,8 @@ class TestSkills(unittest.TestCase):
                      "video-director", "seo", "verification-loop",
                      "interface-motion", "deep-research", "prompt-optimizer",
                      "ssl-check", "github-ops",
-                     "reverse-engineering"):
+                     "reverse-engineering",
+                     "future-self-review"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -7570,6 +7572,28 @@ class TestSkills(unittest.TestCase):
         self.assertIn("Permission and scope check first", re_body)
         self.assertIn("Refuse clearly", re_body)
         self.assertLessEqual(len(re_body), 16000)
+        self.assertIn("two years",
+                      skills["future-self-review"]["body"])
+
+    def test_future_self_review_skill(self):
+        # Issue #376: the shipped future-self-review skill must load
+        # from the repo root, appear in the catalogue under its
+        # one-line trigger, and carry the cold-start review steps
+        # (reconstruct, trace with file:line, verdict, unknowns).
+        skills = la.load_skills(REPO_ROOT)
+        skill = skills["future-self-review"]
+        for needle in ("two years", "file:line", "Verdict",
+                       "Cold reconstruction", "Tribal knowledge",
+                       "rolled back", "Review only"):
+            self.assertIn(needle, skill["body"], needle)
+        cat = la.skills_catalogue(skills)
+        self.assertIn(f"- future-self-review: {skill['description']}",
+                      cat)
+        ctx = la.Context(self.tmp, print_fn=lambda s: None)
+        ctx.skills = skills
+        out = la.run_tool(ctx, "use_skill",
+                          {"name": "future-self-review"})
+        self.assertIn("Tribal knowledge", out)
 
     def test_shipped_examples_usable_via_use_skill(self):
         ctx = la.Context(self.tmp, print_fn=lambda s: None)
@@ -7797,6 +7821,11 @@ class TestSkills(unittest.TestCase):
         guide = (REPO_ROOT / "docs" / "writing-skills.md").read_text(
             encoding="utf-8")
         self.assertIn("security-skills-batch.md", guide)
+        ctx = la.Context(str(REPO_ROOT), print_fn=lambda s: None)
+        ctx.skills = la.load_skills(REPO_ROOT)
+        out = la.run_tool(ctx, "use_skill",
+                          {"name": "future-self-review"})
+        self.assertIn("two years", out)
 
     def test_guide_exists_and_matches_examples(self):
         guide = REPO_ROOT / "docs" / "writing-skills.md"
@@ -7806,7 +7835,7 @@ class TestSkills(unittest.TestCase):
         for needle in ("release-notes", "test-writing", "backend-patterns",
                        "change-impact", "api-connector-builder",
                        "agent-self-evaluation", "frontmatter",
-                       "reverse-engineering",
+                       "reverse-engineering", "future-self-review",
                        "slash command", "common mistakes", "16,000"):
             self.assertIn(needle, lowered, needle)
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")

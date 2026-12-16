@@ -9,6 +9,8 @@ examples that ship in this repo, how to test a skill locally, and the
 mistakes that keep a skill from ever firing.
 
 Complete examples ship in this repo, under `.hukix/skills/`:
+the `use_skill` tool. This guide covers the format, the five worked
+Five complete examples ship in this repo, under `.hukix/skills/`:
 
 - `release-notes` — draft release notes from git history and the
   CHANGELOG when a release is cut.
@@ -328,6 +330,11 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   before dynamic analysis in an isolated environment, protocol and
   file-format decoding proven with a small parser, and an
   evidence-based report with no credentials.
+- `future-self-review` — review a change as the maintainer returning
+  in two years, with no memory of why it was written: reconstruct
+  the change cold from the repo, trace one path with `file:line`,
+  and report blockers (intent, invariants, rollback, tribal
+  knowledge) before any fix.
 
 Load any one in a session with `use_skill` and read it as the
 finished article before writing your own.
