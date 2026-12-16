@@ -7047,6 +7047,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("prompt-optimizer", skills)
         self.assertIn("verification-loop", skills)
         self.assertIn("pixel-art", skills)
+        self.assertIn("database-migrations", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
                      "accessibility", "agent-security-hardening",
                      "self-teacher", "api-connector-builder",
@@ -7064,7 +7065,7 @@ class TestSkills(unittest.TestCase):
                      "backup-site", "tdd-workflow", "link-check",
                      "document-to-markdown",
                      "postgres-patterns", "git-workflow", "mobile-first",
-                     "pixel-art",
+                     "pixel-art", "database-migrations",
                      "speed-audit", "image-optimize",
                      "form-safety", "upload-safety",
                      "graphic-design",
@@ -7436,6 +7437,19 @@ class TestSkills(unittest.TestCase):
                        "offending tag"):
             self.assertIn(needle, seo_body, needle)
         self.assertLessEqual(len(seo_body), 16000)
+        # database-migrations (fixes #517): adapted from ECC,
+        # rewritten for Hukix — expand-migrate-contract, reversible
+        # down, batched backfill, never edit a shipped migration,
+        # rollback tested up/down/up.
+        dm_body = skills["database-migrations"]["body"]
+        for needle in ("ECC", "expand-migrate-contract",
+                       "zero", "reversible", "backfill", "batches",
+                       "Never edit a shipped migration",
+                       "Test the rollback", "Worked example",
+                       "Proof check", "When NOT to use",
+                       "loophalt_scan"):
+            self.assertIn(needle, dm_body, needle)
+        self.assertLessEqual(len(dm_body), 16000)
 
         # prompt-optimizer (fixes #526): adapted from ECC, rewritten
         # for Hukix — goal/constraints/output format, at most three
@@ -7596,6 +7610,9 @@ class TestSkills(unittest.TestCase):
 
         out = la.run_tool(ctx, "use_skill", {"name": "context-budget"})
         self.assertIn("Checkpoint state before compaction", out)
+        out = la.run_tool(ctx, "use_skill",
+                          {"name": "database-migrations"})
+        self.assertIn("expand-migrate-contract", out)
         self.assertIn("When NOT to use", out)
         out = la.run_tool(ctx, "use_skill", {"name": "e2e-testing"})
         self.assertIn("money path", out)
