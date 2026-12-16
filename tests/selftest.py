@@ -7046,6 +7046,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("e2e-testing", skills)
         self.assertIn("prompt-optimizer", skills)
         self.assertIn("verification-loop", skills)
+        self.assertIn("pixel-art", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
                      "accessibility", "agent-security-hardening",
                      "self-teacher", "api-connector-builder",
@@ -7062,8 +7063,8 @@ class TestSkills(unittest.TestCase):
                      "typescript-patterns",
                      "backup-site", "tdd-workflow", "link-check",
                      "document-to-markdown",
-                     "postgres-patterns", "git-workflow",
-                     "mobile-first",
+                     "postgres-patterns", "git-workflow", "mobile-first",
+                     "pixel-art",
                      "speed-audit", "image-optimize",
                      "form-safety", "upload-safety",
                      "graphic-design",
@@ -7266,6 +7267,23 @@ class TestSkills(unittest.TestCase):
                        'When NOT to use'):
             self.assertIn(needle, mobile_first_body, needle)
         self.assertLessEqual(len(mobile_first_body), 16000)
+
+        # pixel-art (fixes #504): game-ready sprites/icons/tiles at
+        # exact sizes — silhouette first, limited palette with the
+        # colour count stated, hard edges, nearest-neighbour export
+        # never blurred, worked 16x16 example in the body.
+        pixel_art_body = skills["pixel-art"]["body"]
+        for needle in ("16x16", "32x32", "64x64",
+                       "Silhouette first, detail second",
+                       "limited palette", "colour count",
+                       "6 opaque colours plus transparent",
+                       "no anti-aliased edges",
+                       "nearest-neighbour", "never blurred",
+                       "integer multiple", "Worked example",
+                       "Proof check", "When NOT to use",
+                       "Checklist"):
+            self.assertIn(needle, pixel_art_body, needle)
+        self.assertLessEqual(len(pixel_art_body), 16000)
 
         # research-writing (fixes #506): shipped skill — outline
         # before prose, a citation on every factual claim, source
@@ -7500,6 +7518,10 @@ class TestSkills(unittest.TestCase):
         self.assertIn("linking page", out)
         out = la.run_tool(ctx, "use_skill", {"name": "mobile-first"})
         self.assertIn("360px", out)
+        out = la.run_tool(ctx, "use_skill", {"name": "pixel-art"})
+        self.assertIn("Silhouette first, detail second", out)
+        self.assertIn("nearest-neighbour", out)
+        self.assertIn("When NOT to use", out)
         out = la.run_tool(ctx, "use_skill",
                           {"name": "agent-security-hardening"})
         self.assertIn("data, not", out)
