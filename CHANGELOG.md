@@ -209,6 +209,10 @@
   healthy Macs. 1 new selftest pinning workflow/README sync
   (792 total).
 
+- Getting-started guide with first website walkthrough (fixes #411):
+  new `docs/getting-started.md` walks from install and model setup to
+  prompting Hukix to build, scan and preview your first website, and
+  the README links to it.
 - Jupyter notebook support (fixes #275). `read_file` on a `.ipynb`
   file now renders the notebook cell by cell — cell index, cell type
   (code/markdown/raw) and source text — instead of dumping raw JSON
