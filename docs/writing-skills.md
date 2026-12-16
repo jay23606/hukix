@@ -280,6 +280,14 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   integer multiples with nearest-neighbour, never blurred — with
   a worked 16x16 potion icon drawn pixel by pixel in the skill.
 
+- `database-migrations` — change a live schema without downtime:
+  expand-migrate-contract in separate deploys, a reversible `down`
+  written before the `up`, backfills in bounded idempotent batches,
+  never editing a shipped migration, and the rollback tested
+  up/down/up on a scratch database. Adapted for Hukix from the ECC
+  `database-migrations` skill (affaan-m/ECC), rewritten from
+  scratch.
+
 Load any one in a session with `use_skill` and read it as the
 finished article before writing your own.
 
