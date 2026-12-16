@@ -116,6 +116,23 @@ are in [docs/providers.md](docs/providers.md). Inside a session,
 servers, scanner) and links back to that guide; `hukix doctor` runs
 the same checkup without starting a session.
 
+**Coming from another coding agent?** `hukix import` brings an existing
+setup into Hukix: model/provider, MCP servers, hooks, permission rules,
+skills, slash commands, sub-agent definitions and instruction files from
+Claude Code, Codex, Cursor, Copilot/VS Code, Gemini CLI, OpenCode or
+Aider become `.hukix.json`, `.mcp.json`, `.hukix/permissions.json`,
+`.hukix/skills/`, `.hukix/commands/`, `.hukix/agents/` and `HUKIX.md`.
+Existing entries are kept unless `--force`; `--dry-run` only shows the
+plan, and `--user` imports user-level skills, commands, agents and
+memory into `~/.hukix/` instead of the project.
+
+```bash
+hukix import                          # auto-detect every supported agent
+hukix import --from claude            # just Claude Code's settings
+hukix import --from codex --dry-run   # preview a Codex import, write nothing
+hukix import --from cursor --user     # user-level Cursor skills/rules
+```
+
 ## Use it
 
 ```bash
@@ -368,6 +385,7 @@ checked against the parsers in `hukix.py` by the selftest
 | `--text-tool-calls` | main | `hukix --text-tool-calls "fix the tests"` |
 | `--threshold` | knowledge-debt | `hukix knowledge-debt --threshold 20` |
 | `--to` | release-notes | `hukix release-notes --to v1.0.0` |
+| `--user` | main | `hukix --user "prefer short answers"` |
 | `--webhook-url` | main | `hukix --webhook-url https://example.com/hook "build a page"` |
 | `--workspace-root` | main | `hukix --workspace-root ../api "fix both repos"` |
 | `--worktree` | run --detach | `hukix run --detach --worktree "fix the tests"` |
