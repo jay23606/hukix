@@ -13936,7 +13936,9 @@ def _validate_worktree_args(isolation, on_complete):
     return None
 
 
-def _create_worktree(root, index=None):
+def _create_worktree(root, index=None, token=None,
+                     branch_prefix=WORKTREE_BRANCH_PREFIX,
+                     path_prefix="hukix-worktree-", what=None, where=None):
     """Create a scratch worktree of `root` on a fresh branch for a child.
 
     Returns a _Worktree. Raises ToolError when git is missing, `root`
@@ -13944,24 +13946,32 @@ def _create_worktree(root, index=None):
     (for example the repo has no commits yet). The worktree checks out
     the committed HEAD — the parent's uncommitted changes are not
     carried over, which is what makes parallel children independent.
+
+    Sub-agents (issue #62) use the defaults; detached runs (issue #391)
+    pass their run id as `token` with a `hukix/run-` branch prefix, so
+    each parallel run's branch and path name the run it belongs to.
+    `what`/`where` only word the error messages.
     """
+    what = what or "isolation 'worktree'"
+    where = where or "for the sub-agent"
     if shutil.which("git") is None:
-        raise ToolError("isolation 'worktree' needs git on PATH")
+        raise ToolError("%s needs git on PATH" % what)
     try:
         _git(root, ["rev-parse", "--git-dir"])
     except ToolError:
         raise ToolError(
-            "isolation 'worktree' needs a git repository — %s is not "
-            "inside one" % root)
-    token = "%s-%s" % (os.getpid(), secrets.token_hex(4))
+            "%s needs a git repository — %s is not inside one"
+            % (what, root))
+    if token is None:
+        token = "%s-%s" % (os.getpid(), secrets.token_hex(4))
     label = ("-%d" % (index + 1)) if index is not None else ""
-    branch = "%s%s%s" % (WORKTREE_BRANCH_PREFIX, token, label)
-    path = Path(tempfile.gettempdir()) / ("hukix-worktree-" + token)
+    branch = "%s%s%s" % (branch_prefix, token, label)
+    path = Path(tempfile.gettempdir()) / (path_prefix + token)
     try:
         _git(root, ["worktree", "add", str(path), "-b", branch])
     except ToolError as e:
         raise ToolError(
-            "could not create a worktree for the sub-agent: %s" % e)
+            "could not create a worktree %s: %s" % (where, e))
     return _Worktree(path, branch)
 
 
@@ -27585,6 +27595,13 @@ def _build_run_parser():
     run_ap.add_argument("--detach", action="store_true",
                         help="start the task in the background and return "
                              "its run id at once")
+    run_ap.add_argument("--worktree", action="store_true",
+                        help="with --detach: run the task in its own "
+                             "temporary git worktree on a scratch branch "
+                             "(issue #391), so parallel detached runs "
+                             "cannot corrupt each other or the main "
+                             "checkout; the run's changes come back as "
+                             "changes.patch in its run folder")
     run_ap.add_argument("--cwd", default=".",
                         help="project root (default: current directory)")
     run_ap.add_argument("task", nargs="+", help="the task for the agent")
@@ -27993,6 +28010,7 @@ _hukix() {
         run)
             _arguments \\
                 '--detach[start the task in the background]' \\
+                '--worktree[with --detach: run in its own temporary git worktree]' \\
                 '--cwd[project root]:path:_files -/' \\
                 '--help[show help]'
             return
@@ -28063,6 +28081,8 @@ def _fish_completions_script():
             "complete -c %s -n '__fish_seen_subcommand_from skills' -a 'install list update remove'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from plugins' -a 'list validate'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from trust' -a 'status allow revoke'" % cmd,
+            "complete -c %s -n '__fish_seen_subcommand_from run' -l detach" % cmd,
+            "complete -c %s -n '__fish_seen_subcommand_from run' -l worktree" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish'" % cmd,
             "complete -c %s -l provider -a '%s'" % (cmd, providers),
             "complete -c %s -l resume -a '(__hukix_sessions)'" % cmd,
@@ -28159,6 +28179,59 @@ def _write_run_record(ctx, record):
     return path
 
 
+def _finish_run_worktree(ctx, record):
+    """Harvest a detached run's worktree (issue #391), then remove it.
+
+    `ctx` is the caller's original-root context (the run record and
+    its patch live under `<root>/.hukix/runs/<id>/`, never in the
+    worktree). The run's changes vs its HEAD become `changes.patch`
+    in that folder with the diff stat in `worktree_stat`; the
+    worktree and its scratch branch are removed either way, so a
+    finished parallel run is never silently left behind. Idempotent:
+    a run whose worktree was already harvested is left alone. Never
+    raises — cleanup must not fail the reporting around it. Returns a
+    one-line note for the log ("" when the run has no worktree).
+    """
+    info = record.get("worktree")
+    if not isinstance(info, dict) or not info.get("path") \
+            or not info.get("branch") \
+            or record.get("worktree_removed") is True:
+        return ""
+    root = Path(info.get("root") or ctx.root)
+    worktree = _Worktree(Path(info["path"]), info["branch"])
+    try:
+        stat, patch = _worktree_summary(worktree.path)
+    except Exception:
+        stat, patch = "", ""
+    record["worktree_stat"] = stat or None
+    if patch:
+        try:
+            patch_path = _run_dir(ctx, record["id"]) / "changes.patch"
+            patch_path.parent.mkdir(parents=True, exist_ok=True)
+            patch_path.write_text(
+                patch + ("\n" if not patch.endswith("\n") else ""),
+                encoding="utf-8")
+            record["patch"] = "changes.patch"
+        except OSError:
+            record["patch"] = None
+    else:
+        record["patch"] = None
+    try:
+        removed, note = _remove_worktree(root, worktree)
+    except Exception:
+        removed, note = False, (
+            "WARNING: worktree at %s could not be removed — "
+            "delete it with `git worktree remove --force %s`"
+            % (worktree.path, worktree.path))
+    record["worktree_removed"] = bool(removed)
+    if stat:
+        return "worktree changes: %s (%s); %s" % (
+            stat,
+            "patch in changes.patch" if record["patch"] else "no patch",
+            note)
+    return "worktree: no changes made. %s" % note
+
+
 def _run_is_live(record):
     """True while the worker process still exists. On platforms without
     process-group signalling (Windows) a record with no finished_at is
@@ -28190,6 +28263,10 @@ def _refresh_run_record(ctx, record):
         record["finished_at"] = datetime.now().isoformat(timespec="seconds")
         record["stop_reason"] = TURN_INTERRUPTED
         record["summary"] = "detached process exited without writing a report"
+        # A worktree run whose worker died still gets its changes
+        # harvested and its worktree removed here (issue #391), so a
+        # crashed parallel run leaks neither.
+        _finish_run_worktree(ctx, record)
         _write_run_record(ctx, record)
     return record
 
@@ -28212,7 +28289,7 @@ def list_detached_runs(ctx):
 
 
 def start_detached_run(ctx, task, provider_name=None, model=None,
-                       max_steps=40):
+                       max_steps=40, worktree=False):
     """Start a detached run: record it, spawn the worker child, return
     the record.
 
@@ -28222,6 +28299,17 @@ def start_detached_run(ctx, task, provider_name=None, model=None,
     (PYTHONUNBUFFERED so `runs logs` sees output as it happens), and
     it runs in its own process group so `runs stop` can signal the
     whole tree.
+
+    With ``worktree`` (issue #391) the run gets its own temporary git
+    worktree on a scratch branch (see _create_worktree) before the
+    record is written, so several detached runs — and the interactive
+    session in the main checkout — cannot corrupt each other's files.
+    The worktree and branch are named after the run id and recorded
+    in run.json; the worker runs its turn there and harvests its
+    changes as `changes.patch` when it finishes. A parent whose
+    uncommitted changes must be seen should commit (or stash) them
+    first: the worktree starts at HEAD. A spawn failure removes the
+    worktree again rather than leaking it.
     """
     task = (task or "").strip()
     if not task:
@@ -28230,8 +28318,15 @@ def start_detached_run(ctx, task, provider_name=None, model=None,
     # one-shot prompt (the record keeps the expanded task).
     task = expand_file_mentions(ctx, task)
     provider = make_provider(provider_name, model)
-    record = _create_run_record(ctx, task, provider, max_steps=max_steps)
-    run_id = record["id"]
+    run_id = _new_run_id()
+    run_worktree = None
+    if worktree:
+        run_worktree = _create_worktree(
+            ctx.root, token=run_id, branch_prefix="hukix/run-",
+            path_prefix="hukix-worktree-", what="--worktree",
+            where="for detached run %s" % run_id)
+    record = _create_run_record(ctx, task, provider, max_steps=max_steps,
+                                run_id=run_id, worktree=run_worktree)
     log_path = _run_dir(ctx, run_id) / "log.txt"
     env = dict(os.environ, PYTHONUNBUFFERED="1")
     log_fh = open(log_path, "ab")
@@ -28242,6 +28337,13 @@ def start_detached_run(ctx, task, provider_name=None, model=None,
             cwd=str(ctx.root), env=env, stdin=subprocess.DEVNULL,
             stdout=log_fh, stderr=subprocess.STDOUT,
             start_new_session=True)
+    except Exception:
+        if run_worktree is not None:
+            try:
+                _remove_worktree(ctx.root, run_worktree)
+            except Exception:
+                pass
+        raise
     finally:
         log_fh.close()
     record["pid"] = proc.pid
@@ -28249,10 +28351,15 @@ def start_detached_run(ctx, task, provider_name=None, model=None,
     return record
 
 
-def _create_run_record(ctx, task, provider, max_steps=40):
+def _create_run_record(ctx, task, provider, max_steps=40, run_id=None,
+                       worktree=None):
     """The run.json for a new run (shared by start_detached_run and
-    tests that drive the worker in-process)."""
-    run_id = _new_run_id()
+    tests that drive the worker in-process). `worktree` is a _Worktree
+    from _create_worktree (issue #391) or None; its path, branch and
+    the original root are recorded so the worker — and `runs stop` /
+    stale-record reconciliation after a crash — can find it again.
+    """
+    run_id = run_id or _new_run_id()
     record = {
         "id": run_id,
         "task": (task or "").strip(),
@@ -28269,6 +28376,13 @@ def _create_run_record(ctx, task, provider, max_steps=40):
         "usage": {"input": 0, "output": 0},
         "summary": None,
         "log": "log.txt",
+        "worktree": ({"path": str(worktree.path),
+                      "branch": worktree.branch,
+                      "root": str(ctx.root)}
+                     if worktree is not None else None),
+        "patch": None,
+        "worktree_stat": None,
+        "worktree_removed": None,
     }
     _write_run_record(ctx, record)
     return record
@@ -28279,24 +28393,47 @@ def execute_detached_run(ctx, provider, record):
     the standard session plus the run report. The provider is injected
     so tests can drive the worker with the scripted provider; the real
     child builds it from the record. Returns the one-shot exit code.
+
+    A record carrying `worktree` (issue #391, `hukix run --detach
+    --worktree`) runs its turn with ctx.root switched to that
+    worktree, so parallel runs cannot touch each other's files (or
+    the main checkout). Config, the folder-trust decision and the
+    skills/agents catalogue still load from the caller's original
+    root in `record["worktree"]["root"]` — the worktree path is a
+    temp dir that is never in the trusted-folders list, and its
+    committed files may lag the caller's uncommitted config. The
+    tree the agent edits starts at HEAD, like a sub-agent worktree.
+    ctx.root is restored before the session is saved and the report
+    written, so both land under the original root, and the run's
+    changes are harvested as `changes.patch` (_finish_run_worktree).
     """
     ctx.session_name = record["session"]
     print("Detached run %s — task: %s" % (record["id"], record["task"]))
     print("Provider: %s, model: %s" % (record.get("provider"),
                                        record.get("model")))
+    orig_root = ctx.root
+    wt_info = record.get("worktree")
+    work_root = (Path(wt_info["path"]).resolve()
+                 if isinstance(wt_info, dict) and wt_info.get("path")
+                 else orig_root)
+    if work_root != orig_root:
+        print("Worktree: %s (branch %s) — changes return as a patch."
+              % (work_root, wt_info.get("branch")))
     stats = {"steps": 0, "usage": {"input": 0, "output": 0},
              "stop_reason": TURN_PROVIDER_ERROR}
     status, stop_reason, summary = "error", TURN_PROVIDER_ERROR, ""
     exit_code = EXIT_PROVIDER_ERROR
     messages = []
     try:
-        cfg = load_config(ctx.root)
+        cfg = load_config(orig_root)
         # Folder trust (issue #86): a detached run cannot ask, so it
         # loads project-supplied config only when the folder is already
         # remembered trusted; otherwise it runs untrusted, built-in
         # tools only. ctx.trusted is set before build_system_prompt
-        # so project memory follows the same decision.
-        trusted = check_folder_trust(ctx.root, cfg, interactive=False)
+        # so project memory follows the same decision. The decision
+        # is about the caller's folder (issue #391): a worktree path
+        # is a temp dir that is never remembered trusted.
+        trusted = check_folder_trust(orig_root, cfg, interactive=False)
         if not trusted:
             cfg = apply_untrusted_config(cfg)
         ctx.trusted = trusted
@@ -28308,6 +28445,9 @@ def execute_detached_run(ctx, provider, record):
         ctx.skills = load_skills(ctx.root, include_project=trusted)
         load_commands(ctx.root, include_project=trusted)
         ctx.agents = load_agents(ctx.root, include_project=trusted)
+        ctx.skills = load_skills(orig_root, include_project=trusted)
+        load_commands(orig_root, include_project=trusted)
+        ctx.agents = load_agents(orig_root, include_project=trusted)
         # Config hooks plus plugin hooks (issue #70), merged before
         # SessionStart fires below. cfg already had project hooks
         # dropped when untrusted, and apply_plugin_hooks likewise
@@ -28319,6 +28459,10 @@ def execute_detached_run(ctx, provider, record):
         register_plugin_tools(ctx)
         ctx.max_sub_agent_depth = _normalize_max_sub_agent_depth(
             cfg.get("max_sub_agent_depth"))
+        # From here the turn works in the worktree (issue #391): file
+        # and shell tools confine themselves to ctx.root, and the
+        # system prompt's project paths point there too.
+        ctx.root = work_root
         system = build_system_prompt(ctx)
         mcp_servers = connect_mcp_servers(
             cfg, no_network=ctx.no_network,
@@ -28371,6 +28515,14 @@ def execute_detached_run(ctx, provider, record):
         print("error: %s" % e)
     finally:
         finish_background_tasks(ctx, messages)
+    # Worktree runs (issue #391): restore the original root first so
+    # the harvested patch and the run report land in the caller's
+    # .hukix/runs/<id>/, not in the (about to be removed) worktree.
+    if work_root != orig_root:
+        ctx.root = orig_root
+        note = _finish_run_worktree(ctx, record)
+        if note:
+            print(note)
     # The standard session (resumable with --resume run-<id>) plus the
     # run report in run.json.
     try:
@@ -28414,6 +28566,9 @@ def run_detached_child(run_id, root=None):
         record["stop_reason"] = TURN_PROVIDER_ERROR
         record["finished_at"] = datetime.now().isoformat(timespec="seconds")
         record["summary"] = str(e)
+        # A worktree run that never got to its turn still gets its
+        # (empty) worktree removed instead of leaking it (issue #391).
+        _finish_run_worktree(ctx, record)
         _write_run_record(ctx, record)
         print("error: %s" % e)
         print("Run %s error (%s)." % (run_id, TURN_PROVIDER_ERROR))
@@ -28483,6 +28638,11 @@ def stop_detached_run(ctx, run_id):
     record["finished_at"] = datetime.now().isoformat(timespec="seconds")
     record["stop_reason"] = "stopped"
     record["summary"] = "stopped by the user"
+    # The killed worker cannot harvest its own worktree (issue #391):
+    # do it here so its changes survive as changes.patch and the
+    # worktree/branch are removed. A worker that already wrote its
+    # final report returned above with its own harvest done.
+    _finish_run_worktree(ctx, record)
     _write_run_record(ctx, record)
     return ("run %s stopped" % run_id, True)
 
@@ -28536,6 +28696,10 @@ def attach_detached_run(ctx, run_id, out=None, follow=True, timeout=None):
                   "`hukix --resume %s`.\n"
                   % (run_id, record["status"], record.get("stop_reason"),
                      record["session"], record["session"]))
+        if record.get("patch"):
+            out.write("Worktree patch: .hukix/runs/%s/%s — apply with "
+                      "`git apply` in the project root.\n"
+                      % (run_id, record["patch"]))
     out.flush()
     return record
 
@@ -28647,6 +28811,11 @@ def main(argv=None):
         return run_detached_child(args[1])
     if args[:1] == ["run"]:
         run_ns = _build_run_parser().parse_args(args[1:])
+        if run_ns.worktree and not run_ns.detach:
+            print("error: --worktree only applies with --detach "
+                  "(a foreground run works in the main checkout)",
+                  file=sys.stderr)
+            return 2
         if run_ns.detach:
             try:
                 cfg = load_config(run_ns.cwd)
@@ -28661,12 +28830,18 @@ def main(argv=None):
                     ctx, " ".join(run_ns.task),
                     provider_name=cfg.get("provider"),
                     model=cfg.get("model"),
-                    max_steps=int(cfg.get("max_steps") or 40))
+                    max_steps=int(cfg.get("max_steps") or 40),
+                    worktree=run_ns.worktree)
             except ToolError as e:
                 print("error: %s" % e, file=sys.stderr)
                 return 2
             print("Detached run %s started (pid %s)."
                   % (record["id"], record["pid"]))
+            if record.get("worktree"):
+                print("Worktree: %s (branch %s) — its changes come "
+                      "back as changes.patch when the run finishes."
+                      % (record["worktree"]["path"],
+                         record["worktree"]["branch"]))
             print("Logs: hukix runs logs %s — attach: hukix runs "
                   "attach %s — stop: hukix runs stop %s"
                   % (record["id"], record["id"], record["id"]))
@@ -28681,10 +28856,13 @@ def main(argv=None):
             if not records:
                 print("No detached runs in %s." % ctx.root)
             for record in records:
+                task = " ".join((record.get("task") or "").split())[:80]
+                if record.get("worktree"):
+                    task += " [worktree %s]" % (
+                        record["worktree"].get("branch") or "")
                 print("%s  %-12s  %s  %s"
                       % (record["id"], record["status"],
-                         record.get("started_at", ""),
-                         " ".join((record.get("task") or "").split())[:80]))
+                         record.get("started_at", ""), task))
             return 0
         if runs_ns.command == "logs":
             try:
