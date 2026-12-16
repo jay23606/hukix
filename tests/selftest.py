@@ -7040,6 +7040,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("cache-plan", skills)
         self.assertIn("auth-flow", skills)
         self.assertIn("context-budget", skills)
+        self.assertIn("interface-motion", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
                      "accessibility", "agent-security-hardening",
                      "self-teacher", "api-connector-builder",
@@ -7061,7 +7062,7 @@ class TestSkills(unittest.TestCase):
                      "form-safety", "upload-safety",
                      "graphic-design",
                      "docker-patterns", "motion-graphics", "cache-plan", "auth-flow",
-                     "context-budget"):
+                     "context-budget", "interface-motion"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -7375,6 +7376,13 @@ class TestSkills(unittest.TestCase):
             self.assertIn(needle, context_budget_body, needle)
         self.assertLessEqual(len(context_budget_body), 16000)
 
+        # interface-motion (fixes #503): detailed design skill — interruptible,
+        # reduced-motion-safe UI motion, transform/opacity only.
+        interface_motion_body = skills["interface-motion"]["body"]
+        for needle in ('prefers-reduced-motion', 'transform', 'opacity', 'interruptible', '--motion-duration', 'what changed?', 'Worked example', 'Proof check', 'When NOT to use', 'loophalt_scan'):
+            self.assertIn(needle, interface_motion_body, needle)
+        self.assertLessEqual(len(interface_motion_body), 16000)
+
     def test_shipped_api_connector_builder_is_hukix_native(self):
         # Adapted from ECC (fixes #406): the shipped skill must name
         # Hukix's own integration surfaces, not ECC's generic
@@ -7518,6 +7526,10 @@ class TestSkills(unittest.TestCase):
 
         out = la.run_tool(ctx, "use_skill", {"name": "context-budget"})
         self.assertIn("Checkpoint state before compaction", out)
+        self.assertIn("When NOT to use", out)
+
+        out = la.run_tool(ctx, "use_skill", {"name": "interface-motion"})
+        self.assertIn("prefers-reduced-motion", out)
         self.assertIn("When NOT to use", out)
 
     def test_agent_self_evaluation_skill_files(self):
