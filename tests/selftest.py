@@ -7039,6 +7039,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("motion-graphics", skills)
         self.assertIn("cache-plan", skills)
         self.assertIn("auth-flow", skills)
+        self.assertIn("context-budget", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
                      "accessibility", "agent-security-hardening",
                      "self-teacher", "api-connector-builder",
@@ -7059,7 +7060,8 @@ class TestSkills(unittest.TestCase):
                      "speed-audit", "image-optimize",
                      "form-safety", "upload-safety",
                      "graphic-design",
-                     "docker-patterns", "motion-graphics", "cache-plan", "auth-flow"):
+                     "docker-patterns", "motion-graphics", "cache-plan", "auth-flow",
+                     "context-budget"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -7366,6 +7368,13 @@ class TestSkills(unittest.TestCase):
             self.assertIn(needle, auth_flow_body, needle)
         self.assertLessEqual(len(auth_flow_body), 16000)
 
+        # context-budget (fixes #525): adapted from ECC, rewritten for
+        # Hukix — measure, summarise, drop stale, checkpoint.
+        context_budget_body = skills["context-budget"]["body"]
+        for needle in ('ECC', 'Measure before assuming', 'Summarise tool output', 'stale exploration', 'Checkpoint state before compaction', 'Worked example', 'Proof check', 'When NOT to use', 'loophalt_scan'):
+            self.assertIn(needle, context_budget_body, needle)
+        self.assertLessEqual(len(context_budget_body), 16000)
+
     def test_shipped_api_connector_builder_is_hukix_native(self):
         # Adapted from ECC (fixes #406): the shipped skill must name
         # Hukix's own integration surfaces, not ECC's generic
@@ -7505,6 +7514,10 @@ class TestSkills(unittest.TestCase):
 
         out = la.run_tool(ctx, "use_skill", {"name": "auth-flow"})
         self.assertIn("HttpOnly", out)
+        self.assertIn("When NOT to use", out)
+
+        out = la.run_tool(ctx, "use_skill", {"name": "context-budget"})
+        self.assertIn("Checkpoint state before compaction", out)
         self.assertIn("When NOT to use", out)
 
     def test_agent_self_evaluation_skill_files(self):
