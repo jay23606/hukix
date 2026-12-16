@@ -234,6 +234,13 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   drop stale exploration, and checkpoint state before
   compaction. Adapted for Hukix from the ECC `context-budget`
   skill (affaan-m/ECC), rewritten from scratch.
+- `deep-research` — answer a question from sources, not memory:
+  plan the sub-questions first, prefer primary sources, read
+  passages rather than snippets, cross-check every load-bearing
+  claim on two independent sources, cite inline per claim, and
+  end with an explicit list of what could not be verified.
+  Adapted for Hukix from the ECC `deep-research` skill
+  (affaan-m/ECC), rewritten from scratch.
 
 Load any one in a session with `use_skill` and read it as the
 finished article before writing your own.
