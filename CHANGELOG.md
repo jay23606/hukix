@@ -184,6 +184,13 @@
   by script) and appends a system-prompt instruction for the turn
   so the model answers in that language. English and unmatched
   text is unchanged. 16 new selftests.
+- Pair memory (fixes #416). The `remember_fix` tool saves one
+  problem/fix pair to `~/.hukix/pair-memory.md` (plain Markdown the
+  user can edit or delete), user-level so it follows the user across
+  projects; every session recalls the pairs, even in an untrusted
+  folder, and `/pair-memory` lists them with their origin. Secrets are
+  refused like auto-memory, and the store is capped and deduplicated.
+  8 new selftests.
 
 - `.gitignore` leading-slash patterns now work: `/generated/` and
   `/root-only.txt` anchor to the project root (and `!/important.log`
