@@ -18570,6 +18570,70 @@ def _tool_mistake(name, result):
     return None
 
 
+# Issue #365: user language. Signature words are distinctive
+# everyday words for the listed languages; detect_user_language
+# scores the turn's user text against them (no dependency).
+_USER_LANGUAGE_SIGNATURES = (
+    ("German", ("der", "die", "das", "und", "nicht", "für", "mit",
+                 "werden", "ein", "eine", "als", "auf", "aus", "dem",
+                 "den", "ist", "sind")),
+    ("French", ("le", "la", "les", "et", "est", "dans", "pas", "pour",
+                 "avec", "une", "des", "qui", "sur", "ne", "ce",
+                 "cette")),
+    ("Spanish", ("el", "los", "para", "con", "una", "es", "por",
+                  "como", "muy", "todo", "más")),
+    ("Italian", ("il", "non", "per", "con", "una", "che", "nel",
+                  "del", "è")),
+    ("Dutch", ("de", "het", "niet", "voor", "met", "een", "dat",
+                "zijn", "aan", "ook", "van")),
+    ("Portuguese", ("não", "para", "con", "uma", "que", "em", "do",
+                     "da", "os")),
+)
+
+
+def _script_language(text):
+    """Language for unambiguous non-Latin scripts, or None."""
+    if any("\u0400" <= c <= "\u04ff" for c in text):
+        return "Russian"
+    if any("\u3040" <= c <= "\u30ff" for c in text):
+        return "Japanese"
+    if any("\u4e00" <= c <= "\u9fff" for c in text):
+        return "Chinese"
+    if any("\uac00" <= c <= "\ud7af" for c in text):
+        return "Korean"
+    return None
+
+
+def detect_user_language(text):
+    """Best-effort language of a piece of user text (issue #365).
+
+    Returns a language name (e.g. "German") for non-English text
+    that shows a signature word, or None when the text looks
+    English or does not match any signature. Cyrillic, CJK and
+    Hangul scripts are detected by script alone; the word
+    signatures only cover a handful of languages.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return None
+    script_lang = _script_language(text)
+    if script_lang is not None:
+        return script_lang
+    words = set(w.lower() for w in re.findall(r"\w+", text))
+    best_lang = None
+    best_score = 0
+    for lang, sigs in _USER_LANGUAGE_SIGNATURES:
+        score = sum(1 for s in sigs if s in words)
+        if score > best_score:
+            best_lang, best_score = lang, score
+    return best_lang if best_score > 0 else None
+
+
+def _user_language_system_note(lang):
+    """System-prompt text that asks the model to answer in `lang`."""
+    return ("\n\nUser language: the user's message is in %s. "
+            "Answer the user's questions in %s." % (lang, lang))
+
+
 def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
                stats=None, max_budget_usd=None, session_token_budget=None,
                task_token_budget=None, task_budget_usd=None,
@@ -18641,6 +18705,14 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
     spent the step budget stops with "step_cap" instead of making
     another provider call of its own.
     """
+    # Issue #365: answer in the language the user asked in. Detect
+    # the language of the turn's user text and, when it is not
+    # English, append an instruction to the effective system prompt
+    # so the model answers in that language.
+    lang = detect_user_language(user_text)
+    if lang is not None:
+        base_system = system if system is not None else SYSTEM_PROMPT
+        system = base_system + _user_language_system_note(lang)
     ctx.provider = provider
     ctx.max_budget_usd = max_budget_usd
     ctx.session_token_budget = session_token_budget

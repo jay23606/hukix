@@ -343,6 +343,13 @@ checked against the parsers in `hukix.py` by the selftest
 ## Getting started
 Read the [getting-started guide](docs/getting-started.md) for a walkthrough
 of building your first website with Hukix, from prompt to live preview.
+The user's language is followed: when the prompt is written in a
+language other than English, Hukix detects the language (German,
+French, Spanish, Italian, Dutch and Portuguese via everyday
+signature words; Cyrillic, Chinese, Japanese and Korean by script)
+and adds a system-prompt instruction for that turn so the model
+answers in the language the user asked in. English and unmatched
+prompts are unchanged.
 
 ## VS Code extension
 
