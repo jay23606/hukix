@@ -7042,6 +7042,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("auth-flow", skills)
         self.assertIn("context-budget", skills)
         self.assertIn("video-director", skills)
+        self.assertIn("seo", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
                      "accessibility", "agent-security-hardening",
                      "self-teacher", "api-connector-builder",
@@ -7064,7 +7065,7 @@ class TestSkills(unittest.TestCase):
                      "form-safety", "upload-safety",
                      "graphic-design",
                      "docker-patterns", "motion-graphics", "cache-plan", "auth-flow",
-                     "context-budget", "video-director"):
+                     "context-budget", "video-director", "seo"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -7385,6 +7386,20 @@ class TestSkills(unittest.TestCase):
         for needle in ('ECC', 'Measure before assuming', 'Summarise tool output', 'stale exploration', 'Checkpoint state before compaction', 'Worked example', 'Proof check', 'When NOT to use', 'loophalt_scan'):
             self.assertIn(needle, context_budget_body, needle)
         self.assertLessEqual(len(context_budget_body), 16000)
+        # seo (fixes #516): adapted from ECC, rewritten for Hukix —
+        # unique title/meta, canonicals, sitemap/robots agreement,
+        # internal linking, JSON-LD matching visible content, no
+        # keyword stuffing, pass/fail checklist quoting the tag.
+        seo_body = skills["seo"]["body"]
+        for needle in ("ECC", "canonical", "sitemap", "robots",
+                       "structured data", "JSON-LD",
+                       "keyword stuffing", "internal linking",
+                       "unique title", "meta description",
+                       "When NOT to use", "site_check", "site_info",
+                       "browser_qa", "serve_site", "loophalt_scan",
+                       "offending tag"):
+            self.assertIn(needle, seo_body, needle)
+        self.assertLessEqual(len(seo_body), 16000)
 
     def test_shipped_api_connector_builder_is_hukix_native(self):
         # Adapted from ECC (fixes #406): the shipped skill must name
@@ -7533,6 +7548,10 @@ class TestSkills(unittest.TestCase):
 
         out = la.run_tool(ctx, "use_skill", {"name": "video-director"})
         self.assertIn("story bible", out)
+        self.assertIn("When NOT to use", out)
+        out = la.run_tool(ctx, "use_skill", {"name": "seo"})
+        self.assertIn("site_check", out)
+        self.assertIn("canonical", out)
         self.assertIn("When NOT to use", out)
 
     def test_agent_self_evaluation_skill_files(self):
