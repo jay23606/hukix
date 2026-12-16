@@ -79,6 +79,12 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   native interactive elements, with an anti-pattern/fix pair
   rendering the same UI. Adapted for Hukix from the ECC
   `react-patterns` skill (affaan-m/ECC), rewritten from
+- `github-ops` — run the GitHub queue: a small label
+  taxonomy, duplicate search before filing, PRs linked with
+  `Fixes #n`, review requested from the area owner, and stale
+  issues handled without closing real bugs. Adapted for Hukix
+  from the ECC `github-ops` skill (affaan-m/ECC), rewritten
+  from scratch.
 - `seo-basics` — check titles, descriptions, canonical URLs, crawler
   access and Open Graph previews for public pages, with a worked
   example that connects the delivered HTML to the sitemap.
