@@ -1,0 +1,1 @@
+- New `auth-flow` skill (fixes #532): secure cookie flags (HttpOnly, Secure, SameSite), session rotation on login and privilege change, real logout that invalidates server-side, expiry that warns before destroying work, and rate-limited login attempts with uniform errors; registered in the writing-skills guide and covered by the shipped-examples selftests.
