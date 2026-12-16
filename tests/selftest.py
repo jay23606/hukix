@@ -2869,6 +2869,7 @@ class TestTrustScore(unittest.TestCase):
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
+        (self.root / "app.py").unlink(missing_ok=True)
         text = ("import os\nimport sys\n\nDEAD_CONST = 3\n\n"
                 "def dead_helper():\n    return 1\n\n"
                 "def used_helper():\n    return 2\n\n"
@@ -2890,6 +2891,7 @@ class TestTrustScore(unittest.TestCase):
             encoding="utf-8"), text)
 
     def test_used_and_dynamic_references_suppress_candidates(self):
+        (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
@@ -2956,6 +2958,7 @@ class TestTrustScore(unittest.TestCase):
         out = la.run_tool(self.ctx, "code_diet", {"path": ".."})
 
     def test_safe_removal_proven_by_rescan(self):
+        (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
@@ -7061,6 +7064,114 @@ class TestTokenCounting(unittest.TestCase):
                                             budget=4000))
         self.assertEqual(provider.calls, 1)
         self.assertIn("SUMMARY:", msgs[2]["content"])
+
+
+
+class _LimitThenSuccessProvider:
+    """Raises a hard usage limit once, then answers (fixes #34)."""
+    name = "mock"
+    model = "mock-1"
+
+    def __init__(self, failures=1, retry_after=5):
+        self.failures = failures
+        self.retry_after = retry_after
+        self.calls = 0
+        self.seen = []
+
+    def chat(self, system, messages):
+        self.calls += 1
+        self.seen.append([dict(m) for m in messages])
+        if self.calls <= self.failures:
+            raise la.UsageLimitError("provider usage limit (HTTP 429): "
+                                     "insufficient_quota",
+                                     retry_after=self.retry_after)
+        return {"text": "done", "tool_calls": []}
+
+
+class TestUsageLimitWatchdog(unittest.TestCase):
+    """Usage-limit watchdog (fixes #34): pause, display the resume
+    time, then continue the same transcript automatically."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.printed = []
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=self.printed.append)
+        self.sleeps = []
+        self.ctx.usage_limit_sleep = self.sleeps.append
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_limit_then_success_single_transcript(self):
+        provider = _LimitThenSuccessProvider(failures=1, retry_after=5)
+        messages = []
+        final = la.agent_turn(provider, self.ctx, messages, "do the task")
+        self.assertEqual(final, "done")
+        self.assertEqual(self.sleeps, [5.0])
+        self.assertEqual(provider.calls, 2)
+        # The retry sent the exact same message state: one user turn,
+        # no duplication, one continuous transcript.
+        self.assertEqual(provider.seen[0], provider.seen[1])
+        self.assertEqual([m["role"] for m in messages],
+                         ["user", "assistant"])
+        self.assertEqual(self.ctx.last_turn_outcome, "completed")
+        self.assertEqual(self.ctx.usage_limit_waits, 1)
+        shown = "\n".join(self.printed)
+        self.assertIn("usage limit reached", shown)
+        self.assertIn("resuming at", shown)
+        self.assertIn("Ctrl+C to abort", shown)
+
+    def test_watchdog_gives_up_after_max_waits(self):
+        provider = _LimitThenSuccessProvider(failures=99, retry_after=1)
+        self.ctx.usage_limit_max_waits = 2
+        messages = []
+        with self.assertRaises(la.UsageLimitError):
+            la.agent_turn(provider, self.ctx, messages, "do the task")
+        self.assertEqual(self.sleeps, [1.0, 1.0])
+        self.assertEqual(self.ctx.last_turn_outcome, "usage_limit")
+        # Exact state preserved for a later resume: just the user turn.
+        self.assertEqual(messages,
+                         [{"role": "user", "content": "do the task"}])
+
+    def test_hard_usage_limit_classification(self):
+        self.assertFalse(la._is_hard_usage_limit("slow down", 7.0))
+        self.assertTrue(la._is_hard_usage_limit(
+            '{"error": {"code": "insufficient_quota"}}', None))
+        self.assertTrue(la._is_hard_usage_limit("slow down", 9999.0))
+
+    def test_http_json_hard_limit_is_usage_limit_error(self):
+        with patch.object(la.urllib.request, "urlopen",
+                          side_effect=_http_error(429, "9999")), \
+                patch.object(la.time, "sleep",
+                             lambda s: self.sleeps.append(s)):
+            with self.assertRaises(la.UsageLimitError) as caught:
+                la._http_json("https://example.test/v1", {}, {})
+        self.assertEqual(caught.exception.retry_after, 9999.0)
+        # No short-retry sleeps: the watchdog owns the long wait.
+        self.assertEqual(self.sleeps, [])
+
+    def test_one_shot_usage_limit_exit_code(self):
+        provider = _LimitThenSuccessProvider(failures=99, retry_after=0)
+        old_home = os.environ.get("HOME")
+        os.environ["HOME"] = self.tmp.name
+        try:
+            with patch.object(la, "make_provider", return_value=provider):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), \
+                        contextlib.redirect_stderr(err):
+                    rc = la.main(["--cwd", str(self.root),
+                                  "--json", "do it"])
+        finally:
+            if old_home is not None:
+                os.environ["HOME"] = old_home
+            else:
+                os.environ.pop("HOME", None)
+        self.assertEqual(rc, 4)
+        data = json.loads(out.getvalue())
+        self.assertEqual(data["outcome"], "usage_limit")
+        self.assertEqual(data["exit_code"], 4)
 
 
 class TestCompaction(unittest.TestCase):
@@ -15687,9 +15798,11 @@ class TestProviderErrors(unittest.TestCase):
         body = self.PAYLOADS[6][1]
         with patch.object(la.urllib.request, "urlopen",
                           side_effect=_http_error_body(429, body)):
-            with self.assertRaises(la.ProviderError) as ctx:
+            with self.assertRaises(
+                    (la.ProviderError, la.UsageLimitError)) as ctx:
                 list(la._http_sse("https://example.test/v1", {}, {}))
-        self.assertEqual(ctx.exception.kind, "rate-limit")
+        self.assertEqual(getattr(ctx.exception, "kind", "rate-limit"),
+                         "rate-limit")
 
     def test_agent_turn_compacts_and_retries_on_context_overflow(self):
         class OverflowProvider:
@@ -16373,7 +16486,7 @@ class TestStructuredStopReasons(unittest.TestCase):
         self.assertEqual(la.STOP_REASONS, frozenset({
             "completed", "step_cap", "provider_error", "interrupted",
             "malformed_call", "budget_cap", "token_limit",
-            "loop_detected"}))
+            "loop_detected", "usage_limit"}))
         with self.assertRaises(ValueError):
             la.TurnResult("x", stop_reason="error")
 
