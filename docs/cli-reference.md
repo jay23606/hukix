@@ -572,6 +572,9 @@ also listed per provider in docs/providers.md.
 | `HUKIX_DEBUG` | unset | When set, retry and debug diagnostics are also written to stderr. |
 | `HUKIX_MCP_CACHE` | — | Path of the lazy-MCP tool-discovery cache file (default `~/.hukix/mcp-tools-cache.json`). |
 | `NEXVORA_MCP_CACHE` | — | Legacy name for `HUKIX_MCP_CACHE`, still honoured. |
+| `NEXVORA_EMBEDDING_BASE_URL` | — | Legacy name for the semantic-search embedding endpoint, still honoured. |
+| `NEXVORA_EMBEDDING_API_KEY` | — | Legacy name for the semantic-search embedding API key, still honoured. |
+| `NEXVORA_EMBEDDING_MODEL` | — | Legacy name for the semantic-search embedding model, still honoured. |
 | `NEXVORA_USAGE_LIMIT_WAIT_SECONDS` | — | Legacy name for the usage-limit watchdog wait override, still honoured. |
 | `CI` | unset | When set, a run never prompts for folder trust: an unremembered folder runs untrusted, built-in tools only (see Folder trust below). |
 | `LOOPHALT_SCANNER` | auto-detected | Path to `loophalt.py`; the `--scanner` flag overrides it. |
@@ -600,6 +603,9 @@ also listed per provider in docs/providers.md.
 | `LMSTUDIO_BASE_URL` | `http://localhost:1234/v1` | Base URL of the LM Studio server for the `lmstudio` preset (no API key needed). |
 | `LLAMACPP_BASE_URL` | `http://localhost:8080/v1` | Base URL of the llama.cpp server for the `llamacpp` preset (no API key needed). |
 | `VLLM_BASE_URL` | `http://localhost:8000/v1` | Base URL of the vLLM server for the `vllm` preset (no API key needed). |
+| `HUKIX_EMBEDDING_BASE_URL` | `OPENAI_BASE_URL`, else OpenAI when `OPENAI_API_KEY` is set | OpenAI-compatible `/embeddings` endpoint for `build_index` / `semantic_search`; a local model server works and needs no key. |
+| `HUKIX_EMBEDDING_MODEL` | `text-embedding-3-small` | Embedding model for the semantic index; changing it re-embeds every file on the next `build_index`. |
+| `HUKIX_EMBEDDING_API_KEY` | `OPENAI_API_KEY` | Key for the embedding endpoint when it differs from the chat provider's. |
 
 ## Project memory and `/init`
 
