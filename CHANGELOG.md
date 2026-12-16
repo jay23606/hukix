@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- `deployment-patterns` skill (fixes #520): new shipped skill
+  at `.hukix/skills/deployment-patterns/SKILL.md`, adapted from
+  the ECC `deployment-patterns` skill and rewritten from
+  scratch — preview deploy before production, environment
+  parity, rollback plan stated before deploying, migrations
+  ordered around the deploy, post-deploy smoke test with
+  expected output; registered in `docs/writing-skills.md` and
+  asserted by the shipped-examples selftest.
+
 - `security-review` skill (fixes #515): new shipped skill at
   `.hukix/skills/security-review/SKILL.md`, adapted from the ECC
   `security-review` skill and rewritten from scratch — three-line

@@ -58,6 +58,14 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   justified dependency additions, reported by severity with
   file/line references. Adapted for Hukix from the ECC
   `security-review` skill (affaan-m/ECC), rewritten from scratch.
+- `deployment-patterns` — deploy a built site safely: preview
+  deploy before production, environment parity checked by
+  variable name, the rollback plan stated before deploying,
+  migrations ordered expand-then-contract around the switch,
+  and a post-deploy smoke test against the live URL with
+  expected output. Adapted for Hukix from the ECC
+  `deployment-patterns` skill (affaan-m/ECC), rewritten from
+  scratch.
 - `seo-basics` — check titles, descriptions, canonical URLs, crawler
   access and Open Graph previews for public pages, with a worked
   example that connects the delivered HTML to the sitemap.
