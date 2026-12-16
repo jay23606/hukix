@@ -1436,6 +1436,16 @@ TOOL_SPECS = [
         },
     },
     {
+        "name": "context_status",
+        "description": ("Report how much of the context budget this conversation is using: "
+                        "estimated tokens used and remaining, and the compaction threshold. "
+                        "Uses the same token counter compaction uses, so the numbers match "
+                        "when compaction will actually trigger. Call it before starting a "
+                        "large piece of work in a long session."),
+        "properties": {},
+        "required": [],
+    },
+    {
         "name": "make_automation",
         "description": ("Create a scheduled automation for this project: a job spec saved to "
                         ".hukix/automations/<name>.json. The schedule is an interval like "
@@ -1788,6 +1798,10 @@ class Context:
         self.manual_checkpoints = []
         self._manual_checkpoint_seq = 0
         self.todos = []
+        # Live transcript (fixes #11): agent_turn points this at the
+        # caller's message list so the context_status tool can report
+        # on the conversation it is actually running in.
+        self.messages = []
         # Existing-project detection (issue #94): the detected stack
         # dict from detect_project, recorded once per session by
         # build_system_prompt / the project_detect tool so planning
@@ -15371,6 +15385,22 @@ def _fold_child_totals(ctx, child):
                               + getattr(child, "usage_unpriced", 0))
 
 
+def tool_context_status(ctx):
+    """Context budget visibility for the model (fixes #11).
+
+    Reports estimated tokens used/remaining and the compaction
+    threshold, all from _context_status — the same counter and budget
+    the context guard and compaction use, never a second estimate.
+    """
+    status = _context_status(getattr(ctx, "messages", None) or [],
+                             getattr(ctx, "provider", None))
+    return ("context: ~%d of %d tokens used (%d%%), ~%d remaining; "
+            "compaction triggers above %d tokens (%d messages)"
+            % (status["used"], status["budget"], status["percent"],
+               status["remaining"], status["threshold"],
+               status["messages"]))
+
+
 def _run_child_agent(ctx, task, steps, index=None, agent=None,
                      isolation=None, on_complete="patch", model=None):
     """Run one sub-agent turn in a fresh context (own messages, todos and
@@ -16312,6 +16342,7 @@ TOOL_FUNCS = {
     "silent_helper": tool_silent_helper,
     "silent_tests": tool_silent_tests,
     "todo_write": tool_todo_write,
+    "context_status": tool_context_status,
     "ask_user": tool_ask_user,
     "loophalt_scan": tool_loophalt_scan,
     "run_before_ship": tool_run_before_ship,
@@ -20895,6 +20926,34 @@ def _context_budget(provider=None):
     return getattr(provider, "context_budget", None) or DEFAULT_CONTEXT_BUDGET
 
 
+def _context_status(messages, provider=None):
+    """One context-budget snapshot (fixes #11).
+
+    ``used`` is _estimate_tokens — the exact counter _guard_context
+    and _compact_context compare against the budget — and
+    ``threshold`` is that budget, so the reported numbers can never
+    drift from when compaction actually triggers.
+    """
+    budget = _context_budget(provider)
+    used = _estimate_tokens(messages or [])
+    return {
+        "used": used,
+        "budget": budget,
+        "remaining": max(0, budget - used),
+        "threshold": budget,
+        "percent": int(round(100.0 * used / budget)) if budget else 100,
+        "messages": len(messages or []),
+    }
+
+
+def _format_context_meter(messages, provider=None):
+    """The one-line context meter the CLI prints after each turn (#11)."""
+    status = _context_status(messages, provider)
+    return ("[context: ~%d/%d tokens (%d%%), ~%d left before compaction]"
+            % (status["used"], status["budget"], status["percent"],
+               status["remaining"]))
+
+
 def _guard_context(messages, budget=DEFAULT_CONTEXT_BUDGET):
     """Keep the transcript inside a sane token budget.
 
@@ -21526,6 +21585,7 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
         base_system = system if system is not None else SYSTEM_PROMPT
         system = base_system + _user_language_system_note(lang)
     ctx.provider = provider
+    ctx.messages = messages  # context_status reports on this transcript (#11)
     ctx.max_budget_usd = max_budget_usd
     ctx.session_token_budget = session_token_budget
     ctx.task_token_budget = task_token_budget
@@ -21737,6 +21797,12 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
             stats["diff_summary"] = diff_summary
         if diff_summary:
             ctx.print_fn(diff_summary)
+        if stop_reason in (TURN_COMPLETED, TURN_STEP_CAP) \
+                and getattr(ctx, "interactive", False):
+            # One-line context meter after each interactive turn
+            # (fixes #11), so compaction never arrives as a surprise.
+            # Headless/one-shot output stays byte-stable.
+            ctx.print_fn(_format_context_meter(messages, provider))
         return result
 
     try:
