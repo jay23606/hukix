@@ -20099,5 +20099,79 @@ class TestWebApisSkillsBatch(unittest.TestCase):
             encoding="utf-8")
         self.assertIn("web-apis-skills-batch.md", guide)
 
+class TestCodeDoctor(unittest.TestCase):
+    """Selftests for the code_doctor tool (issue #399)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ctx = la.Context(self.root, auto_yes=True, print_fn=lambda s: None)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_healthy_code_reports_no_findings(self):
+        (self.root / "app.py").write_text(
+            "def add(a, b):\n    return a + b\n")
+        result = la.run_tool(self.ctx, "code_doctor", {})
+        self.assertIn("scanned 1 Python file(s), 0 finding(s)", result)
+        self.assertIn("No findings", result)
+
+    def test_diagnosis_cure_prevention_for_each_check(self):
+        (self.root / "bad.py").write_text(
+            "# TODO: finish this\n"
+            "def f(items=[]):\n"
+            "    try:\n"
+            "        items.append(1)\n"
+            "    except:\n"
+            "        pass\n"
+            "    try:\n"
+            "        items.append(2)\n"
+            "    except Exception:\n"
+            "        pass\n"
+            "    return items\n")
+        result = la.run_tool(self.ctx, "code_doctor", {})
+        for kind in ("todo-marker", "mutable-default", "bare-except",
+                     "swallowed-exception"):
+            self.assertIn(kind, result)
+        self.assertIn("bad.py:2 mutable-default", result)
+        self.assertIn("cure:", result)
+        self.assertIn("prevention:", result)
+
+    def test_syntax_error_is_an_error_finding(self):
+        (self.root / "broken.py").write_text("def nope(:\n    pass\n")
+        result = la.run_tool(self.ctx, "code_doctor", {})
+        self.assertIn("[error] broken.py:1 syntax-error", result)
+        self.assertIn("1 error(s)", result)
+
+    def test_long_function_and_too_many_args(self):
+        body = "\n".join("    x%d = %d" % (i, i) for i in range(85))
+        (self.root / "big.py").write_text(
+            "def big(a, b, c, d, e, f, g, h):\n%s\n    return a\n" % body)
+        result = la.run_tool(self.ctx, "code_doctor", {})
+        self.assertIn("long-function", result)
+        self.assertIn("too-many-args", result)
+        self.assertIn("8 parameters", result)
+
+    def test_gitignore_and_single_file_path(self):
+        (self.root / ".gitignore").write_text("ignored.py\n")
+        (self.root / "ignored.py").write_text("def f(x=[]):\n    return x\n")
+        (self.root / "kept.py").write_text("def g(x=None):\n    return x\n")
+        result = la.run_tool(self.ctx, "code_doctor", {})
+        self.assertIn("scanned 1 Python file(s), 0 finding(s)", result)
+        single = la.run_tool(self.ctx, "code_doctor", {"path": "ignored.py"})
+        self.assertIn("mutable-default", single)
+
+    def test_findings_cap_states_elision_and_read_only(self):
+        lines = "".join("# TODO item %d\n" % i for i in range(10))
+        (self.root / "many.py").write_text(lines + "x = 1\n")
+        result = la.run_tool(self.ctx, "code_doctor", {"max_findings": 3})
+        self.assertIn("10 finding(s)", result)
+        self.assertIn("7 more finding(s) not shown", result)
+        self.assertIn("code_doctor", la.READ_ONLY_TOOLS)
+        self.assertNotIn("code_doctor", la.WRITE_TOOLS)
+        missing = la.run_tool(self.ctx, "code_doctor", {"path": "nope"})
+        self.assertTrue(missing.startswith("error:"), missing)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
