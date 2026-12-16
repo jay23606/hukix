@@ -427,3 +427,7 @@ on its name, description and key steps, so a bad edit fails loudly.
 - [Web and APIs skills batch](web-apis-skills-batch.md) — the next 50
   web/API skills from the 200 plan to detail, each with its trigger
   and verification step (#398).
+- [Core skills batch 03](core-skills-batch.md) — the next 50 core
+  skills in the skills-1000 plan to detail (planning, debugging,
+  refactoring, review, release), each with its trigger and
+  verification step (#417).
