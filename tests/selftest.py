@@ -19624,6 +19624,107 @@ class TestDecisionLog(unittest.TestCase):
         spec = [t for t in la.TOOL_SPECS if t["name"] == "decision_log"]
         self.assertEqual(len(spec), 1)
 
+class TestPairMemory(unittest.TestCase):
+    """Pair memory (issue #416): remember how this user fixes bugs."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "project"
+        self.root.mkdir()
+        self.home = Path(self.tmp.name) / "home"
+        self.home.mkdir()
+        self._old_home = os.environ.get("HOME")
+        os.environ["HOME"] = str(self.home)
+        self.ctx = la.Context(self.root)
+        self.ctx.session_name = "last"
+
+    def tearDown(self):
+        if self._old_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = self._old_home
+        self.tmp.cleanup()
+
+    def test_save_then_recall_in_new_session(self):
+        result = la.tool_remember_fix(
+            self.ctx, "tests fail with ImportError", "activate the venv first")
+        self.assertIn("remembered", result)
+        store = self.home / ".hukix" / "pair-memory.md"
+        text = store.read_text(encoding="utf-8")
+        self.assertIn("- tests fail with ImportError => activate the venv "
+                      "first (source: session last, ", text)
+        # A fresh context (new session) loads the pair into context.
+        name, mem_text = la.load_memory(self.root)
+        self.assertIn(".hukix/pair-memory.md", name)
+        self.assertIn("activate the venv first", mem_text)
+        system = la.build_system_prompt(la.Context(self.root))
+        self.assertIn("activate the venv first", system)
+
+    def test_pair_memory_loads_in_untrusted_project(self):
+        la.tool_remember_fix(self.ctx, "flaky test", "run it twice")
+        _name, mem_text = la.load_memory(self.root, include_project=False)
+        self.assertIn("run it twice", mem_text)
+
+    def test_pair_memory_command_lists_pairs_and_origin(self):
+        la.tool_remember_fix(self.ctx, "500 on /health", "restart the worker",
+                             source="session debug-1")
+        printed = []
+        session = la.ReplSession(None, self.ctx, [], "", {}, 40)
+        with patch("builtins.print", printed.append):
+            self.assertTrue(la.handle_repl_command("/pair-memory", session))
+        out = "\n".join(str(p) for p in printed)
+        self.assertIn("500 on /health => restart the worker", out)
+        self.assertIn("session debug-1", out)
+
+    def test_user_deletion_stops_recall(self):
+        la.tool_remember_fix(self.ctx, "slow build", "clear the cache")
+        store = self.home / ".hukix" / "pair-memory.md"
+        kept = [ln for ln in store.read_text(encoding="utf-8").splitlines()
+                if "slow build" not in ln]
+        store.write_text("\n".join(kept) + "\n", encoding="utf-8")
+        self.assertEqual(la.load_pair_memory(), [])
+        _name, mem_text = la.load_memory(self.root)
+        self.assertNotIn("clear the cache", mem_text)
+
+    def test_secrets_are_refused_not_stored(self):
+        for problem, fix in (
+                ("login leaks", "the API key is sk-ant-abcdefghijklmnopqrst"),
+                ("db down", "password is hunter2hunter2"),
+                ("deploy fails", "token=abcdefgh12345678 for deploys")):
+            with self.assertRaises(la.ToolError, msg=fix):
+                la.tool_remember_fix(self.ctx, problem, fix)
+        self.assertEqual(la.load_pair_memory(), [])
+        self.assertFalse((self.home / ".hukix" / "pair-memory.md").exists())
+
+    def test_duplicate_and_validation(self):
+        la.tool_remember_fix(self.ctx, "import error", "check sys.path")
+        again = la.tool_remember_fix(
+            self.ctx, "Import error", "check sys.path")
+        self.assertIn("already remembered", again)
+        self.assertEqual(len(la.load_pair_memory()), 1)
+        with self.assertRaises(la.ToolError):
+            la.tool_remember_fix(self.ctx, "x", "   ")
+        with self.assertRaises(la.ToolError):
+            la.tool_remember_fix(self.ctx, "x", "y" * 501)
+
+    def test_hand_edited_bullets_still_count(self):
+        store = self.home / ".hukix" / "pair-memory.md"
+        store.parent.mkdir(parents=True)
+        store.write_text("# Pair memory\n\n- always run the linter\n"
+                         "- flaky test => run it twice\n", encoding="utf-8")
+        entries = la.load_pair_memory()
+        self.assertEqual(entries[0]["problem"], "")
+        self.assertEqual(entries[0]["fix"], "always run the linter")
+        self.assertEqual(entries[1]["problem"], "flaky test")
+        self.assertEqual(entries[1]["fix"], "run it twice")
+
+    def test_remember_fix_is_a_write_tool(self):
+        self.assertIn("remember_fix", la.WRITE_TOOLS)
+        self.ctx.plan_mode = True
+        result = la.run_tool(self.ctx, "remember_fix",
+                             {"problem": "p", "fix": "f"})
+        self.assertEqual(la.load_pair_memory(), [])
+
 
 class TestFolderTrust(unittest.TestCase):
     """Folder trust (issue #86): first-run prompt, remembered trust,

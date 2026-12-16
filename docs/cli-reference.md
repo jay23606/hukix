@@ -241,6 +241,8 @@ session itself.
 | `/memory` | List auto-memory facts and their origin, project scope (`.hukix/memory.md`) and user scope (`~/.hukix/memory.md`, loaded in every project). |
 | `/diary [weekly\|add <category> <summary>]` | List the error diary; with `weekly`, run the weekly review and promote recurring lessons to auto-memory; with `add`, record one error under a category. |
 | `/intent [edit]` | Show the project intent (`INTENT.md`, or `.hukix/INTENT.md`), loaded into the system context on session start; `edit` opens it in `$VISUAL`/`$EDITOR`, creating a template first when missing. |
+| `/memory` | List auto-memory facts (`.hukix/memory.md`) and their origin. |
+| `/pair-memory` | List remembered bug-fix pairs (`~/.hukix/pair-memory.md`) and their origin. |
 | `/init` | Scan the project (layout, stack signals, test/build commands, conventions found in existing config) and draft a starter memory file. Shows the draft and writes `HUKIX.md` only after confirmation; when a memory file already exists, proposes additions to it instead of overwriting. See Project memory and `/init` below. |
 | `/scan [path]` | Run the Loophalt security scan on a path. |
 | `/save [name]` | Save the session (default name: `last`). |
@@ -484,6 +486,13 @@ time; `hukix doctor` re-checks the `Must keep` rules against the
 files on disk whenever `INTENT.md` exists and reports drift as a
 warning (a `Do not touch` glob needs an actual change, so it only
 counts toward the rule total there).
+Pair memory is a separate, user-level store: the `remember_fix` tool
+appends one problem/fix pair per line to `~/.hukix/pair-memory.md`
+(plain Markdown the user can edit or delete), and every session loads
+those pairs into context so the agent remembers how this user fixes
+bugs, across projects and even in an untrusted folder. Secret-looking
+fields are refused, `/pair-memory` lists the pairs with their origin,
+and the same cap and duplicate rules as auto-memory apply.
 
 ## Session export
 
