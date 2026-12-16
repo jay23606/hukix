@@ -201,6 +201,15 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   rotation on login, real server-side logout, expiry that
   warns before destroying work, and rate-limited login
   attempts with uniform errors.
+- `seo` — build or audit a site's SEO: a unique title and meta
+  description per page, one canonical URL per page, a sitemap and
+  `robots.txt` that agree with the pages and each other, internal
+  linking with descriptive anchors, structured data (JSON-LD) that
+  matches the visible content, and no keyword stuffing, reported as
+  a pass/fail checklist quoting the offending tag. Adapted for
+  Hukix from the ECC `seo` skill (affaan-m/ECC), rewritten from
+  scratch around `site_info`, `site_check`, `serve_site` +
+  `browser_qa` and `loophalt_scan`.
 - `api-connector-builder` — add an API connector or provider by
   matching the host repo's existing integration pattern (adapted
   from ECC for Hukix's provider, MCP, tool and plugin surfaces).
