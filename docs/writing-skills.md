@@ -234,6 +234,11 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   drop stale exploration, and checkpoint state before
   compaction. Adapted for Hukix from the ECC `context-budget`
   skill (affaan-m/ECC), rewritten from scratch.
+- `video-director` — turn one prompt into a finished short video:
+  story bible for shot consistency, beat sheet and shot list,
+  keyframes before clips, cheap motion tests before expensive
+  renders, burned-in captions checked word for word, and a QC
+  proof receipt.
 
 Load any one in a session with `use_skill` and read it as the
 finished article before writing your own.
