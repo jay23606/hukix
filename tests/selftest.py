@@ -2875,6 +2875,7 @@ class TestTrustScore(unittest.TestCase):
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
+        (self.root / "app.py").unlink(missing_ok=True)
         text = ("import os\nimport sys\n\nDEAD_CONST = 3\n\n"
                 "def dead_helper():\n    return 1\n\n"
                 "def used_helper():\n    return 2\n\n"
@@ -2896,6 +2897,7 @@ class TestTrustScore(unittest.TestCase):
             encoding="utf-8"), text)
 
     def test_used_and_dynamic_references_suppress_candidates(self):
+        (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
@@ -2968,6 +2970,7 @@ class TestTrustScore(unittest.TestCase):
         out = la.run_tool(self.ctx, "code_diet", {"path": ".."})
 
     def test_safe_removal_proven_by_rescan(self):
+        (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
@@ -8054,6 +8057,38 @@ class TestMediaTools(unittest.TestCase):
         os.environ["PATH"] = str(self.bindir)  # empty bin dir
         out = la.run_tool(self.ctx, "make_audio", {"text": "hello", "out": "n.mp3"})
         self.assertTrue(out.startswith("error: no TTS engine available"))
+
+    def test_transcribe_audio_with_engine(self):
+        # Fake openai-whisper CLI: writes <output_dir>/<input stem>.txt.
+        self._fake_bin("whisper",
+                       "#!/bin/sh\nsrc=\"$1\"\ndir=\"\"\nprev=\"\"\nfor a in \"$@\"; do "
+                       "if [ \"$prev\" = \"--output_dir\" ]; then dir=\"$a\"; fi; "
+                       "prev=\"$a\"; done\nstem=\"${src##*/}\"; stem=\"${stem%.*}\"\n"
+                       "printf 'hello from audio' > \"$dir/$stem.txt\"\n")
+        Path(self.tmp, "note.wav").write_bytes(b"RIFF")
+        out = la.run_tool(self.ctx, "transcribe_audio",
+                          {"path": "note.wav", "out": "note.txt"})
+        self.assertIn("transcript written: note.txt", out)
+        self.assertIn("hello from audio", out)
+        self.assertEqual(Path(self.tmp, "note.txt").read_text(encoding="utf-8"),
+                         "hello from audio\n")
+        plain = la.run_tool(self.ctx, "transcribe_audio", {"path": "note.wav"})
+        self.assertEqual(plain, "hello from audio")
+
+    def test_transcribe_audio_no_engine(self):
+        os.environ["PATH"] = str(self.bindir)  # empty bin dir
+        Path(self.tmp, "note.wav").write_bytes(b"RIFF")
+        out = la.run_tool(self.ctx, "transcribe_audio",
+                          {"path": "note.wav", "out": "note.txt"})
+        self.assertTrue(out.startswith("error: no transcription engine available"))
+        self.assertFalse(Path(self.tmp, "note.txt").exists())
+
+    def test_transcribe_audio_refuses_missing_and_escaping_paths(self):
+        self._fake_bin("whisper", "#!/bin/sh\nexit 0\n")
+        out = la.run_tool(self.ctx, "transcribe_audio", {"path": "missing.wav"})
+        self.assertIn("audio file not found: missing.wav", out)
+        out = la.run_tool(self.ctx, "transcribe_audio", {"path": "../outside.wav"})
+        self.assertIn("escapes the project root", out)
 
     def test_make_video_with_reelforge(self):
         fake = Path(self.tmp) / "reelforge.py"
