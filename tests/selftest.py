@@ -2795,6 +2795,7 @@ class TestTrustScore(unittest.TestCase):
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
+        (self.root / "app.py").unlink(missing_ok=True)
         text = ("import os\nimport sys\n\nDEAD_CONST = 3\n\n"
                 "def dead_helper():\n    return 1\n\n"
                 "def used_helper():\n    return 2\n\n"
@@ -2816,6 +2817,7 @@ class TestTrustScore(unittest.TestCase):
             encoding="utf-8"), text)
 
     def test_used_and_dynamic_references_suppress_candidates(self):
+        (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
@@ -2872,6 +2874,7 @@ class TestTrustScore(unittest.TestCase):
         out = la.run_tool(self.ctx, "code_diet", {"path": ".."})
 
     def test_safe_removal_proven_by_rescan(self):
+        (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
@@ -15621,6 +15624,264 @@ class TestStructuredStopReasons(unittest.TestCase):
                 self.assertEqual(finished["stop_reason"], reason)
                 self.assertEqual(finished["steps"], steps)
                 self.assertIn("(%s)" % reason, out.getvalue())
+
+
+class TestTaskDiffSummary(unittest.TestCase):
+    """Plain-language diff summary after each task (fixes #381):
+    format_task_diff_summary renders one turn's checkpointed file
+    changes as created / modified / deleted / renamed lines with
+    line counts; agent_turn prints it, records it on the
+    TurnResult, and --json carries it in the result object."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self._home = patch.object(la.Path, "home",
+                                  return_value=self.root)
+        self._home.start()
+
+    def tearDown(self):
+        self._home.stop()
+        self.tmp.cleanup()
+
+    def _ctx(self, lines=None, **kwargs):
+        return la.Context(self.root, auto_yes=True,
+                          print_fn=(lines.append if lines is not None
+                                    else (lambda s: None)),
+                          **kwargs)
+
+    def _write_provider(self):
+        provider = ScriptedProvider([
+            {"text": "", "tool_calls": [
+                call("c1", "write_file",
+                     {"path": "new.txt",
+                      "content": "hello\nworld\n"})]},
+            {"text": "done", "tool_calls": []},
+        ])
+        provider.model = "mock-1"
+        return provider
+
+    def _run_main(self, provider, argv):
+        with patch.object(la, "make_provider", return_value=provider):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), \
+                    contextlib.redirect_stderr(err):
+                rc = la.main(["--cwd", str(self.root)] + argv)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_formatter_created_modified_deleted_renamed(self):
+        (self.root / "a.txt").write_text("v1\n", encoding="utf-8")
+        (self.root / "c.txt").write_text("gone\n", encoding="utf-8")
+        (self.root / "d.txt").write_text("data\n", encoding="utf-8")
+        ctx = self._ctx()
+        la.run_tool(ctx, "read_file", {"path": "a.txt"})
+        la.run_tool(ctx, "write_file", {"path": "a.txt",
+                                        "content": "v2\n"})
+        la.run_tool(ctx, "write_file", {"path": "b.txt",
+                                        "content": "fresh\nlines\n"})
+        la.run_tool(ctx, "delete_file", {"path": "c.txt"})
+        la.run_tool(ctx, "move_file", {"src": "d.txt", "dst": "e.txt"})
+        out = la.format_task_diff_summary(ctx)
+        self.assertTrue(out.startswith("What changed in this task:\n"))
+        self.assertIn("modified a.txt (+1 line, -1 line)", out)
+        self.assertIn("created b.txt (2 lines added)", out)
+        self.assertIn("deleted c.txt (1 line removed)", out)
+        self.assertIn("renamed d.txt to e.txt", out)
+        self.assertIn("Summary: 4 files changed, +3 -2 lines.", out)
+        # Plain language: the file contents themselves never appear.
+        self.assertNotIn("fresh", out)
+        self.assertNotIn("v1", out)
+
+    def test_formatter_binary_and_folder_rename(self):
+        (self.root / "img.dat").write_bytes(b"\x00old")
+        folder = self.root / "dir1"
+        folder.mkdir()
+        (folder / "inside.txt").write_text("x\n", encoding="utf-8")
+        ctx = self._ctx()
+        la.run_tool(ctx, "write_file", {"path": "bin.dat",
+                                        "content": "\x00\x01"})
+        # A binary edit through the tools: checkpoint, then rewrite.
+        ctx.checkpoint(self.root / "img.dat")
+        (self.root / "img.dat").write_bytes(b"\x00newer!")
+        la.run_tool(ctx, "move_file", {"src": "dir1", "dst": "dir2"})
+        out = la.format_task_diff_summary(ctx)
+        self.assertIn("created bin.dat (new binary file, 2 bytes)", out)
+        self.assertIn("modified img.dat (binary file, 4 bytes -> "
+                      "7 bytes)", out)
+        self.assertIn("renamed folder dir1 to dir2", out)
+        self.assertIn("Summary: 3 files changed.", out)
+
+    def test_formatter_empty_and_net_zero(self):
+        ctx = self._ctx()
+        self.assertEqual(la.format_task_diff_summary(ctx), "")
+        la.run_tool(ctx, "write_file", {"path": "tmp.txt",
+                                        "content": "brief\n"})
+        la.run_tool(ctx, "delete_file", {"path": "tmp.txt"})
+        self.assertEqual(la.format_task_diff_summary(ctx), "")
+        (self.root / "a.txt").write_text("v1\n", encoding="utf-8")
+        la.run_tool(ctx, "read_file", {"path": "a.txt"})
+        la.run_tool(ctx, "write_file", {"path": "a.txt",
+                                        "content": "v2\n"})
+        la.run_tool(ctx, "write_file", {"path": "a.txt",
+                                        "content": "v1\n"})
+        self.assertEqual(la.format_task_diff_summary(ctx), "")
+
+    def test_formatter_since_seq_scopes_to_one_task(self):
+        ctx = self._ctx()
+        la.run_tool(ctx, "write_file", {"path": "a.txt",
+                                        "content": "one\n"})
+        after_first = ctx._file_checkpoint_seq
+        la.run_tool(ctx, "read_file", {"path": "a.txt"})
+        la.run_tool(ctx, "edit_file", {"path": "a.txt",
+                                       "old_text": "one",
+                                       "new_text": "one\ntwo"})
+        second = la.format_task_diff_summary(ctx, since_seq=after_first)
+        self.assertIn("modified a.txt (+1 line)", second)
+        self.assertNotIn("created a.txt", second)
+        self.assertIn("Summary: 1 file changed, +1 -0 lines.", second)
+        # The whole-session view still starts from creation.
+        whole = la.format_task_diff_summary(ctx)
+        self.assertIn("created a.txt (2 lines added)", whole)
+
+    def test_scaffold_files_appear_in_summary(self):
+        # Scaffolded files are checkpointed like other writes, so a
+        # task that only scaffolds still gets a diff summary.
+        ctx = self._ctx()
+        la.run_tool(ctx, "scaffold_project",
+                    {"template": "html", "name": "Bakery"})
+        out = la.format_task_diff_summary(ctx)
+        self.assertIn("created bakery/index.html", out)
+        self.assertIn("created bakery/styles.css", out)
+        self.assertIn("Summary: 5 files changed", out)
+
+    def test_formatter_caps_file_list_but_totals_all(self):
+        ctx = self._ctx()
+        for i in range(25):
+            la.run_tool(ctx, "write_file",
+                        {"path": "f%02d.txt" % i, "content": "x\n"})
+        out = la.format_task_diff_summary(ctx)
+        self.assertIn("created f00.txt (1 line added)", out)
+        self.assertNotIn("f24.txt", out)
+        self.assertIn("... and 5 more files (run /diff for the full "
+                      "diff)", out)
+        self.assertIn("Summary: 25 files changed, +25 -0 lines.", out)
+
+    def test_agent_turn_prints_and_records_summary(self):
+        lines = []
+        ctx = self._ctx(lines)
+        (self.root / "note.txt").write_text("top\n", encoding="utf-8")
+        provider = ScriptedProvider([
+            {"text": "", "tool_calls": [
+                call("c1", "write_file",
+                     {"path": "new.txt",
+                      "content": "hello\nworld\n"}),
+                call("c2", "read_file", {"path": "note.txt"})]},
+            {"text": "", "tool_calls": [
+                call("c3", "edit_file",
+                     {"path": "new.txt", "old_text": "world",
+                      "new_text": "world!"})]},
+            {"text": "done", "tool_calls": []},
+        ])
+        stats = {}
+        result = la.agent_turn(provider, ctx, [], "go", stats=stats)
+        self.assertEqual(result, "done")
+        # Created then edited in one task: one net "created" line.
+        self.assertIn("created new.txt (2 lines added)",
+                      result.diff_summary)
+        self.assertTrue(any(line.startswith("What changed in this task:")
+                            for line in lines))
+        self.assertIn(result.diff_summary, lines)
+        self.assertEqual(ctx.last_turn_diff_summary, result.diff_summary)
+        self.assertEqual(stats["diff_summary"], result.diff_summary)
+
+    def test_agent_turn_no_changes_prints_nothing(self):
+        lines = []
+        ctx = self._ctx(lines)
+        (self.root / "hello.txt").write_text("hello\n",
+                                             encoding="utf-8")
+        provider = ScriptedProvider([
+            {"text": "", "tool_calls": [
+                call("c1", "read_file", {"path": "hello.txt"})]},
+            {"text": "done", "tool_calls": []},
+        ])
+        result = la.agent_turn(provider, ctx, [], "read it")
+        self.assertEqual(result.diff_summary, "")
+        self.assertEqual(ctx.last_turn_diff_summary, "")
+        self.assertNotIn("What changed", "\n".join(lines))
+        self.assertEqual(la.TurnResult("x").diff_summary, "")
+
+    def test_second_turn_summarises_only_second_task(self):
+        lines = []
+        ctx = self._ctx(lines)
+        messages = []
+        first = la.agent_turn(self._write_provider(), ctx, messages,
+                              "first task")
+        self.assertIn("created new.txt (2 lines added)",
+                      first.diff_summary)
+        provider = ScriptedProvider([
+            {"text": "", "tool_calls": [
+                call("c1", "edit_file",
+                     {"path": "new.txt", "old_text": "world",
+                      "new_text": "world!\nagain"})]},
+            {"text": "done", "tool_calls": []},
+        ])
+        second = la.agent_turn(provider, ctx, messages, "second task")
+        self.assertIn("modified new.txt (+2 lines, -1 line)",
+                      second.diff_summary)
+        self.assertNotIn("created new.txt", second.diff_summary)
+        self.assertIn("Summary: 1 file changed, +2 -1 lines.",
+                      second.diff_summary)
+
+    def test_summary_recorded_when_provider_fails_after_write(self):
+        lines = []
+        ctx = self._ctx(lines)
+        provider = self._write_provider()
+        real_chat = provider.chat
+
+        def chat(system, messages):
+            if provider.calls == 0:
+                return real_chat(system, messages)
+            provider.calls += 1
+            raise la.ProviderError("network", "dns fail")
+        provider.chat = chat
+        with self.assertRaises(la.ProviderError):
+            la.agent_turn(provider, ctx, [], "go")
+        result = ctx.last_turn_result
+        self.assertEqual(result.stop_reason, "provider_error")
+        self.assertIn("created new.txt (2 lines added)",
+                      result.diff_summary)
+        self.assertIn(result.diff_summary, lines)
+
+    def test_diff_summary_opt_out_and_config(self):
+        lines = []
+        ctx = self._ctx(lines, diff_summary=False)
+        result = la.agent_turn(self._write_provider(), ctx, [], "go")
+        self.assertEqual(result.diff_summary, "")
+        self.assertNotIn("What changed", "\n".join(lines))
+        _warnings, errors = la.validate_config_data(
+            {"diff_summary": False})
+        self.assertEqual(errors, [])
+        _warnings, errors = la.validate_config_data(
+            {"diff_summary": "yes"})
+        self.assertTrue(any("diff_summary" in e for e in errors))
+
+    def test_json_and_text_one_shot_carry_summary(self):
+        rc, out, _err = self._run_main(self._write_provider(),
+                                       ["--json", "add a file"])
+        self.assertEqual(rc, 0)
+        data = json.loads(out)
+        self.assertIn("created new.txt (2 lines added)",
+                      data["diff_summary"])
+        self.assertTrue(data["diff_summary"].startswith(
+            "What changed in this task:"))
+        # A fresh project state for the text run: writing over the
+        # file the first run created would need a prior read.
+        (self.root / "new.txt").unlink()
+        rc, out, _err = self._run_main(self._write_provider(),
+                                       ["add a file"])
+        self.assertEqual(rc, 0)
+        self.assertIn("What changed in this task:", out)
+        self.assertIn("created new.txt (2 lines added)", out)
 
 
 class TestHeadlessOutputFormats(unittest.TestCase):

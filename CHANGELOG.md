@@ -205,6 +205,17 @@
   refused like auto-memory, and the store is capped and deduplicated.
   8 new selftests.
 
+- Plain-language diff summary after each task (fixes #381): when a
+  task creates, edits, deletes or renames files, Hukix prints a
+  short what-changed summary at the end of the turn (per-file
+  added/removed line counts, byte sizes for binary files, and a
+  one-line total), scoped to that task's own changes rather than
+  the whole session. The same text rides on the turn result and in
+  the `--json` result object's `diff_summary` field; set
+  `"diff_summary": false` in `.hukix.json` to turn it off. New
+  selftests cover the formatter, per-task scoping, the opt-out and
+  the headless field.
+
 - `.gitignore` leading-slash patterns now work: `/generated/` and
   `/root-only.txt` anchor to the project root (and `!/important.log`
   re-includes only the root file), as git specifies and the
