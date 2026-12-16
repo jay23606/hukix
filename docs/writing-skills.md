@@ -184,6 +184,13 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   multi-write flows, connection pooling, and killing N+1 with
   joins / LATERAL. Adapted for Hukix from the ECC
   `postgres-patterns` skill (affaan-m/ECC), rewritten from scratch.
+- `git-workflow` — commit, branch, rebase and open PRs the
+  reviewable way: small commits with imperative subjects,
+  branch naming, rebase your own branch vs merge shared
+  ones, never force-push shared history, PR description =
+  what/why/how-tested, with a worked example. Adapted for
+  Hukix from the ECC `git-workflow` skill (affaan-m/ECC),
+  rewritten from scratch.
 - `cache-plan` — decide what a site caches and when it clears:
   hashed static assets cached aggressively and immutably,
   pages cached by freshness need, private/authenticated
