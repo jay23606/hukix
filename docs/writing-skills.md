@@ -173,6 +173,11 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   pages cached by freshness need, private/authenticated
   responses never shared, and a named invalidation trigger
   for every cached thing, proved with response headers.
+- `auth-flow` — login, logout and session expiry done
+  completely: HttpOnly/Secure/SameSite cookie flags, session
+  rotation on login, real server-side logout, expiry that
+  warns before destroying work, and rate-limited login
+  attempts with uniform errors.
 - `api-connector-builder` — add an API connector or provider by
   matching the host repo's existing integration pattern (adapted
   from ECC for Hukix's provider, MCP, tool and plugin surfaces).

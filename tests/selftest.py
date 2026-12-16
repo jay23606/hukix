@@ -7035,6 +7035,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("docker-patterns", skills)
         self.assertIn("motion-graphics", skills)
         self.assertIn("cache-plan", skills)
+        self.assertIn("auth-flow", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
                      "accessibility", "agent-security-hardening",
                      "self-teacher", "api-connector-builder",
@@ -7053,7 +7054,7 @@ class TestSkills(unittest.TestCase):
                      "postgres-patterns", "mobile-first",
                      "speed-audit", "image-optimize",
                      "form-safety", "upload-safety",
-                     "docker-patterns", "motion-graphics", "cache-plan"):
+                     "docker-patterns", "motion-graphics", "cache-plan", "auth-flow"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -7337,6 +7338,12 @@ class TestSkills(unittest.TestCase):
             self.assertIn(needle, cache_plan_body, needle)
         self.assertLessEqual(len(cache_plan_body), 16000)
 
+        # auth-flow (fixes #532): detailed web skill —
+        auth_flow_body = skills["auth-flow"]["body"]
+        for needle in ('HttpOnly', 'SameSite', 'Rotate the session', 'server-side', 'warn', 'Rate-limit', 'Worked example', 'Proof check', 'When NOT to use'):
+            self.assertIn(needle, auth_flow_body, needle)
+        self.assertLessEqual(len(auth_flow_body), 16000)
+
     def test_shipped_api_connector_builder_is_hukix_native(self):
         # Adapted from ECC (fixes #406): the shipped skill must name
         # Hukix's own integration surfaces, not ECC's generic
@@ -7468,6 +7475,10 @@ class TestSkills(unittest.TestCase):
 
         out = la.run_tool(ctx, "use_skill", {"name": "cache-plan"})
         self.assertIn("invalidation trigger", out)
+        self.assertIn("When NOT to use", out)
+
+        out = la.run_tool(ctx, "use_skill", {"name": "auth-flow"})
+        self.assertIn("HttpOnly", out)
         self.assertIn("When NOT to use", out)
 
     def test_agent_self_evaluation_skill_files(self):
