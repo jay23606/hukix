@@ -568,6 +568,7 @@ also listed per provider in docs/providers.md.
 | `HUKIX_CREDENTIALS_FILE` | `~/.hukix/credentials.json` | Where MCP OAuth tokens are stored (see `hukix mcp login`). |
 | `HUKIX_TRUST_FILE` | `~/.hukix/trusted-folders.json` | Where folder trust is stored (see Folder trust below). |
 | `HUKIX_DEBUG` | unset | When set, retry and debug diagnostics are also written to stderr. |
+| `NEXVORA_USAGE_LIMIT_WAIT_SECONDS` | — | Legacy name for the usage-limit watchdog wait override, still honoured. |
 | `CI` | unset | When set, a run never prompts for folder trust: an unremembered folder runs untrusted, built-in tools only (see Folder trust below). |
 | `LOOPHALT_SCANNER` | auto-detected | Path to `loophalt.py`; the `--scanner` flag overrides it. |
 | `SHELL` | `/bin/sh` | Interactive shell started by `shell_session` when no command is given. |
@@ -1211,12 +1212,29 @@ to tell success from failure without parsing output.
 | 3 | `budget_cap` | The turn stopped because estimated spend reached `--max-budget-usd` / `max_budget_usd` (session) or `--task-budget-usd` / `task_budget_usd` (this task). The work done so far is preserved; raise the cap or split the task and retry. |
 | 3 | `token_limit` | The turn stopped because tokens reached `--session-token-budget` / `session_token_budget` (cumulative session) or `--task-token-budget` / `task_token_budget` (this task; warned first at the warn threshold, default 80%). The work done so far is preserved and the session stays resumable; raise the budget or split the task and retry. |
 | 3 | `loop_detected` | The turn stopped because the model repeated the identical tool call (same tool, same arguments) 5 times in one run; the 3rd repeat already carried a corrective observation. Change approach or split the task and retry. |
+| 4 | `usage_limit` | A hard provider usage/quota limit outlasted the watchdog waits (below). The session is saved; `--resume` continues after the limit resets. |
 | 130 | `interrupted` | The user pressed Ctrl-C during the run (the usual shell convention for SIGINT). |
 
 Interactive sessions always exit 0 on a clean `/exit` or EOF; these codes
 apply to one-shot runs (a prompt given on the command line). `hukix
 doctor` exits 1 when any of its checks fails (warnings allowed), so it
 can gate scripts.
+
+(`completed`, `provider_error`, `step_cap`, `usage_limit`, `interrupted`); `exit_code`
+
+## Usage-limit watchdog
+
+A hard provider usage/quota limit (a 429 whose body says the quota is
+exhausted, or whose `Retry-After` is longer than the short-retry cap)
+does not kill the run. The CLI pauses, displays the wait and the
+expected resume time, and retries the same call when the wait is over,
+so the session continues from the exact message state where it
+stopped. Ctrl+C during the wait aborts. When the provider supplies no
+`Retry-After`, the fallback wait is
+`HUKIX_USAGE_LIMIT_WAIT_SECONDS` (default 60s). After 12 waits the
+run gives up with the `usage_limit` outcome (exit code 4 in one-shot
+mode) and the session saved for `--resume`. Short transient 429s keep
+the existing capped backoff retry.
 
 ## Headless output formats
 
