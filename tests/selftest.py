@@ -7040,6 +7040,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("cache-plan", skills)
         self.assertIn("auth-flow", skills)
         self.assertIn("context-budget", skills)
+        self.assertIn("video-director", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
                      "accessibility", "agent-security-hardening",
                      "self-teacher", "api-connector-builder",
@@ -7061,7 +7062,7 @@ class TestSkills(unittest.TestCase):
                      "form-safety", "upload-safety",
                      "graphic-design",
                      "docker-patterns", "motion-graphics", "cache-plan", "auth-flow",
-                     "context-budget"):
+                     "context-budget", "video-director"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -7518,6 +7519,10 @@ class TestSkills(unittest.TestCase):
 
         out = la.run_tool(ctx, "use_skill", {"name": "context-budget"})
         self.assertIn("Checkpoint state before compaction", out)
+        self.assertIn("When NOT to use", out)
+
+        out = la.run_tool(ctx, "use_skill", {"name": "video-director"})
+        self.assertIn("story bible", out)
         self.assertIn("When NOT to use", out)
 
     def test_agent_self_evaluation_skill_files(self):
