@@ -28,6 +28,8 @@ back to this guide.
 | `cerebras` | `CEREBRAS_API_KEY` | `gpt-oss-120b` | Model-dependent | Model-dependent |
 | `fireworks` | `FIREWORKS_API_KEY` | `accounts/fireworks/models/gpt-oss-120b` | Model-dependent | Model-dependent |
 | `iteracompute` | `ITERACOMPUTE_API_KEY` | `deepseek/deepseek-v4.1-flash` | Model-dependent | Model-dependent |
+| `azure` | `AZURE_OPENAI_API_KEY` (+ `AZURE_OPENAI_ENDPOINT`) | `gpt-4.1` (deployment name) | Yes (function calling) | Model-dependent |
+| `bedrock` | `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY` | `us.anthropic.claude-sonnet-4-5-20250929-v1:0` | Yes (Converse `toolUse`) | Yes |
 | `ollama` | none (local) | `qwen2.5-coder` | Model-dependent | No |
 | `lmstudio` | none (local) | `local-model` (loaded model) | Model-dependent | No |
 | `llamacpp` | none (local) | `local-model` (loaded model) | Model-dependent | No |
@@ -705,3 +707,39 @@ Troubleshooting (all local presets):
   Ollama run `ollama pull <model>` (default `qwen2.5-coder`); for the
   others load/serve the model first, then check bare `/model` for the
   exact ids the runtime reports and `--model` one of those.
+
+## Azure OpenAI (`--provider azure`)
+
+For teams whose models live in their own Azure resource. Azure routes
+by **deployment**, not model id, so `--model` (or
+`AZURE_OPENAI_DEPLOYMENT`) names your deployment:
+
+```bash
+export AZURE_OPENAI_API_KEY=...
+export AZURE_OPENAI_ENDPOINT=https://<resource>.openai.azure.com
+nexvora --provider azure --model my-gpt-deployment
+```
+
+Requests go to
+`{endpoint}/openai/deployments/{deployment}/chat/completions?api-version=2024-10-21`
+with `api-key` auth; `AZURE_OPENAI_API_VERSION` overrides the version
+and `AZURE_OPENAI_BASE_URL` is accepted as an endpoint alias. Tool
+calling and streaming use the OpenAI dialect unchanged.
+
+## AWS Bedrock (`--provider bedrock`)
+
+For teams deploying inside AWS. Requests are SigV4-signed to the
+Bedrock **Converse API** (`bedrock-runtime.{region}.amazonaws.com`),
+including tool calls and streaming:
+
+```bash
+export AWS_ACCESS_KEY_ID=...
+export AWS_SECRET_ACCESS_KEY=...
+export AWS_REGION=us-east-1        # or AWS_DEFAULT_REGION
+nexvora --provider bedrock --model us.anthropic.claude-sonnet-4-5-20250929-v1:0
+```
+
+`--model` (or `BEDROCK_MODEL_ID`) is a Bedrock model id or
+inference-profile id enabled in your account/region;
+`AWS_SESSION_TOKEN` is honoured for temporary credentials. The
+default model is `us.anthropic.claude-sonnet-4-5-20250929-v1:0`.
