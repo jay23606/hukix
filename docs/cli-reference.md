@@ -78,6 +78,8 @@ interactive session.
 | `--task-budget-usd` | number (USD) | none | Hard spending cap for each single task (one turn, sub-agents included), reset for every new task: the task stops cleanly with outcome `budget_cap` (exit 3) when its estimated spend reaches it. Overrides the `task_budget_usd` config key. |
 | `--token-budget-warn-threshold` | number, greater than 0 and less than 1 | `0.8` | Fraction of the session / task token budget at which to warn. Overrides the `token_budget_warn_threshold` config key. |
 | `--text-tool-calls` | — | off | The model has no native function calling: tools are presented in the system prompt as a documented text protocol (one fenced `tool_call` JSON block per call) and calls are parsed back from its replies; history and results are rendered in the same text form. Same effect as `text_tool_calls: true` in `.hukix.json` or `HUKIX_TEXT_TOOL_CALLS=1`. Native-tool models are unaffected. |
+| `--token-budget-warn-threshold` | number, greater than 0 and less than 1 | `0.8` | Fraction of the session token budget at which to warn. Overrides the `token_budget_warn_threshold` config key. |
+| `--require-run-before-ship` | — | off | Run-before-ship gate (issue #349): a turn that wrote/edited/scaffolded code may not finish until the generated code runs successfully after the last change (a `run_before_ship` PASS or a foreground `run_shell` exit 0). A would-be final answer is held and fed back to the model up to twice; after that the turn finishes with a printed unverified warning. Same effect as `require_run_before_ship: true` in `.hukix.json`. |
 | `--shell-timeout` | integer (seconds) | `300` | Shell command timeout in seconds. Overrides the `shell_timeout` config key. |
 | `--scanner` | path | auto-detected | Path to `loophalt.py` for the built-in security scan. Overrides `LOOPHALT_SCANNER`. |
 | `--system-prompt` | `TEXT` | built-in prompt | Replace the built-in system prompt with `TEXT` (project memory, skills and any appended prompt still follow it). Mutually exclusive with `--system-prompt-file`. |
@@ -290,6 +292,23 @@ repository. Outside a git repository it returns a clear error. It is
 read-only, so it stays available in plan mode and to the read-only
 sub-agent roles.
 
+The `run_before_ship` tool executes generated code before the work is
+declared done (issue #349). With no `command` argument it uses the
+`run_before_ship_command` config key when set, else discovers one in
+`path`: a `package.json` test/build script (never dev/start), a
+Makefile `test`/`check` target, `go test ./...` for a `go.mod`,
+`cargo test` for a `Cargo.toml`, or Python unittest discovery
+(`tests/`, `test_*.py` files, else `main.py`). It runs under the same
+approval, environment scrubbing, network block and timeout as
+`run_shell`, reports `run-before-ship: PASS` or `FAIL` with the exit
+code and output, and errors honestly when nothing runnable is found.
+With `--require-run-before-ship` (or `require_run_before_ship: true`)
+the gate is enforced by the turn loop: a would-be final answer after
+code changes and no successful run since is held back with a gate
+message (at most twice, then the turn finishes with an unverified
+warning). It is a write-class tool: blocked in plan mode and
+unavailable to the read-only sub-agent roles.
+
 The `read_pdf` tool extracts the text of a local PDF (a spec, an
 invoice, a paper) without adding a dependency. It reads the objects
 of the file (including compressed object streams), inflates
@@ -362,6 +381,9 @@ before any provider startup.
 | `task_token_budget` | positive integer (tokens) | none | Hard cap on input+output tokens for each single task, reset for every new task. The `--task-token-budget` flag overrides it. |
 | `task_budget_usd` | positive number (USD) | none | Hard spending cap for each single task, priced from that task's token usage, reset for every new task. The `--task-budget-usd` flag overrides it. |
 | `token_budget_warn_threshold` | number, greater than 0 and less than 1 | `0.8` | Fraction of `session_token_budget` / `task_token_budget` at which the user is warned. The `--token-budget-warn-threshold` flag overrides it. |
+| `token_budget_warn_threshold` | number, greater than 0 and less than 1 | `0.8` | Fraction of `session_token_budget` at which the user is warned. The `--token-budget-warn-threshold` flag overrides it. |
+| `require_run_before_ship` | boolean | `false` | Run-before-ship gate (issue #349): hold a turn's final answer while code it changed has not run successfully since the last change. The `--require-run-before-ship` flag has the same effect. |
+| `run_before_ship_command` | non-empty string | — | Explicit ship command for the `run_before_ship` tool when called without a `command` argument (e.g. `"make test"`); wins over discovery. |
 | `shell_timeout` | positive integer (seconds) | `300` | Shell command timeout in seconds. The `--shell-timeout` flag overrides it. |
 | `shell_session_idle_timeout` | positive integer (seconds) | `900` | How long a persistent `shell_session` may sit idle before it is reaped. Sessions are always reaped when the agent session ends. |
 | `max_tool_output_chars` | positive integer | `8000` | Max characters of a tool result kept in the transcript; longer output is spilled to a file and only its head and tail reach the model. |
