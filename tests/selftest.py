@@ -7031,6 +7031,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("document-to-markdown", skills)
         self.assertIn("image-optimize", skills)
         self.assertIn("mobile-first", skills)
+        self.assertIn("docker-patterns", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
                      "accessibility", "agent-security-hardening",
                      "self-teacher", "api-connector-builder",
@@ -7048,7 +7049,8 @@ class TestSkills(unittest.TestCase):
                      "document-to-markdown",
                      "postgres-patterns", "mobile-first",
                      "speed-audit", "image-optimize",
-                     "form-safety", "upload-safety"):
+                     "form-safety", "upload-safety",
+                     "docker-patterns"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -7421,6 +7423,10 @@ class TestSkills(unittest.TestCase):
 
         out = la.run_tool(ctx, "use_skill", {"name": "image-optimize"})
         self.assertIn("srcset", out)
+        self.assertIn("When NOT to use", out)
+
+        out = la.run_tool(ctx, "use_skill", {"name": "docker-patterns"})
+        self.assertIn("multi-stage", out)
         self.assertIn("When NOT to use", out)
 
     def test_agent_self_evaluation_skill_files(self):
