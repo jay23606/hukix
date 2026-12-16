@@ -1410,6 +1410,20 @@ TOOL_SPECS = [
         "required": ["text", "out"],
     },
     {
+        "name": "transcribe_audio",
+        "description": ("Transcribe an audio or video file to text with a local speech-to-text "
+                        "engine (openai-whisper's `whisper` CLI). Use it for voice notes, meeting "
+                        "recordings or a video's audio track. Returns the transcript; pass `out` to "
+                        "also write it to a file. If no engine is installed the tool says so "
+                        "honestly — it never fakes a transcript."),
+        "properties": {
+            "path": {"type": "string", "description": "Audio or video file to transcribe, relative to the project root"},
+            "out": {"type": "string", "description": "Optional transcript file to write (e.g. .txt), relative to the project root"},
+            "language": {"type": "string", "description": "Optional language hint (e.g. en, de)"},
+        },
+        "required": ["path"],
+    },
+    {
         "name": "make_video",
         "description": ("Build a finished vertical video (MP4, subtitles burned in) from a "
                         "narration script file using ReelForge. The script file holds one "
@@ -16676,6 +16690,38 @@ def tool_make_audio(ctx, text, out, voice=None):
     return "audio written: %s (%d bytes)" % (out, target.stat().st_size)
 
 
+def tool_transcribe_audio(ctx, path, out=None, language=None):
+    """Transcribe with a local engine. Engine lookup order: `whisper`
+    (openai-whisper CLI) on PATH. Nothing is faked when none is found."""
+    engine = shutil.which("whisper")
+    if not engine:
+        return ("error: no transcription engine available — looked for `whisper` on PATH. "
+                "Install openai-whisper (pip install -U openai-whisper; it also needs ffmpeg) "
+                "and try again.")
+    source = _resolve(ctx, path)
+    if not source.is_file():
+        return "error: audio file not found: %s" % path
+    target = _resolve(ctx, out) if out else None
+    with tempfile.TemporaryDirectory(prefix="hukix-transcribe-") as tmpdir:
+        cmd = [engine, str(source), "--output_format", "txt",
+               "--output_dir", tmpdir, "--verbose", "False"]
+        if language:
+            cmd += ["--language", language]
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              env=_child_env(ctx),
+                              timeout=max(ctx.shell_timeout, 1800))
+        produced = Path(tmpdir, source.stem + ".txt")
+        if proc.returncode != 0 or not produced.is_file():
+            return "error: transcription failed: %s" % (
+                proc.stderr.strip()[:400] or "no transcript produced")
+        text = produced.read_text(encoding="utf-8").strip()
+    if target is None:
+        return _truncate(text)
+    target.write_text(text + "\n", encoding="utf-8")
+    return _truncate("transcript written: %s (%d bytes)\n\n%s"
+                     % (out, target.stat().st_size, text))
+
+
 def _find_reelforge(ctx):
     """Locate ReelForge: REELFORGE_PATH, a sibling checkout, or PATH."""
     env = os.environ.get("REELFORGE_PATH")
@@ -17117,6 +17163,7 @@ TOOL_FUNCS = {
     "debate": tool_debate,
     "use_skill": tool_use_skill,
     "make_audio": tool_make_audio,
+    "transcribe_audio": tool_transcribe_audio,
     "make_video": tool_make_video,
     "make_automation": tool_make_automation,
     "list_automations": tool_list_automations,
@@ -17127,7 +17174,8 @@ WRITE_TOOLS = {"write_file", "edit_file", "delete_file", "move_file",
                "apply_patch", "remember",
                "log_error", "decision_log", "remember_fix", "run_shell",
                "shell_session", "write_stdin", "run_before_ship",
-               "scaffold_project", "make_audio", "make_video", "make_automation",
+               "scaffold_project", "make_audio", "transcribe_audio",
+               "make_video", "make_automation",
                "browser_qa", "silent_helper", "silent_tests", "build_index",
                "remove_automation", "repo_wiki"}
 
