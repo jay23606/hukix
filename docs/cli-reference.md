@@ -603,6 +603,17 @@ also listed per provider in docs/providers.md.
 | `LMSTUDIO_BASE_URL` | `http://localhost:1234/v1` | Base URL of the LM Studio server for the `lmstudio` preset (no API key needed). |
 | `LLAMACPP_BASE_URL` | `http://localhost:8080/v1` | Base URL of the llama.cpp server for the `llamacpp` preset (no API key needed). |
 | `VLLM_BASE_URL` | `http://localhost:8000/v1` | Base URL of the vLLM server for the `vllm` preset (no API key needed). |
+| `AZURE_OPENAI_API_KEY` | — | API key for the `azure` provider (sent as the `api-key` header). |
+| `AZURE_OPENAI_ENDPOINT` | — | Azure OpenAI resource endpoint for the `azure` provider, e.g. `https://<resource>.openai.azure.com`. |
+| `AZURE_OPENAI_BASE_URL` | — | Alias for `AZURE_OPENAI_ENDPOINT`. |
+| `AZURE_OPENAI_DEPLOYMENT` | `gpt-4.1` | Deployment name for the `azure` provider when neither `--model` nor `NEXVORA_MODEL` is set. |
+| `AZURE_OPENAI_API_VERSION` | `2024-10-21` | `api-version` parameter for Azure OpenAI requests. |
+| `AWS_ACCESS_KEY_ID` | — | AWS access key id for the `bedrock` provider (SigV4 signing). |
+| `AWS_SECRET_ACCESS_KEY` | — | AWS secret access key for the `bedrock` provider. |
+| `AWS_SESSION_TOKEN` | — | Session token for temporary AWS credentials (`bedrock` provider). |
+| `AWS_REGION` | `us-east-1` | AWS region for the `bedrock` provider. |
+| `AWS_DEFAULT_REGION` | — | Fallback region when `AWS_REGION` is unset (`bedrock` provider). |
+| `BEDROCK_MODEL_ID` | `us.anthropic.claude-sonnet-4-5-20250929-v1:0` | Bedrock model / inference-profile id when neither `--model` nor `NEXVORA_MODEL` is set. |
 | `HUKIX_EMBEDDING_BASE_URL` | `OPENAI_BASE_URL`, else OpenAI when `OPENAI_API_KEY` is set | OpenAI-compatible `/embeddings` endpoint for `build_index` / `semantic_search`; a local model server works and needs no key. |
 | `HUKIX_EMBEDDING_MODEL` | `text-embedding-3-small` | Embedding model for the semantic index; changing it re-embeds every file on the next `build_index`. |
 | `HUKIX_EMBEDDING_API_KEY` | `OPENAI_API_KEY` | Key for the embedding endpoint when it differs from the chat provider's. |
