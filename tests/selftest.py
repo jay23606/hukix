@@ -7034,6 +7034,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("mobile-first", skills)
         self.assertIn("docker-patterns", skills)
         self.assertIn("motion-graphics", skills)
+        self.assertIn("cache-plan", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
                      "accessibility", "agent-security-hardening",
                      "self-teacher", "api-connector-builder",
@@ -7052,7 +7053,7 @@ class TestSkills(unittest.TestCase):
                      "postgres-patterns", "mobile-first",
                      "speed-audit", "image-optimize",
                      "form-safety", "upload-safety",
-                     "docker-patterns", "motion-graphics"):
+                     "docker-patterns", "motion-graphics", "cache-plan"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -7330,6 +7331,12 @@ class TestSkills(unittest.TestCase):
             self.assertIn(needle, mg_body, needle)
         self.assertLessEqual(len(mg_body), 16000)
 
+        # cache-plan (fixes #533): detailed web skill —
+        cache_plan_body = skills["cache-plan"]["body"]
+        for needle in ('hashed', 'immutable', 'freshness', 'private, no-store', 'invalidation trigger', 'Cache-Control', 'Worked example', 'Proof check', 'When NOT to use'):
+            self.assertIn(needle, cache_plan_body, needle)
+        self.assertLessEqual(len(cache_plan_body), 16000)
+
     def test_shipped_api_connector_builder_is_hukix_native(self):
         # Adapted from ECC (fixes #406): the shipped skill must name
         # Hukix's own integration surfaces, not ECC's generic
@@ -7457,6 +7464,10 @@ class TestSkills(unittest.TestCase):
 
         out = la.run_tool(ctx, "use_skill", {"name": "motion-graphics"})
         self.assertIn("proof frame", out)
+        self.assertIn("When NOT to use", out)
+
+        out = la.run_tool(ctx, "use_skill", {"name": "cache-plan"})
+        self.assertIn("invalidation trigger", out)
         self.assertIn("When NOT to use", out)
 
     def test_agent_self_evaluation_skill_files(self):
