@@ -7008,6 +7008,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("error-pages", skills)
         self.assertIn("codebase-onboarding", skills)
         self.assertIn("security-review", skills)
+        self.assertIn("react-patterns", skills)
         self.assertIn("python-testing", skills)
         self.assertIn("python-patterns", skills)
         self.assertIn("sitemap-care", skills)
@@ -7043,7 +7044,7 @@ class TestSkills(unittest.TestCase):
                      "self-teacher", "api-connector-builder",
                      "agent-self-evaluation", "detail-team-process",
                      "browser-qa", "error-pages", "security-review",
-                     "codebase-onboarding", "python-testing",
+                     "codebase-onboarding", "react-patterns", "python-testing",
                      "python-patterns",
                      "sitemap-care",
                      "schema-markup", "admin-panel", "payment-flow",
@@ -7320,6 +7321,13 @@ class TestSkills(unittest.TestCase):
                        "loophalt_scan"):
             self.assertIn(needle, sr_body, needle)
         self.assertLessEqual(len(sr_body), 16000)
+        # react-patterns (fixes #513): adapted from ECC, rewritten
+        # for Hukix scaffolds — composition, state placement,
+        # effect discipline, stable keys, accessible elements.
+        rp_body = skills["react-patterns"]["body"]
+        for needle in ('ECC', 'Composition', 'drilling props', 'Lift state only as far as needed', "derive, don't sync", 'survive reordering', 'accessible', 'Worked example', 'Proof check', 'When NOT to use', 'loophalt_scan'):
+            self.assertIn(needle, rp_body, needle)
+        self.assertLessEqual(len(rp_body), 16000)
         # route-guard (fixes #530): detailed web skill —
         rg_body = skills["route-guard"]["body"]
         for needle in ("return URL", "403", "404", "401",
