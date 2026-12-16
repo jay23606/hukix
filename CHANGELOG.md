@@ -112,6 +112,14 @@
 - Session cost accounting (fixes #35). A small built-in price table (USD per 1M tokens, per provider/model, overridable in `.hukix.json` with the `pricing` key) converts usage to an estimated USD figure; the per-turn line and the session summary (`/cost`, printed on exit, saved with the session and shown in exports) show tokens and estimated cost side by side, always labelled as an estimate. Costs accumulate across compaction (the summariser call is counted) and sub-agent runs (a child's spend rolls into the parent total), and selftests cover the arithmetic for each provider's usage shape, including cached-token pricing (Anthropic `cache_read_input_tokens`, OpenAI `prompt_tokens_details.cached_tokens`, Gemini `cachedContentTokenCount`). 22 new selftests (875 total).
 
 - Run reports preserve partial work on fatal failure (fixes #80). When a run ends abnormally — step/budget/token cap, loop detection, provider outage, crash, malformed-call stop, or Ctrl-C — Hukix writes a run report next to the session (`~/.hukix/sessions/<name>.run-report.json`) with the task, the stop reason, the files changed in the session with a diff summary, and the last known todo state, and saves the transcript so far; the next `--resume` / `--continue` (or `/resume`) surfaces it ("last run ended abnormally — run report available"). A provisional report is written before the turn runs and refreshed after every tool step, so even a SIGKILL mid-turn leaves one behind; normal completions write no failure report (and clear a stale one), and the machine-readable result reports the path as `run_report`. 14 new selftests (853 total).
+- Scanner integration selftest coverage (fixes #409): a new
+  `TestScannerIntegration` class drives `_find_scanner` precedence
+  (explicit path, `LOOPHALT_SCANNER`, PATH fallback, missing env
+  path) and `tool_loophalt_scan` report handling (clean report,
+  finding formatting, bare-list reports, 100-finding truncation,
+  no-report and bad-shape `ToolError`s, and the honest NOT-scanned
+  message when no scanner exists) with stub scanners.
+  10 new selftests (842 total).
 
 - New `repo_style` tool (fixes #345): samples the repo and returns a
   short style summary inferring naming conventions, formatting, and

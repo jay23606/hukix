@@ -19865,6 +19865,116 @@ class TestRepoStyle(unittest.TestCase):
         self.assertIn("Naming", prompt)
 
 
+class TestScannerIntegration(unittest.TestCase):
+    """Scanner integration (issue #409): _find_scanner precedence and
+    tool_loophalt_scan report handling, driven by stub scanners that
+    write a canned JSON report — no real Loophalt needed."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="hukix-scanner-")
+        self.root = Path(self.tmp) / "project"
+        self.root.mkdir()
+        (self.root / "app.py").write_text("x = 1\n")
+        self._saved_env = os.environ.pop("LOOPHALT_SCANNER", None)
+
+    def tearDown(self):
+        if self._saved_env is not None:
+            os.environ["LOOPHALT_SCANNER"] = self._saved_env
+        else:
+            os.environ.pop("LOOPHALT_SCANNER", None)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _ctx(self, scanner=None):
+        return la.Context(self.root, auto_yes=True, scanner=scanner,
+                          print_fn=lambda text: None)
+
+    def _stub_scanner(self, report, name="stub_loophalt.py"):
+        script = Path(self.tmp) / name
+        script.write_text(
+            "import json, sys\n"
+            "out = sys.argv[sys.argv.index('--json') + 1]\n"
+            "json.dump(%r, open(out, 'w'))\n" % (report,))
+        return str(script)
+
+    def test_explicit_scanner_wins_over_env(self):
+        env_scanner = self._stub_scanner({"findings": []}, "env.py")
+        os.environ["LOOPHALT_SCANNER"] = env_scanner
+        ctx = self._ctx(scanner="/explicit/loophalt.py")
+        self.assertEqual(la._find_scanner(ctx), "/explicit/loophalt.py")
+
+    def test_env_scanner_used_when_no_explicit_path(self):
+        env_scanner = self._stub_scanner({"findings": []})
+        os.environ["LOOPHALT_SCANNER"] = env_scanner
+        self.assertEqual(la._find_scanner(self._ctx()), env_scanner)
+
+    def test_missing_env_scanner_falls_through_to_path(self):
+        os.environ["LOOPHALT_SCANNER"] = str(
+            Path(self.tmp) / "does-not-exist.py")
+        with patch.object(la.shutil, "which",
+                          return_value="/usr/bin/loophalt"):
+            self.assertEqual(la._find_scanner(self._ctx()),
+                             "/usr/bin/loophalt")
+
+    def test_no_scanner_anywhere_reports_not_scanned(self):
+        with patch.object(la.shutil, "which", return_value=None), \
+                patch.object(la.Path, "is_file", return_value=False):
+            result = la.tool_loophalt_scan(self._ctx(), ".")
+        self.assertIn("not found", result)
+        self.assertIn("NOT scanned", result)
+
+    def test_clean_report_says_zero_findings(self):
+        ctx = self._ctx(scanner=self._stub_scanner({"findings": []}))
+        result = la.tool_loophalt_scan(ctx, "app.py")
+        self.assertIn("0 findings. Clean.", result)
+
+    def test_findings_are_formatted_with_rule_and_location(self):
+        report = {"findings": [
+            {"rule_id": "XSS001", "severity": "high", "path": "app.py",
+             "line": 7, "title": "unescaped output"},
+            {"rule_id": "SQL001", "severity": "critical",
+             "path": "app.py", "line": 12, "title": "string-built query"}]}
+        ctx = self._ctx(scanner=self._stub_scanner(report))
+        result = la.tool_loophalt_scan(ctx, ".")
+        self.assertIn("2 finding(s)", result)
+        self.assertIn("- XSS001 [high] app.py:7 — unescaped output",
+                      result)
+        self.assertIn("- SQL001 [critical] app.py:12", result)
+
+    def test_bare_list_report_is_accepted(self):
+        report = [{"rule_id": "CMD001", "severity": "medium",
+                   "path": "app.py", "line": 2, "title": "shell call"}]
+        ctx = self._ctx(scanner=self._stub_scanner(report))
+        result = la.tool_loophalt_scan(ctx, ".")
+        self.assertIn("1 finding(s)", result)
+        self.assertIn("CMD001", result)
+
+    def test_more_than_100_findings_are_truncated(self):
+        report = {"findings": [
+            {"rule_id": "R%03d" % n, "severity": "low", "path": "app.py",
+             "line": n, "title": "finding %d" % n} for n in range(105)]}
+        ctx = self._ctx(scanner=self._stub_scanner(report))
+        result = la.tool_loophalt_scan(ctx, ".")
+        self.assertIn("105 finding(s)", result)
+        self.assertIn("... and 5 more", result)
+        self.assertNotIn("R104", result)
+
+    def test_scanner_without_report_raises_tool_error(self):
+        script = Path(self.tmp) / "silent_scanner.py"
+        script.write_text("import sys\nsys.exit(3)\n")
+        ctx = self._ctx(scanner=str(script))
+        with self.assertRaises(la.ToolError) as caught:
+            la.tool_loophalt_scan(ctx, ".")
+        self.assertIn("produced no report", str(caught.exception))
+        self.assertIn("exit 3", str(caught.exception))
+
+    def test_unexpected_report_shape_raises_tool_error(self):
+        ctx = self._ctx(scanner=self._stub_scanner({"findings": "nope"}))
+        with self.assertRaises(la.ToolError) as caught:
+            la.tool_loophalt_scan(ctx, ".")
+        self.assertIn("unexpected scanner report shape",
+                      str(caught.exception))
+
+
 def _default_root():
     return Path(__file__).resolve().parent.parent
 class TestEvalHarness(unittest.TestCase):
