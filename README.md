@@ -269,6 +269,14 @@ Diff** and **Hukix: Build From a Prompt…**. Install it from source or package
 a `.vsix`; settings and the command list are in
 [vscode-extension/README.md](vscode-extension/README.md).
 
+## Architecture
+
+Hukix ships as one Python module (`hukix.py`) plus a small sibling
+for import-graph diagrams (`hukix_diagram.py`). The
+[architecture overview](docs/architecture.md) has the Mermaid
+diagram, the module map, and the boundaries (dispatcher, `Context`,
+project-root confinement, on-disk state) in one page.
+
 ## What it does on a build
 
 1. **Plans** — a visible todo list (`todo_write`) before any file is touched
