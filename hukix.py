@@ -23973,16 +23973,33 @@ CONFIG_KEYS = {"provider", "model", "small_model", "max_steps", "shell_timeout",
                "webhooks", "workspace_roots", "scan_on_write",
                "mcp_lazy", "mcp_eager"}
 
-MEMORY_FILES = ("HUKIX.md", "AGENTS.md", "CLAUDE.md")
+# Project config names, newest first (issue #97): .hukix.json is the
+# current name; a legacy .nexvora.json is still loaded (with a one-time
+# notice) so no existing project is stranded by the rename.
+CONFIG_FILENAMES = (".hukix.json", ".nexvora.json")
+LEGACY_CONFIG_FILENAME = ".nexvora.json"
 
-# User-level memory lives in the app's config home (~/.hukix, where
-# sessions live too) — the platform equivalent of the ~/.hukix the
-# issue names, until the Hukix -> Hukix rename (#97) lands.
+MEMORY_FILES = ("HUKIX.md", "NEXVORA.md", "AGENTS.md", "CLAUDE.md")
+LEGACY_MEMORY_FILE = "NEXVORA.md"
+
+# User-level memory lives in the app's config home: ~/.hukix now, with
+# ~/.nexvora still read as the legacy location (issue #97).
+USER_MEMORY_DIRS = (".hukix", ".nexvora")
 USER_MEMORY_DIR = ".hukix"
+
+_LEGACY_NOTICES_SHOWN = set()
+
+
+def _legacy_notice(key, message):
+    """One-time stderr notice that a legacy Nexvora name was loaded."""
+    if key in _LEGACY_NOTICES_SHOWN:
+        return
+    _LEGACY_NOTICES_SHOWN.add(key)
+    print("notice: %s" % message, file=sys.stderr)
 
 
 def _memory_file_in(directory):
-    """The first of HUKIX.md / AGENTS.md / CLAUDE.md in a directory."""
+    """The first of HUKIX.md / NEXVORA.md / AGENTS.md / CLAUDE.md."""
     for name in MEMORY_FILES:
         p = Path(directory) / name
         if p.is_file():
@@ -24029,9 +24046,19 @@ def load_memory_files(root, include_project=True):
         found.append((label, expand_memory_imports(
             text, path.parent, {resolved})[:12000]))
 
-    user_file = _memory_file_in(Path.home() / USER_MEMORY_DIR)
-    if user_file is not None:
-        _add(user_file, "~/%s/%s" % (USER_MEMORY_DIR, user_file.name))
+    for dirname in USER_MEMORY_DIRS:
+        user_file = _memory_file_in(Path.home() / dirname)
+        if user_file is None:
+            continue
+        if dirname != USER_MEMORY_DIR \
+                or user_file.name == LEGACY_MEMORY_FILE:
+            _legacy_notice(
+                "user-memory",
+                "loaded legacy memory file ~/%s/%s; rename it to "
+                "~/.hukix/HUKIX.md when convenient"
+                % (dirname, user_file.name))
+        _add(user_file, "~/%s/%s" % (dirname, user_file.name))
+        break
     # User-scope auto-memory (issue #356): facts the agent distilled
     # about the user, loaded in every project — and even for an
     # untrusted folder, because the file is the user's own, not
@@ -24055,6 +24082,11 @@ def load_memory_files(root, include_project=True):
         candidate = _memory_file_in(directory)
         if candidate is None:
             continue
+        if candidate.name == LEGACY_MEMORY_FILE:
+            _legacy_notice(
+                "project-memory",
+                "loaded legacy memory file %s; rename it to HUKIX.md "
+                "when convenient" % candidate)
         # Label relative to the project root, so a parent file reads
         # as ../AGENTS.md and the project file as HUKIX.md.
         label = os.path.relpath(candidate, root_path)
@@ -24696,10 +24728,40 @@ def expand_file_mentions(ctx, text):
     return "\n".join(parts)
 
 
+def _session_dirs():
+    """Session directories, newest first (issue #97).
+
+    New sessions are saved under ~/.hukix/sessions; sessions saved by
+    the pre-rename build under ~/.nexvora/sessions stay readable, so
+    no saved work is stranded.
+    """
+    return [Path.home() / ".hukix" / "sessions",
+            Path.home() / ".nexvora" / "sessions"]
+
+
 def _session_dir():
-    d = Path.home() / ".hukix" / "sessions"
+    d = _session_dirs()[0]
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+def _all_session_paths():
+    """Every saved-session file across the Hukix and legacy dirs.
+
+    A session present in both (same stem) is listed once, from the
+    Hukix directory, which is where new saves land.
+    """
+    seen = set()
+    paths = []
+    for directory in _session_dirs():
+        if not directory.is_dir():
+            continue
+        for path in directory.glob("*.json"):
+            if path.stem in seen:
+                continue
+            seen.add(path.stem)
+            paths.append(path)
+    return paths
 
 
 def _serialize_file_checkpoints(checkpoints):
@@ -24830,8 +24892,18 @@ def _session_save_kwargs(ctx, provider=None):
 def load_session_data(name):
     """Full saved-session payload (messages, checkpoints, ...), or None."""
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "-", name or "last") or "last"
-    path = _session_dir() / (safe + ".json")
-    if not path.is_file():
+    path = None
+    for directory in _session_dirs():
+        candidate = directory / (safe + ".json")
+        if candidate.is_file():
+            path = candidate
+            if directory != _session_dirs()[0]:
+                _legacy_notice(
+                    "session",
+                    "loaded session %r from legacy %s; new saves go "
+                    "to ~/.hukix/sessions" % (safe, directory))
+            break
+    if path is None:
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -24893,7 +24965,7 @@ def list_saved_sessions():
     Corrupt or non-session files are skipped, like search_sessions.
     """
     paths = []
-    for path in _session_dir().glob("*.json"):
+    for path in _all_session_paths():
         try:
             mtime = path.stat().st_mtime
         except OSError:
@@ -25511,7 +25583,7 @@ def search_sessions(query, limit=SEARCH_DEFAULT_LIMIT,
     if not terms or limit <= 0 or snippets_per_session <= 0:
         return []
     paths = []
-    for path in _session_dir().glob("*.json"):
+    for path in _all_session_paths():
         try:
             mtime = path.stat().st_mtime
         except OSError:
@@ -25649,7 +25721,7 @@ def latest_session_for_root(root):
     """
     target = str(Path(root).resolve())
     best = None
-    for path in _session_dir().glob("*.json"):
+    for path in _all_session_paths():
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
@@ -28972,9 +29044,25 @@ def _read_config_path(path):
     return p, data if isinstance(data, dict) else {}, warnings, errors
 
 
+def _project_config_path(root):
+    """<root>/.hukix.json, or the legacy .nexvora.json when only that
+    exists (issue #97 back-compat, with a one-time notice)."""
+    current = Path(root) / CONFIG_FILENAMES[0]
+    if current.is_file():
+        return current
+    legacy = Path(root) / LEGACY_CONFIG_FILENAME
+    if legacy.is_file():
+        _legacy_notice(
+            "config",
+            "loaded legacy config %s; rename it to .hukix.json when "
+            "convenient" % legacy)
+        return legacy
+    return current
+
+
 def _read_config_file(root):
     """Read <root>/.hukix.json (the project layer)."""
-    return _read_config_path(Path(root) / ".hukix.json")
+    return _read_config_path(_project_config_path(root))
 
 
 # --------------------------------------------------------------------------
@@ -29002,7 +29090,7 @@ def _user_config_path():
 def _config_layer_paths(root):
     """(layer, path) pairs in precedence order, lowest first."""
     return (("user", _user_config_path()),
-            ("project", Path(root) / ".hukix.json"),
+            ("project", _project_config_path(root)),
             ("project-local", Path(root) / ".hukix.local.json"))
 
 

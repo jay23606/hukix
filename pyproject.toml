@@ -26,6 +26,7 @@ Scanner = "https://github.com/loophalt/loophalt"
 
 [project.scripts]
 hukix = "hukix:main"
+nexvora = "hukix:main"
 
 [tool.setuptools]
 py-modules = ["hukix", "hukix_diagram"]
