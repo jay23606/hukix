@@ -693,6 +693,22 @@ TOOL_SPECS = [
         "required": [],
     },
     {
+        "name": "bug_prophecy",
+        "description": ("Name the likely next bug in a project directory, with file and line. "
+                        "A deterministic, read-only scan ranks concrete risk signals (a bare or "
+                        "swallowing except, a mutable default argument, eval/exec, a FIXME/TODO/HACK "
+                        "marker, a type-ignore, an empty catch, a file that no longer parses, or a "
+                        "very long Python function) and reports the strongest first as file:line with "
+                        "the reason and a score. When no signal is found it says so instead of "
+                        "inventing a prediction. Use it after a build, or when asked where the next "
+                        "bug is likely to surface."),
+        "properties": {
+            "path": {"type": "string", "description": "Directory relative to the project root (default: the root)"},
+            "limit": {"type": "integer", "description": "Maximum predictions to report (default 10, max 50)"},
+        },
+        "required": [],
+    },
+    {
         "name": "explain_error",
         "description": ("Error Teacher mode: explain, in plain words, why an error "
                         "happened. Pass the error text (a traceback, build or test "
@@ -6159,6 +6175,211 @@ def tool_setup_manual(ctx, path=".", os_name=None):
                  "run; run the steps through run_shell approval.")
     return "\n".join(lines)
 
+
+
+# bug_prophecy (issue #374): name the likely next bug, with file and
+# line. Deterministic and read-only: it ranks concrete risk signals
+# already visible in the source (swallowed exceptions, mutable
+# defaults, eval/exec, FIXME/TODO/HACK markers, type-ignore comments,
+# empty catch blocks, unparseable files, very long Python functions)
+# and never invents a prediction when no signal is present.
+_BUG_PROPHECY_SUFFIXES = {".py", ".js", ".jsx", ".ts", ".tsx", ".mjs",
+                          ".cjs", ".go", ".rb", ".java", ".php", ".sh"}
+_BUG_PROPHECY_MAX_FILES = 500
+_BUG_PROPHECY_MAX_BYTES = 1_048_576
+_BUG_PROPHECY_DEFAULT_LIMIT = 10
+_BUG_PROPHECY_MAX_LIMIT = 50
+_BUG_PROPHECY_LONG_FUNCTION_LINES = 80
+_BUG_PROPHECY_MARKER_RE = re.compile(r"\b(TODO|FIXME|XXX|HACK)\b")
+_BUG_PROPHECY_MARKER_SCORES = {"TODO": 3, "FIXME": 4, "XXX": 4, "HACK": 4}
+_BUG_PROPHECY_EMPTY_CATCH_RE = re.compile(
+    r"\bcatch\b\s*(?:\([^)]*\))?\s*\{\s*\}")
+
+
+def _prophecy_finding(score, rel, line, kind, message):
+    return {"score": score, "file": rel, "line": int(line or 1),
+            "kind": kind, "message": message}
+
+
+def _prophecy_python_findings(rel, text):
+    """Risk signals from one Python file's AST (see _BUG_PROPHECY notes)."""
+    findings = []
+    try:
+        tree = ast.parse(text)
+    except SyntaxError as exc:
+        findings.append(_prophecy_finding(
+            4, rel, exc.lineno or 1, "syntax",
+            "file no longer parses (%s); the next import or run fails here"
+            % (exc.msg or "SyntaxError")))
+        return findings
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ExceptHandler):
+            def _no_op(stmt):
+                if isinstance(stmt, ast.Pass):
+                    return True
+                return (isinstance(stmt, ast.Expr)
+                        and isinstance(stmt.value, ast.Constant)
+                        and stmt.value.value is Ellipsis)
+
+            swallows = bool(node.body) and all(_no_op(s) for s in node.body)
+            if node.type is None:
+                findings.append(_prophecy_finding(
+                    5, rel, node.lineno, "bare-except",
+                    "bare except%s swallows every error, so failures "
+                    "surface later far from their cause"
+                    % (" and does nothing" if swallows else "")))
+            elif swallows:
+                findings.append(_prophecy_finding(
+                    4, rel, node.lineno, "swallowed-except",
+                    "except block only passes, so this failure is "
+                    "silently dropped"))
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            defaults = list(node.args.defaults)
+            defaults += [d for d in node.args.kw_defaults if d is not None]
+            if any(isinstance(d, (ast.List, ast.Dict, ast.Set, ast.ListComp,
+                                  ast.DictComp, ast.SetComp))
+                   for d in defaults):
+                findings.append(_prophecy_finding(
+                    3, rel, node.lineno, "mutable-default",
+                    "'%s' has a mutable default argument, shared across "
+                    "calls" % node.name))
+            length = (getattr(node, "end_lineno", None) or node.lineno) \
+                - node.lineno + 1
+            if length > _BUG_PROPHECY_LONG_FUNCTION_LINES:
+                findings.append(_prophecy_finding(
+                    2, rel, node.lineno, "long-function",
+                    "'%s' is %d lines long, past the %d-line risk "
+                    "threshold" % (node.name, length,
+                                   _BUG_PROPHECY_LONG_FUNCTION_LINES)))
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
+                and node.func.id in ("eval", "exec"):
+            findings.append(_prophecy_finding(
+                3, rel, node.lineno, node.func.id,
+                "%s() runs a string as code here" % node.func.id))
+    return findings
+
+
+def _scan_bug_prophecy(ctx, base):
+    """Scan source files under base; return (findings, scanned, truncated).
+
+    Files are visited in sorted order, .gitignore and the usual skip
+    directories are respected, symlinks escaping the project root are
+    never read, and the scan stops (noted in the output) at
+    _BUG_PROPHECY_MAX_FILES so a huge tree stays cheap.
+    """
+    rules = _gitignore_rules(ctx.root)
+    findings = []
+    scanned = 0
+    truncated = False
+    for dirpath, dirnames, filenames in os.walk(base):
+        if truncated:
+            break
+        rel_dir = Path(dirpath).relative_to(ctx.root)
+        keep = []
+        for d in sorted(dirnames):
+            if d in _SKIP_DIRS or d == ".hukix":
+                continue
+            rel = (rel_dir / d).as_posix() if str(rel_dir) != "." else d
+            if _is_ignored(rel, True, rules):
+                continue
+            keep.append(d)
+        dirnames[:] = keep
+        for fn in sorted(filenames):
+            f = Path(dirpath) / fn
+            if f.suffix.lower() not in _BUG_PROPHECY_SUFFIXES:
+                continue
+            rel = (rel_dir / fn).as_posix() if str(rel_dir) != "." else fn
+            if _is_ignored(rel, False, rules):
+                continue
+            if scanned >= _BUG_PROPHECY_MAX_FILES:
+                truncated = True
+                break
+            if not _within_root(ctx.root, f.resolve()):
+                continue
+            try:
+                if f.stat().st_size > _BUG_PROPHECY_MAX_BYTES:
+                    continue
+                text = f.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            scanned += 1
+            is_python = f.suffix.lower() == ".py"
+            for lineno, line in enumerate(text.splitlines(), 1):
+                match = _BUG_PROPHECY_MARKER_RE.search(line)
+                if match:
+                    marker = match.group(1)
+                    snippet = line.strip()[:120]
+                    findings.append(_prophecy_finding(
+                        _BUG_PROPHECY_MARKER_SCORES[marker], rel, lineno,
+                        marker.lower(),
+                        "%s marker flags known unfinished work: %s"
+                        % (marker, snippet)))
+                if is_python and "type: ignore" in line:
+                    findings.append(_prophecy_finding(
+                        2, rel, lineno, "type-ignore",
+                        "type-ignore suppresses a checker warning here: %s"
+                        % line.strip()[:120]))
+                if not is_python and _BUG_PROPHECY_EMPTY_CATCH_RE.search(line):
+                    findings.append(_prophecy_finding(
+                        4, rel, lineno, "empty-catch",
+                        "empty catch block silently drops this failure"))
+            if is_python:
+                findings.extend(_prophecy_python_findings(rel, text))
+    counts = {}
+    for finding in findings:
+        counts[finding["file"]] = counts.get(finding["file"], 0) + 1
+    findings.sort(key=lambda f: (-f["score"], -counts[f["file"]],
+                                 f["file"], f["line"]))
+    return findings, scanned, truncated
+
+
+def tool_bug_prophecy(ctx, path=".", limit=_BUG_PROPHECY_DEFAULT_LIMIT):
+    """Name the likely next bug under path, with file and line (#374).
+
+    Ranks the deterministic risk signals _scan_bug_prophecy finds and
+    puts the strongest first; with no signals it reports that plainly
+    instead of inventing a prediction. Read-only: writes nothing.
+    """
+    base = _resolve(ctx, path)
+    if not base.is_dir():
+        raise ToolError("bug_prophecy needs a directory: %s" % path)
+    try:
+        cap = int(limit) if limit is not None else _BUG_PROPHECY_DEFAULT_LIMIT
+    except (TypeError, ValueError):
+        raise ToolError("limit must be an integer")
+    if cap < 1:
+        raise ToolError("limit must be at least 1")
+    cap = min(cap, _BUG_PROPHECY_MAX_LIMIT)
+    findings, scanned, truncated = _scan_bug_prophecy(ctx, base)
+    label = path or "."
+    if not findings:
+        return ("Bug prophecy for %s: no likely next bug found. "
+                "Scanned %d source file(s) and found no risk signals "
+                "(no swallowed exceptions, mutable defaults, eval/exec, "
+                "TODO/FIXME markers, type-ignores, empty catches, "
+                "unparseable files, or overlong functions)."
+                % (label, scanned))
+    top = findings[0]
+    lines = ["Bug prophecy for %s: scanned %d source file(s), %d signal(s)"
+             % (label, scanned, len(findings)),
+             "Likely next bug: %s:%d - %s (score %d)"
+             % (top["file"], top["line"], top["message"], top["score"]),
+             "",
+             "Ranked predictions:"]
+    for i, finding in enumerate(findings[:cap], 1):
+        lines.append("  %d. %s:%d [score %d] %s"
+                     % (i, finding["file"], finding["line"],
+                        finding["score"], finding["message"]))
+    if len(findings) > cap:
+        lines.append("  ... and %d more signal(s) not shown (cap %d)"
+                     % (len(findings) - cap, cap))
+    if truncated:
+        lines.append("Note: scan stopped at %d files; pass a narrower "
+                     "path for the rest." % _BUG_PROPHECY_MAX_FILES)
+    lines.append("Read-only prophecy: a ranked prediction from visible "
+                 "risk signals, not a proof a bug exists. Nothing was "
+                 "written and no command was run.")
+    return "\n".join(lines)
 
 
 def tool_repo_diagram(ctx, path=".", max_components=34):
@@ -14000,6 +14221,7 @@ TOOL_FUNCS = {
     "setup_manual": tool_setup_manual,
     "project_detect": tool_project_detect,
     "explain_error": tool_explain_error,
+    "bug_prophecy": tool_bug_prophecy,
     "grep": tool_grep,
     "search_code": tool_search_code,
     "lsp": tool_lsp,
@@ -14052,6 +14274,7 @@ READ_ONLY_TOOLS = frozenset({
     "read_file", "read_many_files", "view_image", "read_pdf", "list_files",
     "repo_digest", "repo_diagram", "ownership_map", "dream", "regret_index",
     "code_doctor", "setup_manual", "project_detect", "explain_error", "grep",
+    "bug_prophecy",
     "search_code", "lsp", "task_output", "read_url", "web_search", "site_info",
     "site_check", "loophalt_scan", "use_skill", "thinking_compiler", "list_automations", "cost_lens",
     "git_info",
