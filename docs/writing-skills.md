@@ -317,6 +317,17 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   end with an explicit list of what could not be verified.
   Adapted for Hukix from the ECC `deep-research` skill
   (affaan-m/ECC), rewritten from scratch.
+- `prompt-optimizer` — sharpen a vague request before building:
+  extract the goal, constraints and output format, keep the user's
+  words for names and numbers, ask at most three clarifying
+  questions, and restate the sharpened prompt for approval.
+  Adapted for Hukix from the ECC `prompt-optimizer` skill
+  (affaan-m/ECC), in original wording.
+- `reverse-engineering`: analyze your own or authorized binaries,
+  file formats, or APIs: permission check first, static analysis
+  before dynamic analysis in an isolated environment, protocol and
+  file-format decoding proven with a small parser, and an
+  evidence-based report with no credentials.
 
 Load any one in a session with `use_skill` and read it as the
 finished article before writing your own.
