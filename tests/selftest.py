@@ -2787,6 +2787,7 @@ class TestExplainError(unittest.TestCase):
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
+        (self.root / "app.py").unlink(missing_ok=True)
         text = ("import os\nimport sys\n\nDEAD_CONST = 3\n\n"
                 "def dead_helper():\n    return 1\n\n"
                 "def used_helper():\n    return 2\n\n"
@@ -2808,6 +2809,7 @@ class TestExplainError(unittest.TestCase):
             encoding="utf-8"), text)
 
     def test_used_and_dynamic_references_suppress_candidates(self):
+        (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
@@ -2861,6 +2863,7 @@ class TestExplainError(unittest.TestCase):
         out = la.run_tool(self.ctx, "code_diet", {"path": ".."})
 
     def test_safe_removal_proven_by_rescan(self):
+        (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
@@ -18554,6 +18557,237 @@ class TestShellHardening(unittest.TestCase):
             ["--allow-shell-env", "BAD-NAME", "do it"])
         self.assertEqual(rc, 2)
         self.assertIn("--allow-shell-env", err)
+
+
+class TestOfflineMode(unittest.TestCase):
+    """Offline mode with local models only (issue #389): --offline
+    (or the offline config key / HUKIX_OFFLINE) implies --no-network
+    and refuses every hosted provider."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=lambda s: None)
+
+    def tearDown(self):
+        la.finish_background_tasks(self.ctx)
+        self.tmp.cleanup()
+
+    def test_context_offline_implies_no_network(self):
+        ctx = la.Context(self.root, auto_yes=True, offline=True,
+                         print_fn=lambda s: None)
+        self.assertTrue(ctx.offline)
+        self.assertTrue(ctx.no_network)
+        plain = la.Context(self.root, auto_yes=True,
+                           print_fn=lambda s: None)
+        self.assertFalse(plain.offline)
+        self.assertFalse(plain.no_network)
+
+    def test_offline_refuses_web_tools(self):
+        ctx = la.Context(self.root, auto_yes=True, offline=True,
+                         print_fn=lambda s: None)
+        for name, args in (("read_url", {"url": "https://example.com"}),
+                           ("web_search", {"query": "hukix"}),
+                           ("site_info", {"url": "https://example.com"}),
+                           ("make_audio", {"text": "hi", "out": "a.mp3"})):
+            out = la.run_tool(ctx, name, args)
+            self.assertIn("disabled", out, name)
+            self.assertIn("--offline", out, name)
+            self.assertIn("--no-network", out, name)
+
+    def test_subagent_inherits_offline(self):
+        ctx = la.Context(self.root, auto_yes=True, offline=True,
+                         print_fn=lambda s: None)
+        ctx.provider = object()
+        seen = {}
+
+        def fake_turn(provider, child, messages, task, **kwargs):
+            seen["offline"] = child.offline
+            seen["no_network"] = child.no_network
+            return "child done"
+
+        with patch.object(la, "agent_turn", fake_turn):
+            out = la._run_child_agent(ctx, "task", 5)
+        self.assertEqual(out, "child done")
+        self.assertTrue(seen["offline"])
+        self.assertTrue(seen["no_network"])
+
+    def test_offline_refuses_hosted_providers(self):
+        for name in sorted(la.HOSTED_PROVIDER_NAMES):
+            with self.subTest(provider=name), \
+                    patch.dict(os.environ, {}, clear=True):
+                with self.assertRaises(la.ToolError) as caught:
+                    la.make_provider(name, offline=True)
+            self.assertIn("--offline", str(caught.exception))
+            self.assertIn("local", str(caught.exception))
+
+    def test_offline_defaults_to_ollama_not_hosted_keys(self):
+        with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "x",
+                                     "OPENAI_API_KEY": "y"}, clear=True):
+            prov = la.make_provider(offline=True)
+        self.assertEqual(prov.name, "ollama")
+        self.assertTrue(la.provider_is_local(prov))
+
+    def test_offline_allows_local_presets(self):
+        for name in ("ollama", "lmstudio", "llamacpp", "vllm"):
+            with self.subTest(preset=name), \
+                    patch.dict(os.environ, {}, clear=True):
+                prov = la.make_provider(name, offline=True)
+            self.assertEqual(prov.name, name)
+            self.assertTrue(la.provider_is_local(prov), name)
+
+    def test_offline_refuses_remote_base_urls(self):
+        # A preset pointed at another host is remote, not local.
+        with patch.dict(os.environ,
+                        {"OLLAMA_BASE_URL": "http://192.168.1.10:11434/v1"},
+                        clear=True):
+            with self.assertRaises(la.ToolError) as caught:
+                la.make_provider("ollama", offline=True)
+        self.assertIn("--offline", str(caught.exception))
+        self.assertIn("192.168.1.10", str(caught.exception))
+        # The same preset online is unaffected.
+        with patch.dict(os.environ,
+                        {"OLLAMA_BASE_URL": "http://192.168.1.10:11434/v1"},
+                        clear=True):
+            prov = la.make_provider("ollama")
+        self.assertFalse(la.provider_is_local(prov))
+        # OpenAI-compatible: remote refused, loopback allowed with
+        # no key at all.
+        with patch.dict(os.environ,
+                        {"OPENAI_BASE_URL": "https://example.com/v1"},
+                        clear=True):
+            with self.assertRaises(la.ToolError):
+                la.make_provider("openai-compatible", offline=True)
+        with patch.dict(os.environ,
+                        {"OPENAI_BASE_URL": "http://localhost:1234/v1"},
+                        clear=True):
+            prov = la.make_provider("openai-compatible", offline=True)
+        self.assertTrue(la.provider_is_local(prov))
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(la.ToolError):
+                la.make_provider("openai", offline=True)
+
+    def test_loopback_url_detection(self):
+        for url in ("http://localhost:11434/v1", "http://127.0.0.1:8000/v1",
+                    "http://127.1.2.3/v1", "http://[::1]:8080/v1",
+                    "https://dev.localhost/v1"):
+            self.assertTrue(la._is_loopback_url(url), url)
+        for url in ("https://api.openai.com/v1", "http://192.168.1.10/v1",
+                    "http://example.com/v1", "http://10.0.0.5/v1",
+                    "", None, "not a url"):
+            self.assertFalse(la._is_loopback_url(url), url)
+
+    def test_offline_env_var(self):
+        for value, expected in (("1", True), ("true", True),
+                                ("yes", True), ("on", True),
+                                ("TRUE", True), ("0", False),
+                                ("false", False), ("", False)):
+            with patch.dict(os.environ, {"HUKIX_OFFLINE": value},
+                            clear=True):
+                self.assertEqual(la._offline_env(), expected, value)
+        with patch.dict(os.environ, {"HUKIX_OFFLINE": "1"}, clear=True):
+            self.assertEqual(la.make_provider().name, "ollama")
+            with self.assertRaises(la.ToolError):
+                la.make_provider("anthropic")
+
+    def test_offline_config_validation(self):
+        self.assertIn("offline", la.CONFIG_KEYS)
+        _w, errors = la.validate_config_data({"offline": True})
+        self.assertEqual(errors, [])
+        _w, errors = la.validate_config_data(
+            {"offline": True, "provider": "ollama"})
+        self.assertEqual(errors, [])
+        for bad in ({"offline": "yes"},
+                    {"offline": True, "provider": "anthropic"},
+                    {"offline": True, "provider": "groq"},
+                    {"offline": True,
+                     "fallback_models": ["anthropic:claude-x"]}):
+            _w, errors = la.validate_config_data(bad)
+            self.assertTrue(errors, bad)
+        _w, errors = la.validate_config_data(
+            {"offline": True, "fallback_models": ["ollama:qwen2.5-coder"]})
+        self.assertEqual(errors, [])
+        (self.root / ".hukix.json").write_text(json.dumps(
+            {"offline": True, "provider": "lmstudio"}), encoding="utf-8")
+        cfg = la.load_config(self.root)
+        self.assertTrue(cfg["offline"])
+
+    def test_offline_fallbacks_skip_hosted(self):
+        warnings = []
+        with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "x"}, clear=True):
+            primary = la.make_provider("ollama", offline=True)
+            chain = la._fallback_providers(
+                ["anthropic:claude-x", "lmstudio:local-model",
+                 "some-bare-model"],
+                primary, warn_fn=warnings.append, offline=True)
+        self.assertEqual([p.name for p in chain], ["lmstudio", "ollama"])
+        self.assertTrue(any("anthropic" in w and "skipped" in w
+                            for w in warnings), warnings)
+
+    def _run_main_capturing_ctx(self, argv):
+        seen = {}
+
+        def fake_turn(provider, ctx, messages, prompt, **kwargs):
+            seen["ctx"] = ctx
+            return "done"
+
+        provider = _CompletingProvider()
+        with patch.object(la, "make_provider", return_value=provider), \
+                patch.object(la, "agent_turn", fake_turn):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), \
+                    contextlib.redirect_stderr(err):
+                rc = la.main(["--cwd", str(self.root)] + argv)
+        return rc, out.getvalue(), err.getvalue(), seen.get("ctx")
+
+    def test_cli_offline_flag_threads_into_context(self):
+        rc, out, _err, ctx = self._run_main_capturing_ctx(
+            ["--offline", "--provider", "ollama", "do it"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(ctx.offline)
+        self.assertTrue(ctx.no_network)
+        self.assertIn("OFFLINE", out)
+
+    def test_cli_offline_config_threads_into_context(self):
+        (self.root / ".hukix.json").write_text(json.dumps(
+            {"offline": True, "provider": "ollama"}), encoding="utf-8")
+        rc, out, _err, ctx = self._run_main_capturing_ctx(["do it"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(ctx.offline)
+        self.assertTrue(ctx.no_network)
+        self.assertIn("OFFLINE", out)
+
+    def test_cli_offline_refuses_hosted_provider(self):
+        # The real make_provider: --offline with a hosted provider is
+        # a usage error before any session or network call.
+        with patch.dict(os.environ, {}, clear=True):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), \
+                    contextlib.redirect_stderr(err):
+                rc = la.main(["--cwd", str(self.root), "--offline",
+                              "--provider", "anthropic", "do it"])
+        self.assertEqual(rc, 2)
+        self.assertIn("--offline", err.getvalue())
+
+    def test_doctor_offline_check(self):
+        ctx = la.Context(self.root, auto_yes=True, offline=True,
+                         print_fn=lambda s: None)
+        with patch.dict(os.environ, {}, clear=True):
+            local = la.make_provider("ollama", offline=True)
+        checks = la.run_doctor_checks(ctx, provider=local,
+                                      check_endpoint=False)
+        offline = [c for c in checks if c["name"] == "Offline"]
+        self.assertEqual(len(offline), 1)
+        self.assertEqual(offline[0]["status"], "pass")
+        self.assertFalse(la.doctor_failed(checks))
+        with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "x"}, clear=True):
+            hosted = la.make_provider("anthropic")
+        checks = la.run_doctor_checks(ctx, provider=hosted,
+                                      check_endpoint=False)
+        offline = [c for c in checks if c["name"] == "Offline"]
+        self.assertEqual(offline[0]["status"], "fail")
+        self.assertTrue(la.doctor_failed(checks))
 
 
 class TestPlugins(unittest.TestCase):

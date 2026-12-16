@@ -29,6 +29,8 @@ Usage:
   hukix "add a login form"          # one-shot task
   hukix --yes "..."                 # auto-approve shell commands
   hukix --no-network "..."          # block outbound network for shell/web tools
+  hukix --offline "..."             # local models only: implies --no-network,
+                                      # hosted providers are refused (issue #389)
   hukix --system-prompt "You are terse." "..."      # replace the base prompt
   hukix --append-system-prompt-file extra.md "..."  # extend it (after memory)
   hukix --automate "check PRs every 15m"   # design + save an automation
@@ -1416,6 +1418,16 @@ TOOL_SPECS = [
 # provider call itself (that is how the agent runs — pair it with a
 # local provider such as Ollama for a fully offline run) and anything
 # the agent process itself does outside these paths.
+#
+# --offline (or "offline": true in .hukix.json, or HUKIX_OFFLINE=1)
+# closes that last gap (issue #389): it implies --no-network and
+# refuses every non-local provider. Only the local presets (ollama,
+# lmstudio, llamacpp, vllm) and an OpenAI-compatible endpoint on a
+# loopback address (localhost, 127.0.0.0/8, ::1) may serve the run,
+# so no prompt or tool output can leave the machine through the
+# model call either. With no provider named at all, offline mode
+# defaults to the ollama preset instead of auto-detecting a hosted
+# key. Fallback models that are not local are skipped with a warning.
 # --------------------------------------------------------------------------
 
 # A name is secret-looking when one of its underscore/dash separated
@@ -1487,12 +1499,28 @@ def _ctx_no_network(ctx):
     return bool(getattr(ctx, "no_network", False))
 
 
+def _ctx_offline(ctx):
+    """True when `ctx` runs in --offline mode (issue #389)."""
+    return bool(getattr(ctx, "offline", False))
+
+
+def _offline_env():
+    """True when HUKIX_OFFLINE requests offline mode (issue #389).
+
+    Follows the usual boolean values (``1``/``true``/``yes``/``on``,
+    case-insensitive); anything else, including ``0``, is off.
+    """
+    return (os.environ.get("HUKIX_OFFLINE") or "").strip().lower() \
+        in ("1", "true", "yes", "on")
+
+
 def _require_network(ctx, tool):
-    """Refuse an outbound-network tool in --no-network mode."""
+    """Refuse an outbound-network tool in --no-network/offline mode."""
     if _ctx_no_network(ctx):
+        mode = "--offline" if _ctx_offline(ctx) else "--no-network"
         raise ToolError(
-            "%s is disabled in --no-network mode: outbound network "
-            "access is blocked for this run" % tool)
+            "%s is disabled in %s mode (--no-network): outbound network "
+            "access is blocked for this run" % (tool, mode))
 
 
 # Probed once per process: the argv prefix that runs a command with
@@ -1607,7 +1635,7 @@ class Context:
                  depth=0, provider=None, system_prompt=None,
                  append_system_prompt=None, require_prior_read=True,
                  max_tool_output_chars=DEFAULT_MAX_TOOL_OUTPUT_CHARS,
-                 shell_env_allowlist=None, no_network=False,
+                 shell_env_allowlist=None, no_network=False, offline=False,
                  interactive=False, trusted=True, small_model=None,
                  fallback_providers=None,
                  shell_session_idle_timeout=900, pricing=None,
@@ -1639,7 +1667,12 @@ class Context:
         # allowlisted past the secret scrub, and the --no-network
         # run mode. Sub-agents inherit both (see _run_child_agent).
         self.shell_env_allowlist = list(shell_env_allowlist or [])
-        self.no_network = bool(no_network)
+        # Offline mode (issue #389): local models only. It implies
+        # no_network, so every existing network block (shell namespace,
+        # web tools, remote MCP, serve_site) applies unchanged; the
+        # provider side is enforced by make_provider(offline=True).
+        self.offline = bool(offline)
+        self.no_network = bool(no_network or offline)
         self.hooks = dict(hooks or {})
         # Folder trust (issue #86): False when the project root is not
         # (yet) trusted — build_system_prompt and the /clear reload then
@@ -14235,6 +14268,7 @@ def _run_child_agent(ctx, task, steps, index=None, agent=None,
                         ctx, "require_run_before_ship", False),
                     run_before_ship_command=getattr(
                         ctx, "run_before_ship_command", None),
+                    offline=getattr(ctx, "offline", False),
                     # A worktree child is the same project as its parent,
                     # so it inherits the parent's trust decision (issue
                     # #86) instead of re-prompting for a new directory.
@@ -18746,6 +18780,65 @@ def _connector_key(credential_name):
         return None
 
 
+def _is_loopback_url(url):
+    """True when `url` points at this machine (issue #389).
+
+    Accepts ``localhost`` (and ``*.localhost``), any 127.0.0.0/8
+    address and ``::1``. A hostname that merely resolves locally is
+    not accepted: offline mode must not depend on DNS.
+    """
+    if not url:
+        return False
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").strip().lower()
+    except ValueError:
+        return False
+    host = host.rstrip(".")
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+# Provider names that are always hosted: their endpoint is fixed in
+# code (or a vendor host), never a local server (issue #389).
+HOSTED_PROVIDER_NAMES = frozenset({
+    "anthropic", "gemini", "moonshot", "groq", "openrouter", "mistral",
+    "deepseek", "cerebras", "iteracompute"})
+
+# Provider names that can be local when their base URL is loopback:
+# the generic OpenAI-compatible route (issue #389).
+_OPENAI_COMPAT_PROVIDER_NAMES = ("openai", "openai-compatible", "compatible")
+
+
+def provider_is_local(provider):
+    """True when `provider` talks only to a model on this machine.
+
+    A local preset (ollama/lmstudio/llamacpp/vllm) or an
+    OpenAI-compatible provider whose base URL is loopback. Anything
+    else (hosted names, no base URL, a remote base URL) is not local.
+    """
+    name = getattr(provider, "name", None)
+    if name in LOCAL_PROVIDER_PRESETS \
+            or name in _OPENAI_COMPAT_PROVIDER_NAMES:
+        return _is_loopback_url(getattr(provider, "base_url", None))
+    return False
+
+
+def _offline_provider_error(provider_name, detail=None):
+    """ToolError refusing a non-local provider in --offline mode."""
+    message = ("--offline: provider %r is not a local model (%s). "
+               "Offline mode uses local models only: use --provider "
+               "ollama, lmstudio, llamacpp or vllm, or an "
+               "OpenAI-compatible endpoint on a loopback address "
+               "(for example OPENAI_BASE_URL=http://localhost:1234/v1)."
+               % (provider_name, detail or "hosted providers would "
+                  "send this run off the machine"))
+    return ToolError(message)
+
+
 # Local-runtime presets (issue #32): one name selects the runtime's
 # default OpenAI-compatible base URL, a placeholder/default model and
 # the local quirks (no API key, smaller context budget, /models
@@ -18981,12 +19074,22 @@ class FakeProvider:
         return req
 
 
-def _make_provider(provider_name=None, model=None):
+def _make_provider(provider_name=None, model=None, offline=False):
+    # Offline mode (issue #389): HUKIX_OFFLINE counts like the flag.
+    # A hosted provider is refused below, a loopback-only
+    # OpenAI-compatible endpoint is allowed, and with nothing named
+    # at all the ollama preset is the default instead of whichever
+    # hosted key happens to be in the environment.
+    offline = bool(offline or _offline_env())
     provider_name = (provider_name or os.environ.get("HUKIX_PROVIDER")
                      or os.environ.get("LOOPHALT_AGENT_PROVIDER")
                      or "").strip().lower()
+    if offline and provider_name in HOSTED_PROVIDER_NAMES:
+        raise _offline_provider_error(provider_name)
     if not provider_name:
-        if os.environ.get("ANTHROPIC_API_KEY"):
+        if offline:
+            provider_name = "ollama"
+        elif os.environ.get("ANTHROPIC_API_KEY"):
             provider_name = "anthropic"
         elif os.environ.get("OPENAI_API_KEY"):
             provider_name = "openai"
@@ -18997,18 +19100,29 @@ def _make_provider(provider_name=None, model=None):
         if not key:
             raise ToolError("ANTHROPIC_API_KEY is not set")
         return AnthropicProvider(key, model or _model_env() or "claude-sonnet-4-5")
-    if provider_name in ("openai", "openai-compatible", "compatible"):
+    if provider_name in _OPENAI_COMPAT_PROVIDER_NAMES:
         key = os.environ.get("OPENAI_API_KEY")
+        base_url = (os.environ.get("OPENAI_BASE_URL")
+                    or "https://api.openai.com/v1")
+        if offline and not _is_loopback_url(base_url):
+            raise _offline_provider_error(
+                provider_name,
+                "base URL %r is not a loopback address" % base_url)
         if not key and provider_name == "openai" \
-                and not os.environ.get("OPENAI_BASE_URL"):
+                and not os.environ.get("OPENAI_BASE_URL") \
+                and not offline:
             # Muse environment: fall back to the connected OpenAI
             # account. Never for compatible endpoints — the surrogate is
-            # only valid on api.openai.com.
+            # only valid on api.openai.com, and never offline.
             key = _connector_key("custom.openai")
+        if not key and offline:
+            # A loopback server usually needs no credential; a dummy
+            # fills the Authorization header like the local presets.
+            key = "local"
         if not key:
             raise ToolError("OPENAI_API_KEY is not set")
         return OpenAIProvider(key, model or _model_env() or "gpt-4.1",
-                              os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1")
+                              base_url)
     if provider_name == "gemini":
         key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
         if not key:
@@ -19131,6 +19245,13 @@ def _make_provider(provider_name=None, model=None):
         base_url = (os.environ.get(preset["base_url_env"])
                     or os.environ.get("OPENAI_BASE_URL")
                     or preset["base_url"])
+        if offline and not _is_loopback_url(base_url):
+            # A preset pointed at another host is a remote server,
+            # not a local model: explicitly allowed online, refused
+            # offline (issue #389).
+            raise _offline_provider_error(
+                provider_name,
+                "base URL %r is not a loopback address" % base_url)
         prov = OpenAIProvider(provider_name,
                               model or _model_env() or preset["default_model"],
                               base_url)
@@ -19152,7 +19273,8 @@ def _make_provider(provider_name=None, model=None):
         "for a local model with no key")
 
 
-def make_provider(provider_name=None, model=None, text_tool_calls=None):
+def make_provider(provider_name=None, model=None, text_tool_calls=None,
+                  offline=False):
     """Build a provider, applying the tool-calling capability flag.
 
     ``text_tool_calls`` True marks the model as having no native
@@ -19161,7 +19283,7 @@ def make_provider(provider_name=None, model=None, text_tool_calls=None):
     HUKIX_TEXT_TOOL_CALLS (legacy NEXVORA_TEXT_TOOL_CALLS also
     honoured); native models are otherwise untouched.
     """
-    provider = _make_provider(provider_name, model)
+    provider = _make_provider(provider_name, model, offline=offline)
     if text_tool_calls is None:
         text_tool_calls = (os.environ.get("HUKIX_TEXT_TOOL_CALLS", "")
                            or os.environ.get(
@@ -19202,16 +19324,19 @@ def _parse_fallback_models(entries, provider):
     return chain
 
 
-def _fallback_providers(entries, provider, warn_fn=None):
+def _fallback_providers(entries, provider, warn_fn=None, offline=False):
     """Build the fallback provider chain from config entries (issue #15).
 
     Entries that cannot be constructed (e.g. a missing API key) are
     skipped with a visible warning instead of breaking startup.
+    In offline mode (issue #389) a non-local fallback is refused by
+    make_provider the same way, so it is skipped here too: a fallback
+    may never send an offline run to a hosted provider.
     """
     chain = []
     for name, model in _parse_fallback_models(entries, provider):
         try:
-            chain.append(make_provider(name, model))
+            chain.append(make_provider(name, model, offline=offline))
         except ToolError as e:
             if warn_fn is not None:
                 warn_fn("fallback model %s:%s skipped: %s"
@@ -20615,6 +20740,7 @@ CONFIG_KEYS = {"provider", "model", "small_model", "max_steps", "shell_timeout",
                "shell_session_idle_timeout",
                "allow_shell", "hooks", "mcp_servers", "require_prior_read",
                "max_tool_output_chars", "shell_env_allowlist", "no_network",
+               "offline",
                "max_budget_usd", "session_token_budget",
                "task_token_budget", "task_budget_usd",
                "token_budget_warn_threshold", "fallback_models", "pricing",
@@ -25353,6 +25479,29 @@ def validate_config_data(data, path=".hukix.json"):
     if "text_tool_calls" in data and not isinstance(
             data["text_tool_calls"], bool):
         error("text_tool_calls", "a boolean", data["text_tool_calls"])
+    if "offline" in data and not isinstance(data["offline"], bool):
+        error("offline", "a boolean", data["offline"])
+    elif data.get("offline") is True:
+        # Cross-check what config alone can decide (issue #389): a
+        # hosted provider or hosted fallback cannot serve an offline
+        # run. Loopback-ness of an OpenAI-compatible base URL depends
+        # on the environment and is enforced at provider build time.
+        provider_value = data.get("provider")
+        if isinstance(provider_value, str) \
+                and provider_value.strip().lower() in HOSTED_PROVIDER_NAMES:
+            error("provider",
+                  "a local provider (ollama, lmstudio, llamacpp, vllm) "
+                  "or a loopback OpenAI-compatible endpoint while "
+                  "offline is true", provider_value)
+        fallbacks = data.get("fallback_models")
+        if isinstance(fallbacks, list):
+            for item in fallbacks:
+                if isinstance(item, str) and ":" in item:
+                    name = item.split(":", 1)[0].strip().lower()
+                    if name in HOSTED_PROVIDER_NAMES:
+                        error("fallback_models",
+                              "local fallback models only while offline "
+                              "is true", item)
     if "hooks" in data:
         value = data["hooks"]
         if not isinstance(value, dict):
@@ -25929,6 +26078,10 @@ def _detect_doctor_provider_name(config):
             or os.environ.get("LOOPHALT_AGENT_PROVIDER") or "").strip().lower()
     if name:
         return name
+    if (config or {}).get("offline") or _offline_env():
+        # Offline default (issue #389), mirroring make_provider: the
+        # ollama preset, never a hosted key found in the environment.
+        return "ollama"
     for env, provider in (("ANTHROPIC_API_KEY", "anthropic"),
                           ("OPENAI_API_KEY", "openai"),
                           ("GEMINI_API_KEY", "gemini"),
@@ -26050,6 +26203,29 @@ def run_doctor_checks(ctx, provider=None, check_endpoint=True,
                                "fix": "export %s=<your key> — "
                                       "docs/providers.md says where to get "
                                       "one" % key_envs[0]})
+
+    # Offline mode (issue #389): only reported when it is on, so a
+    # normal checkup is unchanged. A hosted provider (by name when
+    # no provider object could be built) fails the check.
+    if getattr(ctx, "offline", False) or (config or {}).get("offline") \
+            or _offline_env():
+        if provider is not None:
+            is_local = provider_is_local(provider)
+            shown = getattr(provider, "name", "?")
+        else:
+            is_local = name in LOCAL_PROVIDER_PRESETS
+            shown = name or "none"
+        if is_local:
+            checks.append({"name": "Offline", "status": "pass",
+                           "detail": "offline mode: local provider %s"
+                                     % shown, "fix": None})
+        else:
+            checks.append({"name": "Offline", "status": "fail",
+                           "detail": "offline mode is on but provider "
+                                     "%s is not a local model" % shown,
+                           "fix": "use --provider ollama, lmstudio, "
+                                  "llamacpp or vllm, or a loopback "
+                                  "OPENAI_BASE_URL (docs/providers.md)"})
 
     if check_endpoint:
         if provider is None:
@@ -26195,11 +26371,13 @@ def run_doctor_command(cwd, print_fn=print):
     Exit 0 when every check passes (warnings allowed); 1 when any
     check fails, so it can gate scripts.
     """
-    ctx = Context(cwd, print_fn=lambda *a: None)
+    _path, config, _warnings, _errors = _read_config_file(cwd)
+    offline = bool((config or {}).get("offline") or _offline_env())
+    ctx = Context(cwd, print_fn=lambda *a: None, offline=offline)
     provider = None
-    _path, config, _warnings, _errors = _read_config_file(ctx.root)
     try:
-        provider = make_provider((config or {}).get("provider"))
+        provider = make_provider((config or {}).get("provider"),
+                                 offline=offline)
     except ToolError:
         provider = None  # a missing credential is a failed check, not a crash
     checks = run_doctor_checks(ctx, provider=provider)
@@ -27676,6 +27854,8 @@ def _build_main_parser():
     ap.add_argument("--yes", action="store_true", help="auto-approve shell commands")
     ap.add_argument("--no-network", action="store_true",
                     help="block outbound network access for shell commands, hooks and web tools where the platform supports it (Linux unshare / macOS sandbox-exec); shell commands are refused where it cannot be blocked. The model provider call itself is not blocked. Same effect as no_network: true in .hukix.json")
+    ap.add_argument("--offline", action="store_true",
+                    help="offline mode with local models only (issue #389): implies --no-network and refuses every hosted provider. Only the local presets (ollama, lmstudio, llamacpp, vllm) and OpenAI-compatible endpoints on a loopback address are allowed; with no provider named, the ollama preset is the default. Non-local fallback models are skipped. Same effect as offline: true in .hukix.json or HUKIX_OFFLINE=1")
     ap.add_argument("--allow-shell-env", action="append", default=[], metavar="NAME",
                     help="let shell commands see the named environment variable even though it looks secret (repeatable; adds to shell_env_allowlist in .hukix.json). Secret-looking variables are scrubbed from child processes by default")
     ap.add_argument("--plan", action="store_true", help="start in plan mode (read-only until you approve a plan)")
@@ -28289,7 +28469,7 @@ def list_detached_runs(ctx):
 
 
 def start_detached_run(ctx, task, provider_name=None, model=None,
-                       max_steps=40, worktree=False):
+                       max_steps=40, worktree=False, offline=False):
     """Start a detached run: record it, spawn the worker child, return
     the record.
 
@@ -28317,7 +28497,9 @@ def start_detached_run(ctx, task, provider_name=None, model=None,
     # Issue #280: @path file mentions attach the file inline, like a
     # one-shot prompt (the record keeps the expanded task).
     task = expand_file_mentions(ctx, task)
-    provider = make_provider(provider_name, model)
+    offline = bool(offline or getattr(ctx, "offline", False)
+                   or _offline_env())
+    provider = make_provider(provider_name, model, offline=offline)
     run_id = _new_run_id()
     run_worktree = None
     if worktree:
@@ -28326,7 +28508,8 @@ def start_detached_run(ctx, task, provider_name=None, model=None,
             path_prefix="hukix-worktree-", what="--worktree",
             where="for detached run %s" % run_id)
     record = _create_run_record(ctx, task, provider, max_steps=max_steps,
-                                run_id=run_id, worktree=run_worktree)
+                                run_id=run_id, worktree=run_worktree,
+                                offline=offline)
     log_path = _run_dir(ctx, run_id) / "log.txt"
     env = dict(os.environ, PYTHONUNBUFFERED="1")
     log_fh = open(log_path, "ab")
@@ -28352,7 +28535,7 @@ def start_detached_run(ctx, task, provider_name=None, model=None,
 
 
 def _create_run_record(ctx, task, provider, max_steps=40, run_id=None,
-                       worktree=None):
+                       worktree=None, offline=False, workspace_roots=None):
     """The run.json for a new run (shared by start_detached_run and
     tests that drive the worker in-process). `worktree` is a _Worktree
     from _create_worktree (issue #391) or None; its path, branch and
@@ -28371,6 +28554,7 @@ def _create_run_record(ctx, task, provider, max_steps=40, run_id=None,
         "session": "run-" + run_id,
         "provider": provider.name,
         "model": getattr(provider, "model", None),
+        "offline": bool(offline),
         "max_steps": max_steps,
         "steps": 0,
         "usage": {"input": 0, "output": 0},
@@ -28552,15 +28736,18 @@ def run_detached_child(run_id, root=None):
     no-user fallback. Returns the one-shot exit code for the outcome.
     """
     root = Path(root or os.getcwd()).resolve()
-    ctx = Context(root, auto_yes=True, interactive=False)
-    record = _read_run_record(ctx, run_id)
+    record = _read_run_record(Context(root), run_id)
     if record is None:
-        print("error: no detached run %r in %s" % (run_id, ctx.root),
+        print("error: no detached run %r in %s" % (run_id, root),
               file=sys.stderr)
         return 2
+    # The offline flag recorded at start (issue #389) constrains the
+    # provider rebuilt here, exactly as in the spawning process.
+    offline = bool(record.get("offline"))
+    ctx = Context(root, auto_yes=True, interactive=False, offline=offline)
     try:
         provider = make_provider(record.get("provider"),
-                                 record.get("model"))
+                                 record.get("model"), offline=offline)
     except ToolError as e:
         record["status"] = "error"
         record["stop_reason"] = TURN_PROVIDER_ERROR
@@ -28831,7 +29018,8 @@ def main(argv=None):
                     provider_name=cfg.get("provider"),
                     model=cfg.get("model"),
                     max_steps=int(cfg.get("max_steps") or 40),
-                    worktree=run_ns.worktree)
+                    worktree=run_ns.worktree,
+                    offline=bool(cfg.get("offline")))
             except ToolError as e:
                 print("error: %s" % e, file=sys.stderr)
                 return 2
@@ -28973,6 +29161,11 @@ def main(argv=None):
     # object / NDJSON events, so agent output is collected instead of
     # printed and the banner goes to stderr.
     _machine_lines = []
+    # Offline mode (issue #389): --offline, the offline config key or
+    # HUKIX_OFFLINE. It implies no_network on the Context below and
+    # constrains the provider built further down to local models.
+    offline = bool(getattr(ns, "offline", False) or cfg.get("offline")
+                   or _offline_env())
     ctx = Context(ns.cwd,
                   auto_yes=ns.yes or bool(cfg.get("auto_yes")),
                   scanner=ns.scanner,
@@ -28993,7 +29186,6 @@ def main(argv=None):
                   shell_env_allowlist=list(
                       cfg.get("shell_env_allowlist") or [])
                   + list(ns.allow_shell_env),
-                  no_network=bool(ns.no_network or cfg.get("no_network")),
                   pricing=cfg.get("pricing") or {},
                   # Issue #349: --require-run-before-ship beats the
                   # require_run_before_ship config key; the ship
@@ -29003,6 +29195,9 @@ def main(argv=None):
                       if ns.require_run_before_ship is not None
                       else cfg.get("require_run_before_ship", False)),
                   run_before_ship_command=cfg.get("run_before_ship_command"),
+                  no_network=bool(ns.no_network or cfg.get("no_network")
+                                 or offline),
+                  offline=offline,
                   # Cheap model for compaction and sub-agents (issue #12):
                   # --small-model beats HUKIX_SMALL_MODEL, which beats
                   # the small_model config key; unset means the main
@@ -29123,15 +29318,18 @@ def main(argv=None):
             ns.provider or cfg.get("provider"),
             ns.model or cfg.get("model"),
             text_tool_calls=True if (ns.text_tool_calls
-                                     or cfg.get("text_tool_calls")) else None)
+                                     or cfg.get("text_tool_calls")) else None,
+            offline=offline)
     except ToolError as e:
         print("error: %s" % e, file=sys.stderr)
         return 2
     # Fallback chain (issue #15): ordered models tried when the primary
     # provider fails with a rate-limit, network, model-not-found or other
     # transient error. Unconstructible entries warn and are skipped.
+    # Offline (issue #389): non-local fallbacks are refused the same
+    # way and skipped, never silently used.
     ctx.fallback_providers = _fallback_providers(
-        cfg.get("fallback_models"), provider,
+        cfg.get("fallback_models"), provider, offline=offline,
         warn_fn=lambda msg: print("warning: %s" % msg, file=sys.stderr))
 
     commands = load_commands(ctx.root, include_project=trusted)
@@ -29171,12 +29369,13 @@ def main(argv=None):
         print("error: %s" % e, file=sys.stderr)
         return 2
 
-    print("Hukix %s — provider %s, model %s, project %s%s%s%s%s"
+    print("Hukix %s — provider %s, model %s, project %s%s%s%s%s%s"
           % (VERSION, provider.name, provider.model, ctx.root,
              ", memory: " + mem_name if mem_name else "",
              ", PLAN MODE" if ctx.plan_mode else "",
              ", DRY RUN" if ctx.dry_run else "",
-             ", NO-NETWORK" if ctx.no_network else ""),
+             ", NO-NETWORK" if ctx.no_network else "",
+             ", OFFLINE" if offline else ""),
           file=sys.stderr if machine_mode else sys.stdout)
     notice = intent_notice(ctx.root, include_project=trusted)
     if notice:
