@@ -2504,6 +2504,8 @@ class TestProjectDetect(unittest.TestCase):
     """project_detect: existing-project stack detection (#94)."""
 class TestBugProphecy(unittest.TestCase):
     """bug_prophecy names the likely next bug with file and line (#374)."""
+class TestCodeDiet(unittest.TestCase):
+    """code_diet reports dead code with proof and deletes nothing (#372)."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -2771,6 +2773,111 @@ class TestExplainError(unittest.TestCase):
         out = la.run_tool(self.ctx, "bug_prophecy", {"path": "nope"})
         self.assertIn("needs a directory", out)
         out = la.run_tool(self.ctx, "bug_prophecy", {"path": ".."})
+
+    def test_registered_read_only_3(self):
+        self.assertIn("code_diet", la.TOOL_FUNCS)
+        names = [s["name"] for s in la.all_tool_specs()]
+        self.assertIn("code_diet", names)
+        self.assertIn("code_diet", la.READ_ONLY_TOOLS)
+        self.assertNotIn("code_diet", la.WRITE_TOOLS)
+
+    def test_reports_candidates_with_proof_and_deletes_nothing(self):
+        (self.root / "app.py").unlink(missing_ok=True)
+        (self.root / "app.py").unlink(missing_ok=True)
+        (self.root / "app.py").unlink(missing_ok=True)
+        text = ("import os\nimport sys\n\nDEAD_CONST = 3\n\n"
+                "def dead_helper():\n    return 1\n\n"
+                "def used_helper():\n    return 2\n\n"
+                "def entry():\n    print(sys.argv, used_helper())\n"
+                "    return 0\n    print('unreachable')\n\n"
+                "print(entry())\n")
+        self._write("a.py", text)
+        out = la.tool_code_diet(self.ctx)
+        self.assertIn("1 Python file(s) scanned, 0 parse failure(s)", out)
+        self.assertIn("- a.py:1 os (proof: 0 references in a.py", out)
+        self.assertIn("variable DEAD_CONST", out)
+        self.assertIn("function dead_helper", out)
+        self.assertIn("unreachable statement(s) after return", out)
+        self.assertIn("0 references across 1 scanned file(s)", out)
+        self.assertNotIn("function used_helper", out)
+        self.assertNotIn("function entry", out)
+        self.assertIn("Read-only: nothing was deleted", out)
+        self.assertEqual((self.root / "a.py").read_text(
+            encoding="utf-8"), text)
+
+    def test_used_and_dynamic_references_suppress_candidates(self):
+        (self.root / "app.py").unlink(missing_ok=True)
+        (self.root / "app.py").unlink(missing_ok=True)
+        (self.root / "app.py").unlink(missing_ok=True)
+        self._write("helpers.py",
+                    "def via_string():\n    return 1\n\n"
+                    "def via_attribute():\n    return 2\n")
+        self._write("__init__.py", "from stuff import reexported\n")
+        self._write("main.py",
+                    "import helpers\n\n"
+                    "@register\ndef decorated():\n    return 1\n\n"
+                    "def main():\n    return 0\n\n"
+                    "def test_something():\n    pass\n\n"
+                    "class MyTest(TestCase):\n"
+                    "    def test_x(self):\n        pass\n\n"
+                    "def dynamic():\n"
+                    "    return getattr(helpers, 'via_string')\n\n"
+                    "print(helpers.via_attribute, dynamic(), main())\n")
+        out = la.tool_code_diet(self.ctx)
+        self.assertIn("No dead-code candidates found", out)
+        for suppressed in ("function decorated", "via_string",
+                           "via_attribute", "reexported", "MyTest"):
+            self.assertNotIn(suppressed, out)
+
+    def test_recursive_only_function_is_still_a_candidate(self):
+        self._write("a.py",
+                    "def spin(n):\n    return spin(n - 1) if n else 0\n")
+        out = la.tool_code_diet(self.ctx)
+        self.assertIn("function spin", out)
+
+    def test_parse_failure_is_reported_and_scan_continues(self):
+        self._write("good.py", "def dead_fn():\n    return 1\n")
+        self._write("bad.py", "def broken(:\n")
+        out = la.tool_code_diet(self.ctx)
+        self.assertIn("1 parse failure(s)", out)
+        self.assertIn("bad.py", out)
+        self.assertIn("function dead_fn", out)
+
+    def test_pattern_narrows_the_scan(self):
+        self._write("a.py", "def dead_a():\n    return 1\n")
+        self._write("sub/b.py", "def dead_b():\n    return 2\n")
+        out = la.tool_code_diet(self.ctx, pattern="a.py")
+        self.assertIn("1 Python file(s) scanned", out)
+        self.assertIn("function dead_a", out)
+        self.assertNotIn("dead_b", out)
+
+    def test_refuses_missing_directory_and_escapes_2(self):
+        out = la.run_tool(self.ctx, "code_diet", {"path": "nope"})
+        self.assertIn("not a directory", out)
+        out = la.run_tool(self.ctx, "code_diet", {"path": ".."})
+
+    def test_safe_removal_proven_by_rescan(self):
+        (self.root / "app.py").unlink(missing_ok=True)
+        (self.root / "app.py").unlink(missing_ok=True)
+        (self.root / "app.py").unlink(missing_ok=True)
+        self._write("a.py",
+                    "def dead_helper():\n    return 1\n\n\n"
+                    "def used_helper():\n    return 2\n\n"
+                    "print(used_helper())\n")
+        out = la.tool_code_diet(self.ctx)
+        self.assertIn("function dead_helper", out)
+        la.run_tool(self.ctx, "read_file", {"path": "a.py"})
+        edited = la.run_tool(
+            self.ctx, "edit_file",
+            {"path": "a.py",
+             "old_text": "def dead_helper():\n    return 1\n\n\n",
+             "new_text": ""})
+        self.assertFalse(edited.startswith("error"), edited)
+        text = (self.root / "a.py").read_text(encoding="utf-8")
+        compile(text, "a.py", "exec")
+        out = la.tool_code_diet(self.ctx)
+        self.assertNotIn("dead_helper", text)
+        self.assertIn("No dead-code candidates found", out)
 
 
 class TestReadManyFiles(unittest.TestCase):
