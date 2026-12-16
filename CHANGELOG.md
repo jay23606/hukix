@@ -10,6 +10,14 @@
   ordered around the deploy, post-deploy smoke test with
   expected output; registered in `docs/writing-skills.md` and
   asserted by the shipped-examples selftest.
+- `react-patterns` skill (fixes #513): new shipped skill at
+  `.hukix/skills/react-patterns/SKILL.md`, adapted from the ECC
+  `react-patterns` skill and rewritten from scratch —
+  composition over prop drilling, lifting state only as far as
+  needed, effect discipline (derive, don't sync), stable keys,
+  accessible interactive elements, anti-pattern/fix example
+  pair; registered in `docs/writing-skills.md` and asserted by
+  the shipped-examples selftest.
 
 - `security-review` skill (fixes #515): new shipped skill at
   `.hukix/skills/security-review/SKILL.md`, adapted from the ECC
