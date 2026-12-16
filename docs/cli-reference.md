@@ -24,6 +24,7 @@ hukix config show                           # print the effective config with ea
 hukix doctor                                  # run the setup checkup without starting a session (see below)
 hukix dream                                   # build the nightly repo improvement list (see below)
 hukix wiki [build|ask|status]               # generate the repo wiki: overview + one page per top-level module under .hukix/wiki/ (ask takes a question; see below)
+hukix map [path] [--depth N]                # code map: repo structure in one view (summary, languages, entry points, tree)
 hukix sessions export my-session            # render a saved session as Markdown (see below)
 hukix completions bash                      # print a bash completion script (zsh and fish also available)
 hukix mcp login remote                      # OAuth login for a remote MCP server (hukix mcp logout remote removes the token)
@@ -100,6 +101,7 @@ interactive session.
 | `hukix config show` | `--cwd PATH` (default `.`) | Print the effective config with each value's source layer annotated (`user`, `project`, `project-local` — or several, when a list or dict was merged from more than one layer). Exit 2 when any layer is invalid. |
 | `hukix doctor` | `--cwd PATH` (default `.`) | Run the setup checkup without starting a session (see Doctor below). Exit 0 when every check passes (warnings allowed); exit 1 when any check fails, so it can gate scripts. |
 | `hukix dream` | `--cwd PATH` (default `.`), `--path PATH` (default `.`), `--limit N` (default `10`), `--output PATH` | Build the nightly repo improvement list (Dreaming Agent, issue #361): stale TODO/FIXME/HACK/XXX markers, Python modules no test file mentions, and files over 500 lines, ranked markers first (see Dream below). Prints the Markdown report; with `--output` also writes it to `PATH`. Exit 0 on success, 2 for a bad path or limit. |
+| `hukix map [path]` | `--depth N` (default 3, max 6), `--cwd PATH` (default `.`) | Print the code map (issue #393): repo structure in one view — totals (files, directories, bytes), language breakdown by extension, entry points and manifests, top-level layout with per-directory file counts, and a directory tree capped at `--depth` levels (deeper directories collapsed with a file count). Respects `.gitignore`, skips noise directories and secret-looking files, reads no file contents. Exit 0 on success, 2 for a usage error (bad path or depth). Same view as the `/map` REPL command and the `code_map` tool. |
 | `hukix wiki [build\|ask\|status]` | `--cwd PATH` (default `.`) | Generate the repo wiki (issue #299): index the tree, manifests, entry points and per-directory summaries, cached under `.hukix/wiki/` keyed by git HEAD, and write `.hukix/wiki/overview.md` plus `.hukix/wiki/modules/<module>.md` (one page per top-level module, with a mermaid architecture diagram from the import graph). Steering in `.hukix/wiki.json` excludes paths (`exclude` globs) and forces top-level pages (`top_level` paths). `ask <question>` answers from the index, citing real file paths (and lines for symbols); an answer with no matching source is labelled inference. `status` reports whether the cached index matches the current HEAD. Exit 0 on success, 2 for a usage error. |
 | `hukix run <task...>` | `--detach`, `--cwd PATH` (default `.`) | Run one task: in the foreground exactly like a bare one-shot prompt, or detached in the background with `--detach` (see Detached background runs below). Exit 2 when no provider can be built. |
 | `hukix runs list` | `--cwd PATH` (default `.`) | List detached background runs, newest first, with status, start time and task. |
@@ -245,6 +247,7 @@ session itself.
 | `/pair-memory` | List remembered bug-fix pairs (`~/.hukix/pair-memory.md`) and their origin. |
 | `/init` | Scan the project (layout, stack signals, test/build commands, conventions found in existing config) and draft a starter memory file. Shows the draft and writes `HUKIX.md` only after confirmation; when a memory file already exists, proposes additions to it instead of overwriting. See Project memory and `/init` below. |
 | `/scan [path]` | Run the Loophalt security scan on a path. |
+| `/map [path]` | Show the code map (issue #393): repo structure in one view — totals, language breakdown, entry points and manifests, top-level layout and a depth-capped tree (default depth 3). Read-only and contents-free; `/codemap` is an alias. Same view as `hukix map` and the `code_map` tool. |
 | `/save [name]` | Save the session (default name: `last`). |
 | `/resume [name]` | Resume a saved session (default name: `last`). If the live conversation has changes that are not in that session's saved copy, `/resume` asks for confirmation before replacing it. Resuming restores the session's checkpoint stacks, so `/undo` cannot reach into the previous session's files. |
 | `/export [name]` | Export a session transcript to Markdown (`<name>.md` in the project root; default exports the live session as `last.md`). |
@@ -315,6 +318,15 @@ given an invented cause. `/explain <error>` in the REPL runs the
 same explanation without a model call.
 
 The `thinking_compiler` tool predicts obvious runtime errors in Python code before it runs: it parses the code with `ast` (never executes it) and reports, with file and line, syntax errors, division by a literal zero, names loaded but never defined in the file, calls to same-file functions with the wrong number of arguments, out-of-range literal indexes, mutable default arguments, `== None`/`True`/`False` comparisons and unreachable code, each labelled certain, likely or warning. Pass `code` to check a snippet or `path` for a `.py` file or a directory of them (confined to the project root, capped at 200 files). It is read-only and deterministic, so it works in plan mode and for the read-only sub-agent roles; a clean report means no obvious error was found, not that the code is correct.
+The `code_map` tool shows the repo structure in one view (issue
+#393): totals, language breakdown by extension, entry points and
+manifests, top-level layout with per-directory file counts, and a
+directory tree capped at `max_depth` levels (default 3, max 6;
+deeper directories collapse to a file count). It respects
+`.gitignore`, skips noise directories and secret-looking files, and
+reads no file contents. It is read-only, so it stays available in
+plan mode and to the read-only sub-agent roles; the same view is
+`/map` in the REPL and `hukix map` on the command line.
 
 ## Configuration file (`.hukix.json`)
 
