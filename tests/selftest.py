@@ -7040,6 +7040,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("cache-plan", skills)
         self.assertIn("auth-flow", skills)
         self.assertIn("context-budget", skills)
+        self.assertIn("deep-research", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
                      "accessibility", "agent-security-hardening",
                      "self-teacher", "api-connector-builder",
@@ -7061,7 +7062,7 @@ class TestSkills(unittest.TestCase):
                      "form-safety", "upload-safety",
                      "graphic-design",
                      "docker-patterns", "motion-graphics", "cache-plan", "auth-flow",
-                     "context-budget"):
+                     "context-budget", "deep-research"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -7375,6 +7376,20 @@ class TestSkills(unittest.TestCase):
             self.assertIn(needle, context_budget_body, needle)
         self.assertLessEqual(len(context_budget_body), 16000)
 
+        # deep-research (fixes #527): adapted from ECC, rewritten
+        # for Hukix — sub-questions planned first, primary sources
+        # preferred, load-bearing claims cross-checked on two
+        # independent sources, inline citations, unverified list.
+        dr_body = skills["deep-research"]["body"]
+        for needle in ("ECC", "sub-questions first",
+                       "primary sources", "load-bearing",
+                       "two independent sources", "Cite inline",
+                       "could not be verified", "single-sourced",
+                       "Worked example", "Proof check",
+                       "When NOT to use"):
+            self.assertIn(needle, dr_body, needle)
+        self.assertLessEqual(len(dr_body), 16000)
+
     def test_shipped_api_connector_builder_is_hukix_native(self):
         # Adapted from ECC (fixes #406): the shipped skill must name
         # Hukix's own integration surfaces, not ECC's generic
@@ -7518,6 +7533,12 @@ class TestSkills(unittest.TestCase):
 
         out = la.run_tool(ctx, "use_skill", {"name": "context-budget"})
         self.assertIn("Checkpoint state before compaction", out)
+        self.assertIn("When NOT to use", out)
+
+        out = la.run_tool(ctx, "use_skill",
+                          {"name": "deep-research"})
+        self.assertIn("sub-questions first", out)
+        self.assertIn("could not be verified", out)
         self.assertIn("When NOT to use", out)
 
     def test_agent_self_evaluation_skill_files(self):
