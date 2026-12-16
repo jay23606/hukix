@@ -93,6 +93,10 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   sides: client validation for speed, server validation for truth,
   same rules from one source, inline errors tied to fields, never
   trust hidden fields or prices from the client.
+- `graphic-design` — make a poster, social graphic or
+  thumbnail with one message per piece: hierarchy by size,
+  weight and contrast before decoration, readability checked
+  at thumbnail size, two type families max, safe margins stated.
 - `upload-safety` — add or review file uploads that cannot hurt
   the server or other users: allowlist types by content, size
   limits server-side, storage outside the web root or under random
