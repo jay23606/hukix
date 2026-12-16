@@ -244,6 +244,12 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   storyboard the beats before coding, original assets only,
   design inside the 16:9 and 9:16 safe areas, and render and
   inspect a proof frame at both aspect ratios before delivery.
+- `e2e-testing` — prove a built site's main and money paths
+  (signup/checkout) end to end against a local preview: role/testid
+  selectors, condition waits instead of fixed sleeps, trace and
+  screenshot evidence on failure, and a worked example whose check
+  fails loudly when the heading is removed. Inspired by the ECC
+  `e2e-testing` skill (affaan-m/ECC), written from scratch.
 - `context-budget` — keep a long Hukix session from dying by
   context overflow: measure before assuming, spend context on
   the files that matter, summarise tool output to conclusions,
