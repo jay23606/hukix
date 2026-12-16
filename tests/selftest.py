@@ -2867,6 +2867,7 @@ class TestTrustScore(unittest.TestCase):
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
+        (self.root / "app.py").unlink(missing_ok=True)
         text = ("import os\nimport sys\n\nDEAD_CONST = 3\n\n"
                 "def dead_helper():\n    return 1\n\n"
                 "def used_helper():\n    return 2\n\n"
@@ -2888,6 +2889,7 @@ class TestTrustScore(unittest.TestCase):
             encoding="utf-8"), text)
 
     def test_used_and_dynamic_references_suppress_candidates(self):
+        (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
@@ -2952,6 +2954,7 @@ class TestTrustScore(unittest.TestCase):
         out = la.run_tool(self.ctx, "code_diet", {"path": ".."})
 
     def test_safe_removal_proven_by_rescan(self):
+        (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
         (self.root / "app.py").unlink(missing_ok=True)
@@ -6861,6 +6864,109 @@ class TestContextStatus(unittest.TestCase):
         self.assertIn("left before compaction", meters[0])
         # the meter counts the real transcript, user + assistant included
         self.assertIn("~%d/" % la._estimate_tokens(msgs), meters[0])
+
+
+class TestTokenCounting(unittest.TestCase):
+    """Per-provider token counting (issue #29)."""
+
+    # (fixture text, known token count for cl100k-style tokenizers)
+    FIXTURES = [
+        ("Hello, world!", 4),
+        ("The quick brown fox jumps over the lazy dog.", 10),
+        ("def calculate_total(a, b):\n    return a + b", 12),
+        ("antidisestablishmentarianism", 7),
+        ('{"key": "value", "n": 12345}', 9),
+        ("a b c d e f g h", 8),
+    ]
+
+    def _assert_within(self, estimate, known):
+        # An offline approximation, not a tokenizer: within 40% of the
+        # known count is the bar (the old len//4 heuristic is up to 2x
+        # off on code-heavy text).
+        self.assertLessEqual(abs(estimate - known), 0.4 * known,
+                             "estimate %d vs known %d" % (estimate, known))
+
+    def test_estimator_matches_known_counts(self):
+        for text, known in self.FIXTURES:
+            with self.subTest(text=text):
+                self._assert_within(la._approx_token_count(text), known)
+
+    def test_estimator_edge_cases(self):
+        self.assertEqual(la._approx_token_count(""), 0)
+        self.assertEqual(la._approx_token_count("   \n\t"), 0)
+        self.assertEqual(la._approx_token_count("a"), 1)
+        self.assertGreater(la._approx_token_count("a " * 100),
+                           la._approx_token_count("a " * 10))
+
+    def test_every_provider_counts_within_tolerance(self):
+        providers = [
+            la.AnthropicProvider("key", "claude-sonnet-4-5"),
+            la.OpenAIProvider("key", "gpt-4.1"),
+            la.GeminiProvider("key", "gemini-3-flash-preview"),
+            la.FakeProvider([]),
+        ]
+        for provider in providers:
+            for text, known in self.FIXTURES:
+                with self.subTest(provider=provider.name, text=text):
+                    msgs = [{"role": "user", "content": text}]
+                    self._assert_within(provider.count_tokens(msgs), known)
+
+    def test_count_tokens_includes_tool_call_args(self):
+        provider = la.FakeProvider([])
+        msgs = [{"role": "assistant", "content": "",
+                 "tool_calls": [{"id": "t1", "name": "read_file",
+                               "args": {"path": "a.py"}}]}]
+        count = provider.count_tokens(msgs)
+        self.assertGreater(count, 0)
+        self.assertEqual(count,
+                         la._approx_token_count('{"path": "a.py"}'))
+
+    def test_estimate_tokens_keeps_legacy_without_provider(self):
+        msgs = [{"role": "user", "content": "x" * 100}]
+        self.assertEqual(la._estimate_tokens(msgs), 25)
+
+    def test_estimate_tokens_uses_provider_when_given(self):
+        msgs = [{"role": "user", "content": "a " * 210}]
+        self.assertEqual(la._estimate_tokens(msgs), 105)  # legacy chars//4
+        provider = la.FakeProvider([])
+        self.assertEqual(la._estimate_tokens(msgs, provider), 210)
+
+    def test_estimate_tokens_falls_back_without_count_tokens(self):
+        msgs = [{"role": "user", "content": "x" * 100}]
+        self.assertEqual(la._estimate_tokens(msgs, _StubProvider()), 25)
+
+    def test_guard_uses_provider_count(self):
+        # 420 chars of single letters: legacy says 105 tokens (under
+        # a 150 budget, no trim), the provider count says 210 (over).
+        msgs = [{"role": "user", "content": "hi"},
+                {"role": "tool", "tool_call_id": "1", "name": "read_file",
+                 "content": "a " * 210}]
+        la._guard_context(msgs, budget=150)
+        self.assertNotIn("trimmed", msgs[1]["content"])
+        la._guard_context(msgs, budget=150, provider=la.FakeProvider([]))
+        self.assertIn("trimmed", msgs[1]["content"])
+
+    def test_compact_uses_provider_count(self):
+        # Single-letter-heavy transcript: legacy ~2100 tokens (under
+        # a 4000 budget), provider count ~4200 (over) — compaction
+        # must fire on the provider count.
+        msgs = [{"role": "user", "content": "Build the thing."},
+                {"role": "assistant", "content": "On it."}]
+        for i in range(14):
+            msgs.append({"role": "assistant", "content": "",
+                         "tool_calls": [{"id": "t%d" % i, "name": "read_file",
+                                       "args": {"path": "f%d.py" % i}}]})
+            msgs.append({"role": "tool", "tool_call_id": "t%d" % i,
+                         "name": "read_file", "content": "a " * 300})
+        msgs.append({"role": "user", "content": "Now the next step."})
+        msgs.append({"role": "assistant", "content": "Doing it."})
+        provider = la.FakeProvider(["SUMMARY: task in progress."])
+        self.assertFalse(la._estimate_tokens(msgs) > 4000)  # legacy: under
+        self.assertTrue(la._estimate_tokens(msgs, provider) > 4000)
+        self.assertTrue(la._compact_context(provider, "sys", msgs,
+                                            budget=4000))
+        self.assertEqual(provider.calls, 1)
+        self.assertIn("SUMMARY:", msgs[2]["content"])
 
 
 class TestCompaction(unittest.TestCase):
