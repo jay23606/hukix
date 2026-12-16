@@ -16385,6 +16385,12 @@ READ_ONLY_TOOLS = frozenset({
     "release_notes",
 })
 
+# Read-only local tools that may run concurrently with each other
+# (issue #87). Anything not listed (writes, shell, MCP, sub-agents,
+# todos) runs alone and in order, as a barrier between parallel runs.
+PARALLEL_TOOLS = {"read_file", "read_many_files", "list_files", "grep"}
+PARALLEL_TOOL_WORKERS = 4
+
 
 def _hook_entries(ctx, hook_name):
     """[(plugin_name_or_None, command)] configured for one hook.
@@ -21484,6 +21490,46 @@ def _user_language_system_note(lang):
             "Answer the user's questions in %s." % (lang, lang))
 
 
+def run_tool_calls(ctx, calls, redact_fn=None, images=None):
+    """Run one block of tool calls; return their results in call order.
+
+    A run of consecutive PARALLEL_TOOLS calls executes concurrently on a
+    bounded pool. Every other call is a barrier: it starts only after all
+    earlier calls have finished and finishes before any later call starts,
+    so writes and shell commands keep their order relative to the reads
+    around them. Results are redacted (when redact_fn is given) and
+    output-bounded exactly as the sequential loop did.
+    """
+    results = [None] * len(calls)
+
+    def _run(k):
+        name = calls[k]["name"]
+        result = run_tool(ctx, name, calls[k]["args"])
+        if images is not None and name == "view_image":
+            # Capture per call: later calls must not inherit or
+            # overwrite this call's pending image (issue #19).
+            images[calls[k].get("id")] = getattr(ctx, "_pending_image", None)
+            ctx._pending_image = None
+        if redact_fn is not None:
+            result = redact_fn(result)
+        return _bound_tool_output(ctx, name, result)
+
+    i = 0
+    while i < len(calls):
+        j = i + 1
+        if calls[i]["name"] in PARALLEL_TOOLS:
+            while j < len(calls) and calls[j]["name"] in PARALLEL_TOOLS:
+                j += 1
+        if j - i == 1:
+            results[i] = _run(i)
+        else:
+            with ThreadPoolExecutor(
+                    max_workers=min(PARALLEL_TOOL_WORKERS, j - i)) as pool:
+                results[i:j] = list(pool.map(_run, range(i, j)))
+        i = j
+    return results
+
+
 def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
                stats=None, max_budget_usd=None, session_token_budget=None,
                task_token_budget=None, task_budget_usd=None,
@@ -22064,31 +22110,18 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
                 break
             malformed = []
             loop_stop = None
+            # Issue #87: decide every call's fate in order first (loop
+            # counting and malformed handling stay sequential), then
+            # execute the runnable block -- consecutive read-only calls
+            # in parallel, everything else as an ordered barrier --
+            # and account for the results in call order below.
+            _decisions = []
             for tc in resp["tool_calls"]:
-                # Issue #40: stream-json tool_call / tool_result pair for
-                # every call, malformed ones included (their result is
-                # the correction message sent back to the model).
-                call_event = {"type": "tool_call", "name": tc["name"],
-                              "args": tc.get("args") or {}, "id": tc["id"]}
-                if tc.get("args_error"):
-                    call_event["args_error"] = tc["args_error"]
-                _emit_event(ctx, call_event)
                 if loop_stop is not None:
-                    # The run is stopping (loop detected below): this
-                    # call does not execute either, but it still gets a
-                    # paired tool result (and tool_result event) so the
-                    # transcript never carries an orphan tool call into
-                    # the next turn or a resumed session.
-                    result = "error: not executed — %s" % loop_stop
+                    _decisions.append(("stopped", 0))
                 elif tc.get("args_error"):
-                    # Unparseable call: not a tool execution error. Do not run
-                    # it; tell the model exactly what was wrong and requery.
-                    # Malformed calls are not loop-counted: their args are
-                    # a placeholder, and the requery cap bounds them.
                     malformed.append(tc)
-                    result = _redact_secrets(
-                        _malformed_call_message(tc), _provider_keys)
-                    debug_log("malformed call", "%s: %s" % (tc["name"], tc["args_error"]))
+                    _decisions.append(("malformed", 0))
                 else:
                     signature = _tool_call_signature(tc["name"], tc["args"])
                     count = call_counts.get(signature, 0) + 1
@@ -22097,12 +22130,44 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
                         loop_stop = _loop_stop_message(tc["name"], count)
                         debug_log("loop detected",
                                   "%s x%d" % (tc["name"], count))
-                        result = "error: not executed — %s" % loop_stop
+                        _decisions.append(("loop_stop", count))
                     else:
+                        _decisions.append(("execute", count))
+            _runnable = [tc for tc, d in zip(resp["tool_calls"], _decisions)
+                         if d[0] == "execute"]
+            _images = {}
+            _executed = iter(run_tool_calls(
+                ctx, _runnable,
+                redact_fn=lambda r: _redact_secrets(r, _provider_keys),
+                images=_images))
+            for tc, (_action, count) in zip(resp["tool_calls"], _decisions):
+                # Issue #40: stream-json tool_call / tool_result pair for
+                # every call, malformed ones included (their result is
+                # the correction message sent back to the model).
+                call_event = {"type": "tool_call", "name": tc["name"],
+                              "args": tc.get("args") or {}, "id": tc["id"]}
+                if tc.get("args_error"):
+                    call_event["args_error"] = tc["args_error"]
+                _emit_event(ctx, call_event)
+                if _action in ("stopped", "loop_stop"):
+                    # The run is stopping (loop detected below): this
+                    # call does not execute either, but it still gets a
+                    # paired tool result (and tool_result event) so the
+                    # transcript never carries an orphan tool call into
+                    # the next turn or a resumed session.
+                    result = "error: not executed — %s" % loop_stop
+                elif _action == "malformed":
+                    # Unparseable call: not a tool execution error. Do not run
+                    # it; tell the model exactly what was wrong and requery.
+                    # Malformed calls are not loop-counted: their args are
+                    # a placeholder, and the requery cap bounds them.
+                    result = _redact_secrets(
+                        _malformed_call_message(tc), _provider_keys)
+                    debug_log("malformed call", "%s: %s" % (tc["name"], tc["args_error"]))
+                else:
+                    if True:
                         ctx.print_fn("  → %s" % _describe_call(tc["name"], tc["args"]))
-                        result = run_tool(ctx, tc["name"], tc["args"])
-                        result = _redact_secrets(result, _provider_keys)
-                        result = _bound_tool_output(ctx, tc["name"], result)
+                        result = next(_executed)
                         # Issue #349: track the gate within this turn, in
                         # call order -- a change marks the code dirty, a
                         # successful execution since clears it.
@@ -22145,7 +22210,7 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
                 # context; attach it to this tool message (as the
                 # "image" key the providers convert) and clear it, so
                 # a later call never inherits a stale picture.
-                image = getattr(ctx, "_pending_image", None)
+                image = _images.get(tc["id"])
                 ctx._pending_image = None
                 if image is not None and tc["name"] == "view_image":
                     tool_msg["image"] = image
