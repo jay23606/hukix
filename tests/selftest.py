@@ -7010,6 +7010,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("security-review", skills)
         self.assertIn("deployment-patterns", skills)
         self.assertIn("react-patterns", skills)
+        self.assertIn("github-ops", skills)
         self.assertIn("python-testing", skills)
         self.assertIn("python-patterns", skills)
         self.assertIn("sitemap-care", skills)
@@ -7083,7 +7084,7 @@ class TestSkills(unittest.TestCase):
                      "cache-plan", "auth-flow", "context-budget",
                      "video-director", "seo", "verification-loop",
                      "interface-motion", "deep-research", "prompt-optimizer",
-                     "ssl-check"):
+                     "ssl-check", "github-ops"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -7519,6 +7520,16 @@ class TestSkills(unittest.TestCase):
         self.assertIn("days-to-expiry", ssl_body)
         self.assertIn("When NOT to use", ssl_body)
         self.assertLessEqual(len(ssl_body), 16000)
+        # github-ops (fixes #522): adapted from ECC, rewritten for
+        # Hukix — label taxonomy, duplicate search, Fixes links,
+        # right-owner review, stale handling without closing bugs.
+        go_body = skills["github-ops"]["body"]
+        for needle in ("ECC", "taxonomy", "duplicate", "Fixes #n",
+                       "CODEOWNERS", "stale", "good first issue",
+                       "needs-info", "Worked example",
+                       "Proof check", "When NOT to use"):
+            self.assertIn(needle, go_body, needle)
+        self.assertLessEqual(len(go_body), 16000)
 
     def test_shipped_api_connector_builder_is_hukix_native(self):
         # Adapted from ECC (fixes #406): the shipped skill must name
