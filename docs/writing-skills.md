@@ -335,6 +335,13 @@ Five complete examples ship in this repo, under `.hukix/skills/`:
   the change cold from the repo, trace one path with `file:line`,
   and report blockers (intent, invariants, rollback, tribal
   knowledge) before any fix.
+- `api-design` — design or review a REST API when adding endpoints,
+  resources, pagination, status codes or error shapes. Adapted from
+  the ECC `api-design` skill and rewritten for Hukix projects: it
+  inventories the routes and manifest already in the project, keeps
+  the scaffold health route and response shape it finds, and closes
+  with the project's own tests, a live request per route and a
+  `loophalt_scan` before the work is called done.
 
 Load any one in a session with `use_skill` and read it as the
 finished article before writing your own.
