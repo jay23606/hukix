@@ -77,6 +77,10 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   the full total shown before payment, idempotent charging,
   decline/timeout/duplicate-submit handling, signature-verified
   webhooks, and reconciliation from the provider.
+- `human-writing` — write or edit text that sounds like a
+  person who knows the subject: concrete nouns and numbers over
+  adjectives, varied sentence length, filler and hype cut, a
+  supplied voice sample matched, unsourced claims flagged.
 - `redirect-map` — plan or review URL redirects for a move, rename
   or restructure: one hop from old to final, 301 for permanent
   moves, the table kept in version control, loops and chains checked
