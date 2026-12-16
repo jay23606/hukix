@@ -12880,6 +12880,59 @@ class TestCliReferenceSync(unittest.TestCase):
         self.assertIn("docs/cli-reference.md", readme)
 
 
+class TestArchitectureDocs(unittest.TestCase):
+    # docs/architecture.md is the user-facing architecture overview
+    # (issue #410): its Mermaid diagram, module-map paths and the
+    # core symbols it names must stay real, so a rename or a move
+    # fails here until the map is updated.
+    def _doc(self):
+        return (REPO_ROOT / "docs" / "architecture.md").read_text(
+            encoding="utf-8")
+
+    def test_overview_has_diagram_and_module_map(self):
+        doc = self._doc()
+        self.assertIn("```mermaid\nflowchart TD", doc)
+        self.assertIn("## Module map", doc)
+        readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("docs/architecture.md", readme)
+
+    def test_module_map_paths_exist(self):
+        doc = self._doc()
+        section = doc[doc.index("## Module map"):
+                      doc.index("## Boundaries")]
+        paths = re.findall(r"^\| `([^`]+)` \|", section, re.MULTILINE)
+        self.assertTrue(paths)
+        for path in paths:
+            self.assertTrue((REPO_ROOT / path).exists(), path)
+
+    def test_core_symbols_are_real(self):
+        doc = self._doc()
+        with open(la.__file__, encoding="utf-8") as f:
+            source = f.read()
+        diagram_source = (REPO_ROOT / "hukix_diagram.py").read_text(
+            encoding="utf-8")
+        for label, needle in (
+                ("main()", "def main("),
+                ("agent_turn()", "def agent_turn("),
+                ("run_tool()", "def run_tool("),
+                ("make_provider()", "def make_provider("),
+                ("build_system_prompt()", "def build_system_prompt("),
+                ("Context", "class Context"),
+                ("ReplSession", "class ReplSession"),
+                ("TOOL_FUNCS", "TOOL_FUNCS = {")):
+            self.assertIn(label, doc, label)
+            self.assertIn(needle, source, needle)
+        for label in ("build_import_graph()", "render_mermaid()"):
+            self.assertIn(label, doc, label)
+            self.assertIn("def %s" % label[:-2], diagram_source, label)
+        # Any tool_<name> function the doc names must be a registered
+        # built-in, not an invented one.
+        registered = {fn.__name__ for fn in la.TOOL_FUNCS.values()}
+        named = set(re.findall(r"\b(tool_[a-z_]+)\b", doc))
+        for name in sorted(named):
+            self.assertIn(name, registered, name)
+
+
 class _FakeResponse:
     def __enter__(self):
         return self
