@@ -7042,6 +7042,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("auth-flow", skills)
         self.assertIn("context-budget", skills)
         self.assertIn("video-director", skills)
+        self.assertIn("verification-loop", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
                      "accessibility", "agent-security-hardening",
                      "self-teacher", "api-connector-builder",
@@ -7064,7 +7065,8 @@ class TestSkills(unittest.TestCase):
                      "form-safety", "upload-safety",
                      "graphic-design",
                      "docker-patterns", "motion-graphics", "cache-plan", "auth-flow",
-                     "context-budget", "video-director"):
+                     "context-budget", "video-director",
+                     "verification-loop"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -7237,6 +7239,19 @@ class TestSkills(unittest.TestCase):
         for needle in ('allowlist', 'by content', 'outside the web root', 'random names', 'quotas', 'renamed executable', 'Worked example', 'Proof check', 'When NOT to use'):
             self.assertIn(needle, upload_safety_body, needle)
         self.assertLessEqual(len(upload_safety_body), 16000)
+
+        # verification-loop (fixes #524): adapted from ECC,
+        # rewritten for Hukix's proof receipts — falsifiable claim,
+        # falsifying check, read the actual output, fix and re-run,
+        # attach the evidence; never "done" from intention.
+        vl_body = skills["verification-loop"]["body"]
+        for needle in ("ECC", "falsify", "actual output",
+                       "never report \"done\" from intention",
+                       "Worked example", "Proof check",
+                       "When NOT to use", "tests.selftest",
+                       "evidence"):
+            self.assertIn(needle, vl_body, needle)
+        self.assertLessEqual(len(vl_body), 16000)
 
         # mobile-first (fixes #536): detailed web skill —
         mobile_first_body = skills["mobile-first"]["body"]
