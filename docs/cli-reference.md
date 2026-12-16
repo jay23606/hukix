@@ -222,6 +222,9 @@ session itself.
 | `/plan` | Toggle plan mode (read-only until a plan is approved). |
 | `/undo` | Revert the last file change. |
 | `/undo-task` | Revert every file change from the last task in one command (creations removed, edits/deletes restored, moves moved back). The conversation is kept, unlike `/rewind`; repeat to step back one more task. |
+| `/checkpoint [label]` | Mark the current file state before risky edits, optionally named. Prints the checkpoint id and the `/restore` command that reverts to it. |
+| `/checkpoints` | List manual checkpoints (id, time, label). |
+| `/restore [id\|label]` | Revert every file change since a manual checkpoint in one command (creations removed, edits/deletes restored, moves moved back); the latest checkpoint by default, or the one named by id or label. The conversation is kept. Files changed outside the file tools (for example by a shell command) are not checkpointed and are not restored. |
 | `/diff` | Show everything this session has changed (unified diff per file, with added/removed line counts). |
 | `/friendly-review [base]` | Give a friendly, plain-language review of your local changes (uncommitted changes against HEAD, or the committed range `base...HEAD` with a base ref, e.g. `/friendly-review main`): what changed, what looks good, and what is worth a second look, with the Loophalt findings on the changed files checked against the diff. Read-only: nothing is edited and the session is untouched. Local changes only (the full name leaves a custom `/review` command of your own working); for a pull request use `hukix --review <number|URL>` from the shell. |
 | `/commit [hint]` | Draft a conventional commit message from the session diff (small model when configured), show it, and — only after confirmation — stage and commit just the session-changed files. Unrelated dirty files are listed and never included. |
@@ -814,7 +817,10 @@ as a new `fork-<id>-<timestamp>` session — continue from there with
 `--resume fork-<id>-<timestamp>`. The original session is untouched.
 `/undo-task` is the lighter form: it reverts only the files the last
 task changed, keeps the conversation as it is, and each repeat steps
-back one more task.
+back one more task. `/checkpoint [label]` is the explicit form for
+risky edits: take a named checkpoint first, work, and `/restore`
+(or `/restore <id|label>`, listed by `/checkpoints`) reverts every
+file change since it in one command, conversation kept.
 
 ## Run reports
 

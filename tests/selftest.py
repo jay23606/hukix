@@ -15545,6 +15545,58 @@ class TestConversationCheckpoints(unittest.TestCase):
                                     {"role": "user",
                                      "content": "change a"}])
 
+    def test_manual_checkpoint_restore_round_trip(self):
+        # Issue #380: /checkpoint before risky edits, /restore reverts
+        # every file change since it in one command, conversation kept.
+        provider = ScriptedProvider([])
+        provider.model = "mock-model"
+        (self.root / "a.txt").write_text("v1", encoding="utf-8")
+        (self.root / "c.txt").write_text("keep", encoding="utf-8")
+        messages = [{"role": "user", "content": "hello"}]
+        session = la.ReplSession(provider, self.ctx, messages,
+                                 la.build_system_prompt(self.ctx), {},
+                                 max_steps=40)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertTrue(la.handle_repl_command(
+                "/checkpoint before refactor", session))
+            la.run_tool(self.ctx, "read_file", {"path": "a.txt"})
+            la.run_tool(self.ctx, "write_file",
+                        {"path": "a.txt", "content": "v2"})
+            la.run_tool(self.ctx, "write_file",
+                        {"path": "b.txt", "content": "new"})
+            la.run_tool(self.ctx, "delete_file", {"path": "c.txt"})
+            self.assertTrue(la.handle_repl_command("/checkpoints", session))
+            self.assertTrue(la.handle_repl_command(
+                "/restore before refactor", session))
+            # Restoring the same checkpoint again is a clean no-op.
+            self.assertTrue(la.handle_repl_command("/restore", session))
+        text = out.getvalue()
+        self.assertIn("Checkpoint 1 taken ('before refactor')", text)
+        self.assertIn("before refactor", text)
+        self.assertIn("Restored 'before refactor': 3 file change(s) "
+                      "reverted", text)
+        self.assertIn("no file changes since it", text)
+        self.assertEqual((self.root / "a.txt").read_text(encoding="utf-8"),
+                         "v1")
+        self.assertFalse((self.root / "b.txt").exists())
+        self.assertEqual((self.root / "c.txt").read_text(encoding="utf-8"),
+                         "keep")
+        self.assertEqual(messages, [{"role": "user", "content": "hello"}])
+
+    def test_manual_checkpoint_restore_errors(self):
+        # Issue #380: restoring with no checkpoint, or an unknown
+        # id/label, errors cleanly and touches nothing.
+        with self.assertRaises(la.ToolError):
+            self.ctx.restore_manual_checkpoint()
+        self.ctx.create_manual_checkpoint("safe")
+        with self.assertRaises(la.ToolError):
+            self.ctx.restore_manual_checkpoint("nope")
+        with self.assertRaises(la.ToolError):
+            self.ctx.restore_manual_checkpoint("99")
+        result = self.ctx.restore_manual_checkpoint("1")
+        self.assertEqual(result["undone"], [])
+
     def test_diff_empty_session(self):
         self.assertEqual(la.format_session_diff(self.ctx),
                          "No file changes this session.")
