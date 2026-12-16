@@ -7032,6 +7032,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("backup-site", skills)
         self.assertIn("tdd-workflow", skills)
         self.assertIn("postgres-patterns", skills)
+        self.assertIn("git-workflow", skills)
         self.assertIn("document-to-markdown", skills)
         self.assertIn("image-optimize", skills)
         self.assertIn("mobile-first", skills)
@@ -7056,7 +7057,8 @@ class TestSkills(unittest.TestCase):
                      "typescript-patterns",
                      "backup-site", "tdd-workflow", "link-check",
                      "document-to-markdown",
-                     "postgres-patterns", "mobile-first",
+                     "postgres-patterns", "git-workflow",
+                     "mobile-first",
                      "speed-audit", "image-optimize",
                      "form-safety", "upload-safety",
                      "graphic-design",
@@ -7134,6 +7136,14 @@ class TestSkills(unittest.TestCase):
         self.assertIn("When NOT to use", pg_body)
         self.assertIn("ECC", pg_body)
         self.assertLessEqual(len(pg_body), 16000)
+        gw_body = skills["git-workflow"]["body"]
+        self.assertIn("imperative", gw_body)
+        self.assertIn("force-push shared", gw_body)
+        self.assertIn("what/why/how-tested", gw_body)
+        self.assertIn("Worked example", gw_body)
+        self.assertIn("When NOT to use", gw_body)
+        self.assertIn("ECC", gw_body)
+        self.assertLessEqual(len(gw_body), 16000)
         document_to_markdown_body = skills["document-to-markdown"]["body"]
         self.assertIn("OCR", document_to_markdown_body)
         self.assertIn("Never summarise", document_to_markdown_body)
