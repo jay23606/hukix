@@ -72,6 +72,13 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   command and result) — never "done" from intention. Adapted
   for Hukix from the ECC `verification-loop` skill
   (affaan-m/ECC), rewritten from scratch.
+- `react-patterns` — build or review React/Next.js components
+  in Hukix scaffolds: composition over prop drilling, state
+  lifted only as far as needed, effect discipline (derive,
+  don't sync), keys that survive reordering, and accessible
+  native interactive elements, with an anti-pattern/fix pair
+  rendering the same UI. Adapted for Hukix from the ECC
+  `react-patterns` skill (affaan-m/ECC), rewritten from
 - `seo-basics` — check titles, descriptions, canonical URLs, crawler
   access and Open Graph previews for public pages, with a worked
   example that connects the delivered HTML to the sitemap.

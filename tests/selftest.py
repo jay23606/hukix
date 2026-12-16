@@ -7009,6 +7009,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("codebase-onboarding", skills)
         self.assertIn("security-review", skills)
         self.assertIn("deployment-patterns", skills)
+        self.assertIn("react-patterns", skills)
         self.assertIn("python-testing", skills)
         self.assertIn("python-patterns", skills)
         self.assertIn("sitemap-care", skills)
@@ -7053,7 +7054,8 @@ class TestSkills(unittest.TestCase):
                      "self-teacher", "api-connector-builder",
                      "agent-self-evaluation", "detail-team-process",
                      "browser-qa", "error-pages", "security-review",
-                     "codebase-onboarding", "deployment-patterns", "python-testing",
+                     "codebase-onboarding", "deployment-patterns",
+                     "python-testing", "react-patterns",
                      "python-patterns",
                      "sitemap-care",
                      "schema-markup", "admin-panel", "payment-flow",
@@ -7379,6 +7381,13 @@ class TestSkills(unittest.TestCase):
         for needle in ('ECC', 'preview', 'environment parity', 'rollback', 'smoke test', 'migrations', 'Worked example', 'Proof check', 'When NOT to use', 'loophalt_scan'):
             self.assertIn(needle, dp_body, needle)
         self.assertLessEqual(len(dp_body), 16000)
+        # react-patterns (fixes #513): adapted from ECC, rewritten
+        # for Hukix scaffolds — composition, state placement,
+        # effect discipline, stable keys, accessible elements.
+        rp_body = skills["react-patterns"]["body"]
+        for needle in ('ECC', 'Composition', 'drilling props', 'Lift state only as far as needed', "derive, don't sync", 'survive reordering', 'accessible', 'Worked example', 'Proof check', 'When NOT to use', 'loophalt_scan'):
+            self.assertIn(needle, rp_body, needle)
+        self.assertLessEqual(len(rp_body), 16000)
         # route-guard (fixes #530): detailed web skill —
         rg_body = skills["route-guard"]["body"]
         for needle in ("return URL", "403", "404", "401",
