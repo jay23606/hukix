@@ -109,6 +109,12 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   article or report: outline before prose, a checkable citation on
   every factual claim, source kept separate from inference, and an
   honest evidence-gaps note at the end.
+- `arena-review` — for a hard or shape-defining task, fix the
+  judging criteria before generating candidates, build several
+  independent candidates with no peeking, score them with
+  evidence rather than taste, and graft the strongest parts into
+  one final answer that names what was taken and what was
+  rejected and why.
 - `python-patterns` — write or review Python, Hukix first:
   dataclasses for config instead of loose dicts, context managers
   for resources, `pathlib` over string paths, explicit error

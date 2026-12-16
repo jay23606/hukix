@@ -7021,6 +7021,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("link-check", skills)
         self.assertIn("mermaid-diagrams", skills)
         self.assertIn("research-writing", skills)
+        self.assertIn("arena-review", skills)
         self.assertIn("voice-clone", skills)
         self.assertIn("email-delivery", skills)
         self.assertIn("route-guard", skills)
@@ -7041,7 +7042,7 @@ class TestSkills(unittest.TestCase):
                      "sitemap-care",
                      "schema-markup", "admin-panel", "payment-flow",
                      "mermaid-diagrams",
-                     "research-writing", "redirect-map",
+                     "research-writing", "arena-review", "redirect-map",
                      "voice-clone", "email-delivery", "route-guard",
                      "typescript-patterns",
                      "backup-site", "tdd-workflow", "link-check",
@@ -7226,6 +7227,19 @@ class TestSkills(unittest.TestCase):
             self.assertIn(needle, rw_body, needle)
         self.assertLessEqual(len(rw_body), 16000)
 
+        # arena-review (fixes #502): shipped skill — criteria fixed
+        # before candidates, independent candidates with no peeking,
+        # evidence-based scoring, grafted/rejected parts named, and
+        # a worked example with 3 candidates and a criteria table.
+        ar_body = skills["arena-review"]["body"]
+        for needle in ("before generating candidates", "no peeking",
+                       "evidence, not taste", "grafted",
+                       "rejected and why", "criteria table",
+                       "Worked example", "Proof check",
+                       "When NOT to use"):
+            self.assertIn(needle, ar_body, needle)
+        self.assertLessEqual(len(ar_body), 16000)
+
         mermaid_diagrams_body = skills["mermaid-diagrams"]["body"]
         self.assertIn("flowchart", mermaid_diagrams_body)
         self.assertIn("sequenceDiagram", mermaid_diagrams_body)
@@ -7400,6 +7414,9 @@ class TestSkills(unittest.TestCase):
         out = la.run_tool(ctx, "use_skill", {"name": "research-writing"})
         self.assertIn("Outline before prose", out)
         self.assertIn("evidence gaps", out)
+        out = la.run_tool(ctx, "use_skill", {"name": "arena-review"})
+        self.assertIn("no peeking", out)
+        self.assertIn("criteria table", out)
         out = la.run_tool(ctx, "use_skill", {"name": "voice-clone"})
         self.assertIn("hard gate", out)
         out = la.run_tool(ctx, "use_skill",
