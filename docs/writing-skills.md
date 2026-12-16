@@ -197,6 +197,11 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   app, secrets via environment never image layers, and honest
   when-NOT-to-use limits. Inspired by the ECC `docker-patterns`
   skill (affaan-m/ECC), written from scratch for Hukix.
+- `motion-graphics` — build original, code-based motion graphics,
+  product demos and short explainers (HTML/CSS/SVG/Canvas):
+  storyboard the beats before coding, original assets only,
+  design inside the 16:9 and 9:16 safe areas, and render and
+  inspect a proof frame at both aspect ratios before delivery.
 
 Load any one in a session with `use_skill` and read it as the
 finished article before writing your own.
