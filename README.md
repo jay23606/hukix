@@ -106,6 +106,7 @@ hukix --disallowed-tools web_search,read_url "update the API docs"        # drop
 hukix --resume my-session                   # pick a saved session back up
 hukix --automate "check PRs every 15m"      # design + save an automation (see below)
 hukix --run-automations                     # run every due automation once (for cron)
+hukix run --detach --worktree "fix the failing tests" # background run isolated in its own git worktree, so parallel runs cannot corrupt each other; its changes come back as .hukix/runs/<id>/changes.patch
 hukix --system-prompt "You are terse." "..."       # replace the built-in system prompt
 hukix --append-system-prompt-file extra.md "..."   # append after the memory file
 hukix --session-token-budget 200000 "..."  # cap cumulative session tokens (warns at 80%, stops cleanly at the budget)
@@ -322,6 +323,7 @@ checked against the parsers in `hukix.py` by the selftest
 | `--task-token-budget` | main | `hukix --task-token-budget 50000 "build a page"` |
 | `--text-tool-calls` | main | `hukix --text-tool-calls "fix the tests"` |
 | `--threshold` | knowledge-debt | `hukix knowledge-debt --threshold 20` |
+| `--worktree` | run --detach | `hukix run --detach --worktree "fix the tests"` |
 | `--token-budget-warn-threshold` | main | `hukix --session-token-budget 200000 --token-budget-warn-threshold 0.5 "..."` |
 | `--shell-timeout` | main | `hukix --shell-timeout 60 "run the quick checks"` |
 | `--scanner` | main | `hukix --scanner ./loophalt.py "build a checkout page"` |
