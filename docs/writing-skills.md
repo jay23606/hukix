@@ -294,6 +294,12 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   up/down/up on a scratch database. Adapted for Hukix from the ECC
   `database-migrations` skill (affaan-m/ECC), rewritten from
   scratch.
+- `interface-motion` — design web UI motion that feels physical
+  and calm: every animation answers "what changed?", transitions
+  are interruptible mid-flight, only `transform`/`opacity`
+  animate, duration/easing come from shared tokens, gestures
+  follow the pointer, and `prefers-reduced-motion` removes
+  travel — proved by reversing a drawer mid-flight.
 
 Load any one in a session with `use_skill` and read it as the
 finished article before writing your own.
