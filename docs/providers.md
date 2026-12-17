@@ -786,7 +786,7 @@ by **deployment**, not model id, so `--model` (or
 ```bash
 export AZURE_OPENAI_API_KEY=...
 export AZURE_OPENAI_ENDPOINT=https://<resource>.openai.azure.com
-nexvora --provider azure --model my-gpt-deployment
+hukix --provider azure --model my-gpt-deployment
 ```
 
 Requests go to
@@ -805,7 +805,7 @@ including tool calls and streaming:
 export AWS_ACCESS_KEY_ID=...
 export AWS_SECRET_ACCESS_KEY=...
 export AWS_REGION=us-east-1        # or AWS_DEFAULT_REGION
-nexvora --provider bedrock --model us.anthropic.claude-sonnet-4-5-20250929-v1:0
+hukix --provider bedrock --model us.anthropic.claude-sonnet-4-5-20250929-v1:0
 ```
 
 `--model` (or `BEDROCK_MODEL_ID`) is a Bedrock model id or
