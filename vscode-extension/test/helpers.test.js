@@ -3,7 +3,16 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 
-const { baseArgs, buildSelectionPrompt, launchArgs, selectionPromptArg, shellQuote } = require("../helpers");
+const {
+  baseArgs,
+  buildLaunchCommand,
+  buildSelectionPrompt,
+  detectShellType,
+  launchArgs,
+  quoteCommand,
+  selectionPromptArg,
+  shellQuote,
+} = require("../helpers");
 
 function config(values = {}) {
   return { get: (key) => values[key] };
@@ -107,4 +116,78 @@ test("launchArgs preserves normal command assembly and fallback", () => {
     "m",
     "build",
   ]);
+});
+
+test("detectShellType reads the Windows terminal profile, defaulting to PowerShell", () => {
+  assert.equal(detectShellType("Command Prompt", "win32"), "cmd");
+  assert.equal(detectShellType("C:\\Windows\\System32\\cmd.exe", "win32"), "cmd");
+  assert.equal(detectShellType("PowerShell", "win32"), "powershell");
+  assert.equal(detectShellType("C:\\Program Files\\PowerShell\\7\\pwsh.exe", "win32"), "powershell");
+  assert.equal(detectShellType("Git Bash C:\\Program Files\\Git\\bin\\bash.exe", "win32"), "posix");
+  assert.equal(detectShellType("", "win32"), "powershell");
+  assert.equal(detectShellType("", "linux"), "posix");
+  assert.equal(detectShellType("/bin/zsh", "darwin"), "posix");
+});
+
+test("shellQuote uses cmd.exe double-quote syntax for the cmd shell", () => {
+  assert.equal(shellQuote("build a landing page", "win32", "cmd"), '"build a landing page"');
+  assert.equal(shellQuote("a & b | c > d", "win32", "cmd"), '"a & b | c > d"');
+  assert.equal(shellQuote("don't", "win32", "cmd"), '"don\'t"');
+  assert.equal(shellQuote('say "hi"', "win32", "cmd"), '"say \\"hi\\""');
+  assert.equal(shellQuote("C:\\tools\\", "win32", "cmd"), '"C:\\tools\\\\"');
+  // The same text still gets PowerShell / POSIX quoting for those shells.
+  assert.equal(shellQuote("don't", "win32", "powershell"), "'don''t'");
+  assert.equal(shellQuote("don't", "linux", "posix"), "'don'\\''t'");
+});
+
+test("quoteCommand quotes an executable path with spaces per shell", () => {
+  const path = "C:\\Program Files\\Hukix\\hukix.exe";
+  assert.equal(quoteCommand(path, "win32", "cmd"), '"C:\\Program Files\\Hukix\\hukix.exe"');
+  assert.equal(quoteCommand(path, "win32", "powershell"), "& 'C:\\Program Files\\Hukix\\hukix.exe'");
+  assert.equal(quoteCommand("/opt/my tools/hukix", "linux", "posix"), "'/opt/my tools/hukix'");
+  // Plain names and deliberate multi-word command lines stay untouched.
+  assert.equal(quoteCommand("hukix", "win32", "cmd"), "hukix");
+  assert.equal(quoteCommand("python hukix.py", "win32", "cmd"), "python hukix.py");
+  assert.equal(quoteCommand("", "win32", "cmd"), "hukix");
+});
+
+test("buildLaunchCommand quotes command, config values and prompt for cmd.exe", () => {
+  const line = buildLaunchCommand(
+    "C:\\Program Files\\Hukix\\hukix.exe",
+    config({ provider: "ollama", model: "my model" }),
+    ["build a page & ship it"],
+    "win32",
+    "cmd"
+  );
+  assert.equal(
+    line,
+    '"C:\\Program Files\\Hukix\\hukix.exe" --provider "ollama" --model "my model" "build a page & ship it"'
+  );
+});
+
+test("buildLaunchCommand keeps flags bare and quotes the prompt for PowerShell and POSIX", () => {
+  assert.equal(
+    buildLaunchCommand("hukix", config(), ["--review"], "win32", "powershell"),
+    "hukix --review"
+  );
+  assert.equal(
+    buildLaunchCommand("hukix", config(), ["don't stop"], "win32", "powershell"),
+    "hukix 'don''t stop'"
+  );
+  assert.equal(
+    buildLaunchCommand("hukix", config(), ["don't stop"], "linux", "posix"),
+    "hukix 'don'\\''t stop'"
+  );
+});
+
+test("selectionPromptArg quotes for cmd.exe when that is the terminal shell", () => {
+  const details = {
+    question: "why & how?",
+    filePath: "C:\\my app\\app.js",
+    startLine: 1,
+    endLine: 1,
+    code: "run();",
+  };
+  const arg = selectionPromptArg(details, "win32", "cmd");
+  assert.equal(arg, '"' + buildSelectionPrompt(details) + '"');
 });
