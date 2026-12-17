@@ -285,15 +285,17 @@ Most tools are described in the README's Tools table. `transcribe_audio`
 turns an audio or video file into text with a local `whisper` engine
 (optional `out` writes the transcript; it needs no network and is refused
 in plan mode like `make_audio`). The `lsp` tool
-asks a Python language server about a Python file: `definition` and
-`references` take a `path` plus a 1-based `line`/`character` and
+asks a language server about a Python or JavaScript/TypeScript
+file: `definition` and `references` take a `path` plus a 1-based `line`/`character` and
 return `file:line:column` locations with the source line (capped at
 100); `diagnostics` takes a `path` and returns the severity, message
 and position of each diagnostic the server publishes for it. The
 server (`pyright-langserver --stdio` when available, else
-`jedi-language-server`; override with `HUKIX_LSP_PYTHON`) starts
-lazily on the first `lsp` call for the project and shuts down with
-the session. With no server installed the tool returns a clear error
+`jedi-language-server` for Python; `typescript-language-server
+--stdio` for `.js`/`.jsx`/`.mjs`/`.cjs`/`.ts`/`.tsx`/`.mts`/`.cts`;
+override with `HUKIX_LSP_PYTHON` / `HUKIX_LSP_TYPESCRIPT`) starts
+lazily on the first `lsp` call for the project and language
+and shuts down with the session. With no server installed the tool returns a clear error
 naming what to install instead of guessing, and a hung or crashed
 server times out as a tool error rather than hanging the agent. It is
 a read-only tool, so it stays available in plan mode and to the
@@ -587,6 +589,7 @@ also listed per provider in docs/providers.md.
 | `REELFORGE_PATH` | auto-detected | Path to `reelforge.py` for the video tool. |
 | `YEP_API_KEY` | — | API key for the web-search tool (free key: platform.yep.com). Without it (and without a connected Yep account) `web_search` falls back to keyless DuckDuckGo Lite. |
 | `HUKIX_DDG_LITE_URL` | `https://lite.duckduckgo.com/lite/` | Override the DuckDuckGo Lite endpoint used by the `web_search` fallback (test hook for a local fake endpoint). |
+| `HUKIX_LSP_TYPESCRIPT` | auto-detected (`typescript-language-server --stdio`) | Command line for the JavaScript/TypeScript language server the `lsp` tool talks to, e.g. `typescript-language-server --stdio`. When it is not installed the tool returns an error naming what to install (`npm install -g typescript-language-server typescript`). |
 | `HUKIX_LSP_PYTHON` | auto-detected (`pyright-langserver --stdio`, then `jedi-language-server`) | Command line for the Python language server the `lsp` tool talks to, e.g. `pyright-langserver --stdio`. When neither server is installed the tool returns an error naming what to install (`pip install pyright` or `pip install jedi-language-server`). |
 | `HUKIX_WEBHOOK_URL` | — | Webhook URL notified (completed stop reason only) when a task completes. Added to any `webhooks` config entries and `--webhook-url` values. See Webhook notifications below. |
 | `ANTHROPIC_API_KEY` | — | API key for the `anthropic` provider. |
