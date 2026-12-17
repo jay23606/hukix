@@ -13174,6 +13174,107 @@ class TestSiteInfo(unittest.TestCase):
         self.assertIn("sitemap URLs: 3", out)
         self.assertIn("Title: Example Bakery", out)
 
+    def _oversized_profile(self, homepage, sitemap):
+        def fake(req, timeout=30):
+            url = req.full_url
+            if url == "https://example.com":
+                return _SiteFakeResponse(homepage, url)
+            if url == "https://example.com/sitemap.xml":
+                return _SiteFakeResponse(sitemap, url,
+                                         ctype="application/xml")
+            if url == "https://example.com/robots.txt":
+                return _SiteFakeResponse("User-agent: *\nAllow: /\n",
+                                         url, ctype="text/plain")
+            raise AssertionError("unexpected fetch: %s" % url)
+
+        fake_infos = [(socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                       ("93.184.216.34", 443))]
+
+        class _FakeOpener:
+            def open(self, req, timeout=30):
+                return fake(req, timeout=timeout)
+
+        with patch.object(la.urllib.request, "build_opener",
+                          lambda *handlers: _FakeOpener()), \
+                patch.object(la.socket, "getaddrinfo",
+                             return_value=fake_infos):
+            return la.tool_site_info(self.ctx, "https://example.com")
+
+    def test_oversized_homepage_reports_truncation(self):
+        # Issue #640: a homepage past the 2 MiB fetch limit must say
+        # so; links/meta past the cut silently vanished before.
+        homepage = (self.HOMEPAGE
+                    + "<!--" + "x" * la.FETCH_RAW_LIMIT + "-->"
+                    + '<a href="/late">Late link</a>')
+        out = self._oversized_profile(homepage, self.SITEMAP)
+        self.assertIn("homepage truncated at %d bytes"
+                      % la.FETCH_RAW_LIMIT, out)
+        self.assertIn("Title: Example Bakery", out)
+        self.assertNotIn("example.com/late", out)
+
+    def test_oversized_sitemap_reports_truncation(self):
+        # Issue #640: same for the 512 KiB sitemap limit — the count
+        # is a floor and the profile must say entries are missing.
+        sitemap = ('<?xml version="1.0"?><urlset>'
+                   "<url><loc>https://example.com/</loc></url>"
+                   + "<!--" + "x" * la.SITEMAP_FETCH_LIMIT + "-->"
+                   + "<url><loc>https://example.com/late</loc></url>"
+                   "</urlset>")
+        out = self._oversized_profile(self.HOMEPAGE, sitemap)
+        self.assertIn("sitemap URLs: 1", out)
+        self.assertIn("sitemap truncated at %d bytes"
+                      % la.SITEMAP_FETCH_LIMIT, out)
+        self.assertNotIn("example.com/late", out)
+
+    def test_fetch_raw_truncated_flag(self):
+        # Issue #640: read limit+1 — exactly-at-limit is complete,
+        # one byte over is truncated, and only `limit` bytes return.
+        fake_infos = [(socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                       ("93.184.216.34", 443))]
+
+        def fetch(body, limit=10):
+            class _FakeOpener:
+                def open(self, req, timeout=30):
+                    return _SiteFakeResponse(body, req.full_url,
+                                             ctype="text/plain")
+
+            with patch.object(la.urllib.request, "build_opener",
+                              lambda *handlers: _FakeOpener()), \
+                    patch.object(la.socket, "getaddrinfo",
+                                 return_value=fake_infos):
+                return la._fetch_raw("https://example.com/big",
+                                     limit=limit)
+
+        raw, _ct, _h, _f, truncated = fetch(b"x" * 10)
+        self.assertEqual((len(raw), truncated), (10, False))
+        raw, _ct, _h, _f, truncated = fetch(b"x" * 11)
+        self.assertEqual((len(raw), truncated), (10, True))
+        raw, _ct, _h, _f, truncated = fetch(b"short")
+        self.assertEqual((raw, truncated), (b"short", False))
+
+    def test_fetch_url_text_reports_byte_truncation(self):
+        # Issue #640: read_url's text must carry the byte-truncation
+        # notice even when the extracted text fits max_chars.
+        body = ("<html><head><title>Big</title></head><body>"
+                "<p>hello</p><!--" + "x" * la.FETCH_RAW_LIMIT
+                + "--></body></html>")
+        fake_infos = [(socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                       ("93.184.216.34", 443))]
+
+        class _FakeOpener:
+            def open(self, req, timeout=30):
+                return _SiteFakeResponse(body, req.full_url)
+
+        with patch.object(la.urllib.request, "build_opener",
+                          lambda *handlers: _FakeOpener()), \
+                patch.object(la.socket, "getaddrinfo",
+                             return_value=fake_infos):
+            _title, text, _links, _final = la.fetch_url_text(
+                "https://example.com/big")
+        self.assertIn("hello", text)
+        self.assertIn("page truncated at %d bytes"
+                      % la.FETCH_RAW_LIMIT, text)
+
     def test_meta_map_reversed_attributes(self):
         # The _meta_map reversed-attribute bug (#130) shipped unnoticed
         # because the helper had no direct coverage; pin it here.

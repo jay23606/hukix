@@ -12119,8 +12119,20 @@ class _SSRFRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def _fetch_raw(url, limit=2 * 1024 * 1024):
-    """Fetch a URL, return (raw_bytes, content_type, headers_dict, final_url)."""
+FETCH_RAW_LIMIT = 2 * 1024 * 1024  # bytes; see _fetch_raw (issue #640)
+
+
+def _fetch_raw(url, limit=FETCH_RAW_LIMIT):
+    """Fetch a URL, return (raw, content_type, headers, final_url,
+    truncated).
+
+    At most ``limit`` bytes come back. One extra byte is read so a
+    body that continues past the limit is reported via ``truncated``
+    instead of looking complete (issue #640): callers parsing the
+    prefix (site_info's links/meta, the sitemap page list) must say
+    the data is partial rather than silently dropping whatever lay
+    past the cut.
+    """
     if not re.match(r"^https?://", url or ""):
         raise ToolError("only http(s) URLs can be read: %r" % url)
     _check_public_url(url)
@@ -12131,8 +12143,10 @@ def _fetch_raw(url, limit=2 * 1024 * 1024):
     try:
         opener = urllib.request.build_opener(_SSRFRedirectHandler())
         with opener.open(req, timeout=30) as resp:
-            return (resp.read(limit), resp.headers.get_content_type(),
-                    dict(resp.headers), resp.geturl())
+            raw = resp.read(limit + 1)
+            return (raw[:limit], resp.headers.get_content_type(),
+                    dict(resp.headers), resp.geturl(),
+                    len(raw) > limit)
     except urllib.error.HTTPError as e:
         raise ToolError("HTTP %d reading %s" % (e.code, url))
     except urllib.error.URLError as e:
@@ -12141,16 +12155,25 @@ def _fetch_raw(url, limit=2 * 1024 * 1024):
 
 def fetch_url_text(url, max_chars=12000):
     """Fetch a URL and return (title, readable_text, links, final_url)."""
-    raw, ctype, _headers, final_url = _fetch_raw(url)
+    raw, ctype, _headers, final_url, truncated = _fetch_raw(url)
     if ctype in ("text/html", "application/xhtml+xml"):
         title, text, links = _TextExtractor().extract(raw.decode("utf-8", errors="replace"))
         out = text[:max_chars]
         if len(text) > max_chars:
             out += "\n[page text truncated at %d chars]" % max_chars
+        if truncated:
+            out += ("\n[page truncated at %d bytes — text and links "
+                    "past that point are missing]" % FETCH_RAW_LIMIT)
         return title, out, links, final_url
     if ctype in ("application/json", "text/plain", "text/markdown"):
         text = raw.decode("utf-8", errors="replace")
-        return "", text[:max_chars], [], final_url
+        out = text[:max_chars]
+        if len(text) > max_chars:
+            out += "\n[page text truncated at %d chars]" % max_chars
+        if truncated:
+            out += ("\n[page truncated at %d bytes — content past "
+                    "that point is missing]" % FETCH_RAW_LIMIT)
+        return "", out, [], final_url
     raise ToolError("%s is %s (%d bytes) — not readable text" % (url, ctype, len(raw)))
 
 
@@ -12395,8 +12418,16 @@ def _sitemap_locs(raw):
                       raw.decode("utf-8", errors="replace"))
 
 
+SITEMAP_FETCH_LIMIT = 512 * 1024  # bytes per sitemap document
+
+
 def _site_pages(base_url):
     """Best-effort page list from /sitemap.xml.
+
+    Returns (count, sample_pages, truncated): ``truncated`` is True
+    when the sitemap (or a child of a sitemap index) ran past
+    SITEMAP_FETCH_LIMIT, so the count is a floor, not the total
+    (issue #640).
 
     Follows a sitemap index one level down (#176): when /sitemap.xml
     lists other sitemaps instead of pages, the child sitemaps are
@@ -12405,10 +12436,11 @@ def _site_pages(base_url):
     as pages. A plain sitemap behaves as before.
     """
     try:
-        raw, _ct, _h, _f = _fetch_raw(base_url.rstrip("/") + "/sitemap.xml",
-                                      limit=512 * 1024)
+        raw, _ct, _h, _f, truncated = _fetch_raw(
+            base_url.rstrip("/") + "/sitemap.xml",
+            limit=SITEMAP_FETCH_LIMIT)
     except ToolError:
-        return 0, []
+        return 0, [], False
     text = raw.decode("utf-8", errors="replace")
     locs = re.findall(r"<loc>([^<]+)</loc>", text)
     if "<sitemapindex" in text:
@@ -12417,22 +12449,24 @@ def _site_pages(base_url):
         children = [u for u in locs if u.endswith(".xml")]
         for child in children[:_SITEMAP_INDEX_CHILD_CAP]:
             try:
-                craw, _ct, _h, _f = _fetch_raw(child, limit=512 * 1024)
+                craw, _ct, _h, _f, child_truncated = _fetch_raw(
+                    child, limit=SITEMAP_FETCH_LIMIT)
             except ToolError:
                 continue
+            truncated = truncated or child_truncated
             for url in _sitemap_locs(craw):
                 if not url.endswith(".xml") and url not in seen:
                     seen.add(url)
                     pages.append(url)
-        return len(pages), pages[:25]
+        return len(pages), pages[:25], truncated
     pages = [u for u in locs if not u.endswith(".xml")]
-    return len(pages), pages[:25]
+    return len(pages), pages[:25], truncated
 
 
 def tool_site_info(ctx, url):
     """Full profile of a website from its homepage + sitemap + robots."""
     _require_network(ctx, "site_info")
-    raw, ctype, headers, final_url = _fetch_raw(url)
+    raw, ctype, headers, final_url, truncated = _fetch_raw(url)
     if ctype not in ("text/html", "application/xhtml+xml"):
         raise ToolError("%s did not return an HTML page (got %s)" % (url, ctype))
     html_text = raw.decode("utf-8", errors="replace")
@@ -12464,7 +12498,7 @@ def tool_site_info(ctx, url):
     emails = sorted(set(re.findall(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", text)))[:8]
     phones = sorted(set(re.findall(r"\+?\d[\d\s().-]{7,}\d", text)))[:5]
 
-    sm_count, sm_pages = _site_pages(final_url)
+    sm_count, sm_pages, sm_truncated = _site_pages(final_url)
     try:
         _fetch_raw(final_url.rstrip("/") + "/robots.txt", limit=64 * 1024)
         robots = "yes"
@@ -12485,7 +12519,15 @@ def tool_site_info(ctx, url):
         out.append("Detected tech: %s" % ", ".join(tech))
     if tech_note:
         out.append("Server headers: %s" % tech_note)
-    out.append("robots.txt: %s · sitemap URLs: %s" % (robots, sm_count or "none found"))
+    out.append("robots.txt: %s · sitemap URLs: %s%s"
+               % (robots, sm_count or "none found",
+                  " (sitemap truncated at %d bytes — count is a "
+                  "floor, later entries are missing)"
+                  % SITEMAP_FETCH_LIMIT if sm_truncated else ""))
+    if truncated:
+        out.append("Note: homepage truncated at %d bytes — links, "
+                   "meta tags and headings past that point are "
+                   "missing from this profile" % FETCH_RAW_LIMIT)
     if headings:
         out.append("\nHeadings:\n" + "\n".join("  " + h for h in headings))
     if internal:
