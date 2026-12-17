@@ -1,0 +1,1 @@
+- Glob classes with a reversed range (e.g. `[z-a].py`) no longer crash `list_files`/`code_diet` or any tool reading a `.gitignore` containing one with `re.error`; like fnmatch, the reversed range is dropped from the class, so `[z-a0-9]` still matches digits and an emptied class matches nothing. New selftest coverage in `TestGlobCharacterClass`.
