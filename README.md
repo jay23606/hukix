@@ -181,7 +181,7 @@ eval "$(hukix completions bash)"   # bash: add to ~/.bashrc to keep it
 eval "$(hukix completions zsh)"    # zsh: add to ~/.zshrc, after compinit
 ```
 
-The scripts complete both `hukix` and `hukix`. For zsh you can also
+The scripts complete both `hukix` and `nexvora`. For zsh you can also
 save the output as `_hukix` in a directory on `$fpath` and run
 `compinit`.
 

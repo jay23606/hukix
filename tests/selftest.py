@@ -22229,8 +22229,9 @@ class TestShellCompletions(unittest.TestCase):
         for word in ("completions", "config", "run", "runs", "sessions",
                      "export", "validate", "show", "bash", "zsh"):
             self.assertIn(word, script, word)
-        self.assertIn("complete -F _hukix_complete hukix hukix",
+        self.assertIn("complete -F _hukix_complete hukix nexvora",
                       script)
+        self.assertNotIn("_hukix_complete hukix hukix", script)
 
     def test_zsh_script_contains_live_cli_surface(self):
         script = la._zsh_completions_script()
@@ -22239,7 +22240,10 @@ class TestShellCompletions(unittest.TestCase):
         for provider in sorted(la.CONFIG_PROVIDERS):
             self.assertIn(provider, script, provider)
         self.assertIn("_hukix_sessions", script)
-        self.assertIn("compdef _hukix hukix hukix", script)
+        self.assertIn("#compdef hukix nexvora", script)
+        self.assertIn("compdef _hukix hukix nexvora", script)
+        self.assertNotIn("#compdef hukix hukix", script)
+        self.assertNotIn("compdef _hukix hukix hukix", script)
 
     def test_fish_script_contains_live_cli_surface(self):
         script = la._fish_completions_script()
@@ -22253,7 +22257,7 @@ class TestShellCompletions(unittest.TestCase):
                      "bash", "zsh", "fish", "__hukix_sessions"):
             self.assertIn(word, script, word)
         self.assertIn("complete -c hukix", script)
-        self.assertIn("complete -c hukix", script)
+        self.assertIn("complete -c nexvora", script)
 
     def test_fish_script_parses(self):
         if not shutil.which("fish"):
