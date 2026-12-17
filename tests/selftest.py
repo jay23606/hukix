@@ -16184,6 +16184,107 @@ class TestMultiRepoWorkspace(unittest.TestCase):
                           {"pattern": "hello", "path": "../web"})
         self.assertIn("../web/app.py:1: hello from web", out)
 
+    def _sibling_python(self):
+        # A sibling Python file with a marker + dead code, a sibling
+        # .gitignore hiding ignored.py, and a primary .gitignore that
+        # would hide app.py if a tool wrongly read the primary rules
+        # for the sibling tree (issue #627).
+        (self.web / "app.py").write_text(
+            "# TODO fix this\nimport os\n\n\ndef unused_fn():\n"
+            "    return 1\n", encoding="utf-8")
+        (self.web / ".gitignore").write_text(
+            "ignored.txt\nignored.py\n", encoding="utf-8")
+        (self.web / "ignored.py").write_text(
+            "# TODO ignored\n\n\ndef ignored_fn():\n    pass\n",
+            encoding="utf-8")
+        (self.api / ".gitignore").write_text("app.py\n",
+                                             encoding="utf-8")
+
+    def test_repo_digest_and_code_map_in_sibling(self):
+        self._sibling_python()
+        out = la.run_tool(self.ctx, "repo_digest", {"path": "../web"})
+        self.assertIn("FILE: ../web/app.py", out)
+        self.assertIn("unused_fn", out)
+        self.assertNotIn("ignored_fn", out)
+        out = la.run_tool(self.ctx, "code_map", {"path": "../web"})
+        self.assertIn("Code map: ../web", out)
+        self.assertIn("app.py", out)
+        self.assertNotIn("ignored.py", out)
+
+    def test_code_diet_in_sibling_uses_its_gitignore(self):
+        self._sibling_python()
+        out = la.run_tool(self.ctx, "code_diet", {"path": "../web"})
+        self.assertIn("2 Python file(s) scanned", out)  # app.py + sub/deep.py
+        self.assertIn("../web/app.py", out)
+        self.assertIn("unused_fn", out)
+        self.assertNotIn("ignored_fn", out)
+
+    def test_dream_and_regret_index_in_sibling(self):
+        self._sibling_python()
+        out = la.run_tool(self.ctx, "dream", {"path": "../web"})
+        self.assertIn("nightly improvement list for ../web", out)
+        self.assertIn("app.py:1", out)
+        self.assertNotIn("ignored.py", out)
+        out = la.run_tool(self.ctx, "regret_index", {"path": "../web"})
+        self.assertIn("Regret Index for ../web", out)
+        self.assertIn("app.py", out)
+        self.assertNotIn("ignored.py", out)
+        out = la.run_tool(self.ctx, "regret_index",
+                          {"path": "../web/app.py"})
+        self.assertIn("Regret Index for ../web/app.py", out)
+
+    def test_browser_qa_screenshot_in_sibling(self):
+        (self.web / "index.html").write_text(
+            "<html><head><title>Web</title></head></html>",
+            encoding="utf-8")
+
+        def fake_run(argv, **kwargs):
+            shot = [a for a in argv if a.startswith("--screenshot=")][0]
+            Path(shot.split("=", 1)[1]).write_bytes(b"\x89PNG fake")
+            return subprocess.CompletedProcess(argv, 0, stdout="",
+                                               stderr="")
+        with patch.object(la, "_find_browser",
+                          return_value="/usr/bin/chromium"), \
+                patch.object(la.subprocess, "run", side_effect=fake_run):
+            out = la.tool_browser_qa(self.ctx, "../web/index.html",
+                                     action="screenshot",
+                                     path="../web/shot.png")
+        self.assertIn("saved to ../web/shot.png", out)
+        self.assertTrue((self.web / "shot.png").is_file())
+
+    def test_other_scanners_in_sibling(self):
+        self._sibling_python()
+        out = la.run_tool(self.ctx, "repo_map", {"path": "../web"})
+        self.assertIn("../web/app.py", out)
+        out = la.run_tool(self.ctx, "bug_prophecy", {"path": "../web"})
+        self.assertIn("../web/app.py:1", out)
+        self.assertNotIn("ignored.py", out)
+        out = la.run_tool(self.ctx, "code_doctor", {"path": "../web"})
+        self.assertIn("../web/app.py:1", out)
+        self.assertNotIn("ignored.py", out)
+        out = la.run_tool(self.ctx, "knowledge_debt",
+                          {"path": "../web"})
+        self.assertIn("app.py", out)
+        self.assertNotIn("ignored.py", out)
+        out = la.run_tool(self.ctx, "thinking_compiler",
+                          {"path": "../web"})
+        self.assertIn("../web", out)
+        (self.web / "app.log").write_text("ERROR boom 123\n",
+                                          encoding="utf-8")
+        out = la.run_tool(self.ctx, "silent_helper",
+                          {"paths": ["../web/app.log"]})
+        self.assertIn("../web/app.log:1", out)
+        out = la.tool_silent_tests(self.ctx, path="../web/app.py")
+        self.assertIn("../web/app.py", out)
+        (self.web / "shared.py").write_text("value = 1\n",
+                                            encoding="utf-8")
+        (self.web / "user.py").write_text("import shared\n",
+                                          encoding="utf-8")
+        preview = la._blast_radius_preview(
+            self.ctx, (self.web / "shared.py").resolve(),
+            "../web/shared.py")
+        self.assertIn("user.py", preview)
+
     def test_default_search_stays_in_primary_root(self):
         out = la.run_tool(self.ctx, "grep",
                           {"pattern": "hello from web"})
