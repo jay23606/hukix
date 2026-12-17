@@ -7745,6 +7745,32 @@ class TestTokenCounting(unittest.TestCase):
         self.assertGreater(la._approx_token_count("a " * 100),
                            la._approx_token_count("a " * 10))
 
+    def test_estimator_charges_cjk_per_character(self):
+        # Issue #642: a spaceless CJK sentence is one whitespace word;
+        # charging it at 1 token per 4 letters undercounts ~4x.
+        cjk = "机器学习是人工智能的一个分支" * 20  # 280 chars, no spaces
+        estimate = la._approx_token_count(cjk)
+        self.assertGreaterEqual(estimate, 0.8 * len(cjk))
+        self.assertLessEqual(estimate, 1.2 * len(cjk))
+        kana = "これはテストです" * 25
+        self.assertGreaterEqual(la._approx_token_count(kana),
+                                0.8 * len(kana))
+        hangul = "안녕하세요세계" * 25
+        self.assertGreaterEqual(la._approx_token_count(hangul),
+                                0.8 * len(hangul))
+
+    def test_estimator_mixed_and_spaceless_scripts(self):
+        # Mixed text: the CJK part dominates, the English part keeps
+        # the old per-word charge; Thai (also spaceless) counts well
+        # above the old 1-per-4-letters rate.
+        mixed = la._approx_token_count("hello 世界世界世界")
+        self.assertGreaterEqual(mixed, 6)
+        thai = "สวัสดีชาวโลก" * 20
+        self.assertGreater(la._approx_token_count(thai),
+                           0.35 * len(thai))
+        # Ordinary English calibration is unchanged.
+        self.assertEqual(la._approx_token_count("Hello, world!"), 4)
+
     def test_every_provider_counts_within_tolerance(self):
         providers = [
             la.AnthropicProvider("key", "claude-sonnet-4-5"),
