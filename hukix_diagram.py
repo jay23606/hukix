@@ -148,21 +148,28 @@ def _js_imports(rel, text, root):
 
 
 def _component_of(rel):
-    """(component name, representative path) for a project-relative file.
+    """(component key, representative path) for a project-relative file.
 
     Files in a subdirectory group under that top-level directory; a
-    root-level file is its own component, named after the file stem.
+    root-level file is its own component. The key is path-based, not
+    the bare stem/name (issue #643): a root ``foo.py`` and a ``foo/``
+    directory are different components, so the file keys by its full
+    file name and the directory by its name plus a trailing slash.
+    That also keeps same-stem root files (``foo.py`` / ``foo.js``)
+    and a directory named like a file (``foo.py/``) apart. The
+    representative path stays the real tree path either way, so
+    labels and click targets are unchanged.
     """
     parts = Path(rel).parts
     if len(parts) == 1:
-        return Path(rel).stem, rel
-    return parts[0], parts[0]
+        return rel, rel
+    return parts[0] + "/", parts[0]
 
 
 def build_import_graph(root, subdir="."):
     """Build the import graph for ``subdir`` of the repo at ``root``.
 
-    Returns {"components": {name: {"path":, "files": [...]}},
+    Returns {"components": {key: {"path":, "files": [...]}},
     "edges": [[src, dst], ...] (sorted, component-level, deduplicated),
     "omitted": <components dropped by the cap>, "total": <all found>}.
     Every component path is checked against the tree before it is kept.

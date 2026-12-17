@@ -896,6 +896,31 @@ class ToolTest(unittest.TestCase):
         out = la.run_tool(self.ctx, "repo_diagram", {"path": "nope"})
         self.assertIn("not a directory", out)
 
+    def test_repo_diagram_root_file_and_same_named_directory_stay_separate(self):
+        # Issue #643: foo.py and foo/ used to collapse into one "foo"
+        # component with merged files and edges. They are separate
+        # nodes now, each keeping only its own import edge.
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "foo.py", "content": "import helper\n"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "foo/mod.py", "content": "import other\n"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "helper.py", "content": ""})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "other.py", "content": ""})
+        out = la.run_tool(self.ctx, "repo_diagram", {})
+        self.assertIn("4 components, 2 import edges", out)
+        self.assertIn("- foo.py (1 file)", out)
+        self.assertIn("- foo (1 file)", out)
+        # Node ids in sorted component-key order:
+        # foo.py=c0, foo/=c1, helper.py=c2, other.py=c3.
+        self.assertIn("c0 --> c2", out)  # foo.py -> helper.py
+        self.assertIn("c1 --> c3", out)  # foo/ -> other.py
+        self.assertNotIn("c0 --> c3", out)  # edges are not merged
+        self.assertNotIn("c1 --> c2", out)
+        self.assertIn('click c0 href "foo.py"', out)
+        self.assertIn('click c1 href "foo"', out)
+
     def test_repo_digest_remote_public_url_is_https_github_only(self):
         # A model-supplied file:// (or http, ssh, ext::, lookalike
         # host) URL must never digest a repo outside the project
