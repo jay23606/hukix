@@ -1145,7 +1145,8 @@ TOOL_SPECS = [
                         "see the result at once. The server is tracked like any other background task: "
                         "task_output reads its log, task_stop stops it, and it is stopped when the session "
                         "ends. A recognised dev-server script wins over static serving; otherwise the "
-                        "directory must hold an index.html."),
+                        "directory must hold an index.html. The static server never serves dotfiles "
+                        "(such as .env or .git/config) or directory listings."),
         "properties": {
             "path": {"type": "string", "description": "Project or built-pages directory, relative to the project root (default: the root)"},
             "port": {"type": "integer", "description": "Preferred port (default 8000); the next free port is used when it is taken"},
@@ -15074,6 +15075,71 @@ def _preview_dev_command(target, script, script_text, port):
         shlex.quote(str(target)), port, shlex.quote(script), args)
 
 
+# The static preview server, run as `python -c <script> <port> <dir>`.
+# It is a SimpleHTTPRequestHandler subclass, not the stock handler:
+# pointing serve_site at a project root must not expose .env,
+# .hukix.json or .git/config to anything that can reach loopback
+# (#638). Dotfile/dot-directory path segments are refused (the one
+# exception is .well-known/, which exists to be served), directory
+# listings are disabled, a symlink that resolves outside the served
+# directory — or onto a dotfile inside it — is refused too, and a
+# Host header that is not loopback is rejected so a DNS-rebinding
+# page cannot read the preview through the user's browser.
+_PREVIEW_STATIC_SERVER_SCRIPT = """\
+import http.server, os, socketserver, sys, urllib.parse
+
+
+class Server(http.server.HTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = '127.0.0.1'
+        self.server_port = self.server_address[1]
+
+
+class Handler(http.server.SimpleHTTPRequestHandler):
+    def _refuse(self, code=404):
+        self.send_error(code, 'Not found')
+        return None
+
+    def list_directory(self, path):
+        return self._refuse()
+
+    def send_head(self):
+        host = (self.headers.get('Host') or '').strip().lower()
+        if host.startswith('['):
+            hostname = host[1:].split(']', 1)[0]
+        else:
+            hostname = host.split(':', 1)[0]
+        if hostname and hostname not in ('127.0.0.1', 'localhost', '::1'):
+            return self._refuse(403)
+        raw = urllib.parse.urlsplit(self.path).path
+        parts = []
+        for segment in raw.split('/'):
+            parts.extend(urllib.parse.unquote(segment).split(chr(92)))
+        if any(part.startswith('.')
+               and part not in ('.', '..', '.well-known')
+               for part in parts):
+            return self._refuse()
+        root = os.path.realpath(self.directory)
+        real = os.path.realpath(self.translate_path(self.path))
+        try:
+            rel = os.path.relpath(real, root)
+        except ValueError:
+            return self._refuse()
+        if rel == '..' or rel.startswith('..' + os.sep):
+            return self._refuse()
+        if any(part.startswith('.')
+               and part not in ('.', '.well-known')
+               for part in rel.split(os.sep)):
+            return self._refuse()
+        return super().send_head()
+
+
+handler = lambda *a, **kw: Handler(*a, directory=sys.argv[2], **kw)
+Server(('127.0.0.1', int(sys.argv[1])), handler).serve_forever()
+"""
+
+
 def tool_serve_site(ctx, path=".", port=None, script=None):
     """Preview a web project on a free loopback port (#95).
 
@@ -15149,18 +15215,7 @@ def tool_serve_site(ctx, path=".", port=None, script=None):
         # past the ready timeout below — the preview then reports
         # failure on a healthy machine. This inline server skips the
         # lookup; it only ever serves loopback.
-        script = (
-            "import http.server, socketserver, sys\n"
-            "class Server(http.server.HTTPServer):\n"
-            "    def server_bind(self):\n"
-            "        socketserver.TCPServer.server_bind(self)\n"
-            "        self.server_name = '127.0.0.1'\n"
-            "        self.server_port = self.server_address[1]\n"
-            "handler = lambda *a, **kw: "
-            "http.server.SimpleHTTPRequestHandler("
-            "*a, directory=sys.argv[2], **kw)\n"
-            "Server(('127.0.0.1', int(sys.argv[1])), handler)"
-            ".serve_forever()\n")
+        script = _PREVIEW_STATIC_SERVER_SCRIPT
         command = "%s -c %s %d %s" % (
             python, shlex.quote(script), bound,
             shlex.quote(str(target)))
