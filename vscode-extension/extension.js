@@ -7,11 +7,32 @@
 // about the current selection.
 
 const vscode = require("vscode");
-const { launchArgs, selectionPromptArg, shellQuote } = require("./helpers");
+const {
+  buildLaunchCommand,
+  buildSelectionPrompt,
+  detectShellType,
+  shellQuote,
+} = require("./helpers");
 
 function workspaceCwd() {
   const folders = vscode.workspace.workspaceFolders;
   return folders && folders.length ? folders[0].uri.fsPath : undefined;
+}
+
+// The terminal we create runs the user's default profile, which on
+// Windows may be cmd.exe or Git Bash instead of PowerShell. Quote for
+// the shell that will actually receive the text: read the default
+// profile's name and shell path from the terminal settings.
+function terminalShellType() {
+  if (process.platform !== "win32") return "posix";
+  const termCfg = vscode.workspace.getConfiguration("terminal.integrated");
+  const profileName = termCfg.get("defaultProfile.windows");
+  const profiles = termCfg.get("profiles.windows") || {};
+  const profile = profileName ? profiles[profileName] : null;
+  const hint = [profileName, profile && profile.path, profile && profile.source]
+    .filter(Boolean)
+    .join(" ");
+  return detectShellType(hint, process.platform);
 }
 
 function launch(extraArgs, name) {
@@ -20,8 +41,15 @@ function launch(extraArgs, name) {
     name: name || "Hukix",
     cwd: workspaceCwd(),
   });
-  const parts = launchArgs(cfg.get("command"), cfg, extraArgs || []);
-  terminal.sendText(parts.join(" "));
+  terminal.sendText(
+    buildLaunchCommand(
+      cfg.get("command"),
+      cfg,
+      extraArgs || [],
+      process.platform,
+      terminalShellType()
+    )
+  );
   terminal.show();
   return terminal;
 }
@@ -41,7 +69,7 @@ function activate(context) {
         placeHolder: "e.g. a landing page for a coffee shop with pricing and contact form",
       });
       if (!prompt) return;
-      launch([shellQuote(prompt)], "Hukix Build");
+      launch([prompt], "Hukix Build");
     })
   );
   context.subscriptions.push(
@@ -83,7 +111,7 @@ function activate(context) {
         (document.uri && document.uri.toString()) ||
         "";
       launch(
-        [selectionPromptArg({ question, filePath, startLine, endLine, code })],
+        [buildSelectionPrompt({ question, filePath, startLine, endLine, code })],
         "Hukix Ask"
       );
     })
