@@ -3856,6 +3856,25 @@ def _atomic_write_text(p, content):
         raise
 
 
+def _atomic_write_json(p, data, indent=1, sort_keys=False, newline=True):
+    """Serialise `data` as JSON and write it atomically (issue #636).
+
+    State files (sessions, automations, run records, caches) used to be
+    truncated in place with write_text, so a crash mid-save destroyed
+    the only copy. Everything state-shaped goes through here now: the
+    parent directory is created, then _atomic_write_text writes a temp
+    file, fsyncs and renames over the target, so readers only ever see
+    the old file or the new one, never a half-written one.
+    """
+    p = Path(p)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(data, indent=indent, sort_keys=sort_keys)
+    if newline:
+        text += "\n"
+    _atomic_write_text(p, text)
+    return p
+
+
 # --------------------------------------------------------------------------
 # Blast Radius preview (issue #344): before editing a shared file, list
 # the importers/callers that reference it (grep-based first version) so
@@ -9148,10 +9167,10 @@ def _wiki_load_index(root, force=False):
             pass
     index = _wiki_build_index(root)
     try:
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        cache.write_text(json.dumps({"head": head, "steering": steering,
-                                     "index": index}, indent=1),
-                         encoding="utf-8")
+        _atomic_write_json(cache, {"head": head,
+                                   "steering": steering,
+                                   "index": index}, indent=1,
+                           newline=False)
     except OSError:
         pass
     return index, False
@@ -10395,10 +10414,7 @@ def build_semantic_index(ctx, embed_fn=None):
         embedded = len(pending)
     index = {"version": 1, "model": model, "files": files}
     path = Path(ctx.root) / SEMANTIC_INDEX_REL
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(index), encoding="utf-8")
-    tmp.replace(path)
+    _atomic_write_json(path, index, indent=None, newline=False)
     return {"files": len(files), "reused": reused, "embedded": embedded,
             "chunks": sum(len(f["chunks"]) for f in files.values()),
             "path": SEMANTIC_INDEX_REL.as_posix()}
@@ -13417,9 +13433,7 @@ def _silent_helper_save_state(root, state):
                             "last_seen") or ""))
         state["seen"] = dict(oldest[-_SILENT_HELPER_MAX_SEEN:])
     path = _silent_helper_state_file(root)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n",
-                    encoding="utf-8")
+    _atomic_write_json(path, state, indent=2, sort_keys=True)
 
 
 def tool_silent_helper(ctx, action="check", paths=None):
@@ -17040,8 +17054,7 @@ def _load_automations(ctx):
 
 def _save_automation(ctx, spec):
     path = _automation_file(ctx, spec["name"])
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(spec, indent=2) + "\n", encoding="utf-8")
+    _atomic_write_json(path, spec, indent=2)
     return path
 
 
@@ -19120,7 +19133,7 @@ def _load_mcp_servers_file(path, key):
 
 
 def _write_mcp_servers_file(path, data):
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    _atomic_write_json(path, data, indent=2)
 
 
 def run_mcp_add(name, command, url=None, transport=None, env=None,
@@ -19855,11 +19868,8 @@ def _save_mcp_cache_entry(path, name, command, tools):
                        "inputSchema": t.get("inputSchema") or {}}
                       for t in tools if isinstance(t, dict) and t.get("name")],
         }
-        path = Path(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(cache, indent=2), encoding="utf-8")
-        tmp.replace(path)
+        _atomic_write_json(Path(path), cache, indent=2,
+                           newline=False)
     except (OSError, ValueError, TypeError):
         pass
 
@@ -25047,7 +25057,16 @@ def save_session(name, messages, root=None, checkpoints=None,
                "file_checkpoints": _serialize_file_checkpoints(
                    file_checkpoints),
                "todos": copy.deepcopy(todos or [])}
-    path.write_text(json.dumps(payload, indent=1), encoding="utf-8")
+    # Issue #636: never truncate the only copy in place. Keep the
+    # previous generation as <name>.json.bak (best effort — a failed
+    # backup must not block the save itself), then write atomically.
+    if path.is_file():
+        try:
+            _atomic_write_text(Path(str(path) + ".bak"),
+                               path.read_text(encoding="utf-8"))
+        except OSError:
+            pass
+    _atomic_write_json(path, payload, indent=1, newline=False)
     return path
 
 
@@ -25087,11 +25106,14 @@ def load_session_data(name):
             break
     if path is None:
         return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    return data if isinstance(data, dict) else None
+    for candidate in (path, Path(str(path) + ".bak")):
+        try:
+            data = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(data, dict):
+            return data
+    return None
 
 
 def load_session(name):
@@ -25359,8 +25381,8 @@ def save_run_report(name, report):
     when the write failed."""
     try:
         path = run_report_path(name)
-        path.write_text(json.dumps(_redact_value(report), indent=1),
-                        encoding="utf-8")
+        _atomic_write_json(path, _redact_value(report), indent=1,
+                           newline=False)
         return path
     except OSError:
         return None
@@ -25866,6 +25888,10 @@ def delete_session(name):
         print("error: no saved session named %s" % name, file=sys.stderr)
         return 2
     path.unlink()
+    try:
+        Path(str(path) + ".bak").unlink()
+    except OSError:
+        pass
     print("Deleted session %s" % name)
     return 0
 
@@ -25891,6 +25917,12 @@ def rename_session(old, new):
               file=sys.stderr)
         return 2
     src.rename(dst)
+    src_bak = Path(str(src) + ".bak")
+    if src_bak.is_file():
+        try:
+            src_bak.rename(Path(str(dst) + ".bak"))
+        except OSError:
+            pass
     print("Renamed session %s to %s" % (old, new))
     return 0
 
@@ -33751,8 +33783,7 @@ def _read_run_record(ctx, run_id):
 
 def _write_run_record(ctx, record):
     path = _run_record_path(ctx, record["id"])
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(record, indent=1), encoding="utf-8")
+    _atomic_write_json(path, record, indent=1, newline=False)
     return path
 
 
