@@ -4477,6 +4477,14 @@ class TestHukixRename(unittest.TestCase):
             encoding="utf-8")
         self.assertIn('hukix = "hukix:main"', pyproject)
         self.assertIn('nexvora = "hukix:main"', pyproject)
+        # The package version lives in two places (pyproject for
+        # pip metadata, hukix.VERSION for --version / session
+        # payloads / User-Agent); they must never drift apart
+        # (fixes #658).
+        versions = re.findall(r'^version\s*=\s*"([^"]+)"',
+                              pyproject, re.MULTILINE)
+        self.assertEqual(len(versions), 1, versions)
+        self.assertEqual(versions[0], la.VERSION)
 
 
 class TestV03Features(unittest.TestCase):
