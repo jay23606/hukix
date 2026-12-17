@@ -233,6 +233,12 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   (`scrollWidth` equals the viewport width), body type readable
   without zooming, and the nav plus primary CTA walked end to end
   on the small viewport before widening step by step.
+- `pixel-art` — make game-ready sprites, icons and tiles at an
+  exact pixel size (16x16, 32x32, 64x64): silhouette first,
+  detail second, a limited palette with its colour count stated,
+  hard edges with no anti-aliasing, and export scaled only by
+  integer multiples with nearest-neighbour, never blurred — with
+  a worked 16x16 potion icon drawn pixel by pixel in the skill.
 - `docker-patterns` — containerise an app Hukix built: multi-stage
   builds, pinned base images, a non-root user proved with
   `docker exec id`, `.dockerignore`, healthchecks that check the

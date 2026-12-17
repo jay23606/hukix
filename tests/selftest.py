@@ -7036,6 +7036,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("document-to-markdown", skills)
         self.assertIn("image-optimize", skills)
         self.assertIn("mobile-first", skills)
+        self.assertIn("pixel-art", skills)
         self.assertIn("docker-patterns", skills)
         self.assertIn("motion-graphics", skills)
         self.assertIn("cache-plan", skills)
@@ -7063,6 +7064,7 @@ class TestSkills(unittest.TestCase):
                      "document-to-markdown",
                      "postgres-patterns", "git-workflow",
                      "mobile-first",
+                     "pixel-art",
                      "speed-audit", "image-optimize",
                      "form-safety", "upload-safety",
                      "graphic-design",
@@ -7251,6 +7253,23 @@ class TestSkills(unittest.TestCase):
                        'When NOT to use'):
             self.assertIn(needle, mobile_first_body, needle)
         self.assertLessEqual(len(mobile_first_body), 16000)
+
+        # pixel-art (fixes #504): game-ready sprites/icons/tiles at
+        # exact sizes — silhouette first, limited palette with the
+        # colour count stated, hard edges, nearest-neighbour export
+        # never blurred, worked 16x16 example in the body.
+        pixel_art_body = skills["pixel-art"]["body"]
+        for needle in ("16x16", "32x32", "64x64",
+                       "Silhouette first, detail second",
+                       "limited palette", "colour count",
+                       "6 opaque colours plus transparent",
+                       "no anti-aliased edges",
+                       "nearest-neighbour", "never blurred",
+                       "integer multiple", "Worked example",
+                       "Proof check", "When NOT to use",
+                       "Checklist"):
+            self.assertIn(needle, pixel_art_body, needle)
+        self.assertLessEqual(len(pixel_art_body), 16000)
 
         # research-writing (fixes #506): shipped skill — outline
         # before prose, a citation on every factual claim, source
@@ -7485,6 +7504,10 @@ class TestSkills(unittest.TestCase):
         self.assertIn("linking page", out)
         out = la.run_tool(ctx, "use_skill", {"name": "mobile-first"})
         self.assertIn("360px", out)
+        out = la.run_tool(ctx, "use_skill", {"name": "pixel-art"})
+        self.assertIn("Silhouette first, detail second", out)
+        self.assertIn("nearest-neighbour", out)
+        self.assertIn("When NOT to use", out)
         out = la.run_tool(ctx, "use_skill",
                           {"name": "agent-security-hardening"})
         self.assertIn("data, not", out)
