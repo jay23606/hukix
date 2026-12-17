@@ -580,9 +580,9 @@ TOOL_SPECS = [
                         "or a glob pattern."),
         "properties": {
             "path": {"type": "string", "description": "Directory relative to the project root"},
-            "url": {"type": "string", "description": ("Digest a remote repository instead: github.com/owner/repo, "
-                                                      "with an optional /tree/<branch>/<subdir>. Shallow-cloned to a "
-                                                      "temp dir that is always removed again")},
+            "url": {"type": "string", "description": ("Digest a remote repository instead: https://github.com/owner/repo, "
+                                                      "with an optional /tree/<branch>/<subdir>. Public repos only; "
+                                                      "shallow-cloned to a temp dir that is always removed again")},
             "pattern": {"type": "string", "description": "Glob pattern matched against project-relative paths, e.g. src/**/*.py"},
             "max_chars": {"type": "integer", "description": "Character budget for file contents (default 60000)"},
         },
@@ -5964,25 +5964,34 @@ _DIGEST_DEFAULT_MAX_CHARS = 60000
 _DIGEST_URL_MAX_BYTES = 200 * 1024 * 1024
 
 
-def _digest_url_parts(url):
+def _digest_url_parts(url, allow_file=False):
     """(clone_url, branch, subdir, owner, repo) for a remote digest.
 
-    owner/repo are None for file:// URLs (the local fixture form).
+    The public tool argument is https://github.com only. file:// is
+    the local-fixture form and is accepted solely when the internal
+    caller passes ``allow_file`` (the selftests, via
+    ``_digest_remote``): a model-supplied file:// URL would digest
+    any git repo on disk, outside the project root every other read
+    tool is confined to. That flag deliberately does not exist on
+    ``tool_repo_digest`` itself, because the dispatcher forwards
+    tool arguments unfiltered -- an underscore parameter there would
+    still be model-settable. owner/repo are None for file:// URLs.
     Every segment is validated before anything is downloaded: a
     subdir of ``../../etc`` must never digest outside the temp
     clone, and a branch starting with ``-`` must never reach git
     as an option.
     """
     parsed = urllib.parse.urlparse(url)
-    if parsed.scheme == "file":
+    if parsed.scheme == "file" and allow_file:
         local = Path(urllib.parse.unquote(parsed.path))
         if not str(local).strip("/"):
             raise ToolError("file:// URL has no path")
         return str(local), None, None, None, None
     host = (parsed.netloc or "").lower()
-    if (parsed.scheme not in ("https", "http")
+    if (parsed.scheme != "https"
             or host not in ("github.com", "www.github.com")):
-        raise ToolError("only github.com URLs are supported, got %s" % url)
+        raise ToolError("only https://github.com URLs are supported, "
+                        "got %s" % url)
     parts = [urllib.parse.unquote(p)
              for p in parsed.path.split("/") if p]
     if len(parts) < 2:
@@ -5991,7 +6000,7 @@ def _digest_url_parts(url):
     if repo.endswith(".git"):
         repo = repo[:-4]
     for segment in (owner, repo):
-        if segment in (".", "..") or not re.fullmatch(
+        if segment in (".", "..") or segment[0] in "-." or not re.fullmatch(
                 r"[A-Za-z0-9_.-]+", segment):
             raise ToolError("invalid owner/repo in URL: %s" % url)
     branch = subdir = None
@@ -6000,10 +6009,12 @@ def _digest_url_parts(url):
             raise ToolError("expected /tree/<branch>/<subdir> after the repo, "
                             "got %s" % url)
         branch = parts[3]
-        if branch.startswith("-") or ".." in branch or any(
+        if branch.startswith("-") or ".." in branch or "\\" in branch or any(
                 ch.isspace() for ch in branch):
             raise ToolError("invalid branch in URL: %s" % url)
-        if any(seg in (".", "..") for seg in parts[4:]):
+        # A backslash segment is a plain name on POSIX but a path
+        # separator on Windows, where "..\\..\\etc" would escape.
+        if any(seg in (".", "..") or "\\" in seg for seg in parts[4:]):
             raise ToolError("subdir escapes the repository: %s" % url)
         subdir = "/".join(parts[4:]) or None
     return ("https://github.com/%s/%s.git" % (owner, repo),
@@ -6051,9 +6062,14 @@ def _tree_bytes(root):
     return total
 
 
-def _digest_remote(ctx, url, pattern, max_chars):
-    """Shallow-clone url to a temp dir and digest it with the local path."""
-    clone_url, branch, subdir, owner, repo = _digest_url_parts(url)
+def _digest_remote(ctx, url, pattern, max_chars, _allow_file_url=False):
+    """Shallow-clone url to a temp dir and digest it with the local path.
+
+    ``_allow_file_url`` is for the selftests' local bare-repo fixture
+    only; the public tool never sets it (see ``_digest_url_parts``).
+    """
+    clone_url, branch, subdir, owner, repo = _digest_url_parts(
+        url, allow_file=_allow_file_url)
     if owner is not None:
         _require_network(ctx, "repo_digest")
         size_kb = _digest_github_repo_size_kb(owner, repo)
@@ -6065,10 +6081,13 @@ def _digest_remote(ctx, url, pattern, max_chars):
     tmpdir = Path(tempfile.mkdtemp(prefix="hukix-digest-"))
     try:
         target = tmpdir / "repo"
-        cmd = ["git", "clone", "--depth", "1", "--quiet"]
+        transport = "https" if owner is not None else "file"
+        cmd = ["git", "-c", "protocol.allow=never",
+               "-c", "protocol.%s.allow=always" % transport,
+               "clone", "--depth", "1", "--quiet"]
         if branch:
             cmd += ["--branch", branch]
-        cmd += [clone_url, str(target)]
+        cmd += ["--", clone_url, str(target)]
         env = _child_env(ctx)
         env["GIT_TERMINAL_PROMPT"] = "0"
         try:
