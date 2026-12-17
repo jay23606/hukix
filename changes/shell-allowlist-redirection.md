@@ -1,0 +1,1 @@
+- Shell allowlist no longer pre-approves redirection or process substitution: unquoted `<`/`>` now count as chaining in `_shell_has_chaining`, so `echo pwned > out.txt`, `cat < /etc/passwd` and `echo <(id)` prompt for approval even when `echo`/`cat` is allowlisted (quoted or escaped angle brackets stay literal). New selftest coverage alongside the existing chaining tests.
