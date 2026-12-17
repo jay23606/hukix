@@ -17107,6 +17107,39 @@ class TestProviderFallback(unittest.TestCase):
             [("openai", "gpt-4.1-mini"), ("openai", "qwen2.5-coder"),
              ("gemini", "gemini-3-flash-preview")])
 
+    def test_parse_fallback_models_colon_model_ids(self):
+        # Issue #630: a bare model id containing a colon is not
+        # provider:model unless the prefix is a known provider.
+        class Primary:
+            name = "openrouter"
+        self.assertEqual(
+            la._parse_fallback_models(
+                ["nvidia/nemotron-3-ultra-550b-a55b:free",
+                 "anthropic.claude-sonnet-4-5-v1:0",
+                 "openrouter:nvidia/nemotron-3-ultra-550b-a55b:free",
+                 "bedrock:anthropic.claude-sonnet-4-5-v1:0",
+                 "ollama:qwen2.5-coder:7b"],
+                Primary()),
+            [("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"),
+             ("openrouter", "anthropic.claude-sonnet-4-5-v1:0"),
+             ("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"),
+             ("bedrock", "anthropic.claude-sonnet-4-5-v1:0"),
+             ("ollama", "qwen2.5-coder:7b")])
+
+    def test_config_validation_accepts_colon_model_ids(self):
+        # Issue #630: config validation must not reject the bare
+        # colon model ids the parser now accepts, while a plain
+        # unknown provider word is still a typo worth flagging.
+        warnings, errors = la.validate_config_data(
+            {"fallback_models": [
+                "nvidia/nemotron-3-ultra-550b-a55b:free",
+                "anthropic.claude-sonnet-4-5-v1:0",
+                "openrouter:nvidia/nemotron-3-ultra-550b-a55b:free"]})
+        self.assertEqual(errors, [])
+        _w, errors = la.validate_config_data(
+            {"fallback_models": ["nosuchprovider:model-x"]})
+        self.assertTrue(errors)
+
     def test_fallback_chain_skips_unconstructible(self):
         # Anthropic needs a key that is not set here; ollama needs none.
         class Primary:
