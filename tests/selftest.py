@@ -24401,6 +24401,55 @@ class TestEvalHarness(unittest.TestCase):
                         lines)
         self.assertEqual(lines[-1], "0/1 tasks passed")
 
+    @unittest.skipUnless(os.name == "posix", "process groups are POSIX")
+    def test_timeout_kills_agent_child_processes(self):
+        # A timed-out agent must not leave its children running against
+        # the workdir the harness is about to delete (fixes #667).
+        pid_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(pid_dir.cleanup)
+        pid_file = Path(pid_dir.name) / "child.pid"
+        agent = self.fake_agent(
+            "import subprocess, sys, time\n"
+            "from pathlib import Path\n"
+            "child = subprocess.Popen([sys.executable, '-c',\n"
+            "    'import time; time.sleep(60)'],\n"
+            "    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,\n"
+            "    stderr=subprocess.DEVNULL)\n"
+            "Path(sys.argv[1]).write_text(str(child.pid))\n"
+            "time.sleep(60)\n")
+        agent = agent[:-2] + [str(pid_file), "{workdir}"]
+        # Generous timeout: the fake agent must get to write the PID file
+        # even on a loaded machine before the harness kills it.
+        result = self.evals.run_task(self.tasks["fix-the-bug"],
+                                     agent_cmd=agent, timeout=10)
+        self.assertIn("timed out", result["reason"])
+        self.assertTrue(pid_file.is_file(), "agent never started a child")
+        child_pid = int(pid_file.read_text())
+
+        def still_running(pid):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return False
+            except PermissionError:
+                return True
+            try:
+                with open("/proc/%d/stat" % pid) as f:
+                    return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+            except OSError:
+                return True
+
+        deadline = time.time() + 5
+        while still_running(child_pid) and time.time() < deadline:
+            time.sleep(0.1)
+        try:
+            self.assertFalse(still_running(child_pid),
+                             "agent child %d still alive after agent "
+                             "timeout" % child_pid)
+        finally:
+            if still_running(child_pid):
+                os.kill(child_pid, 9)
+
     def test_runner_exit_codes_and_list(self):
         noop = self.fake_agent("import sys\nsys.exit(0)\n")
         import shlex
