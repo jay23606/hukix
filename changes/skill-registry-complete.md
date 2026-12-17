@@ -1,0 +1,1 @@
+- Registered the five shipped skills missing from `docs/writing-skills.md` (`detail-data`, `detail-team-process`, `dreaming`, `self-teacher`, `time-saver`) and added a selftest asserting every `.hukix/skills/*/SKILL.md` name appears in the registry (fixes #657).
