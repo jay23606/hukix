@@ -6543,6 +6543,75 @@ class TestInitCommand(unittest.TestCase):
         self.assertNotIn("cargo", draft)
 
 
+
+class TestAtomicStateWrites(unittest.TestCase):
+    # Issue #636: state JSON must never be truncated in place; a
+    # failed save leaves the previous file intact, sessions keep one
+    # .bak generation, and a corrupt session falls back to it.
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self._old_home = os.environ.get("HOME")
+        os.environ["HOME"] = self.tmp
+
+    def tearDown(self):
+        if self._old_home is not None:
+            os.environ["HOME"] = self._old_home
+        else:
+            os.environ.pop("HOME", None)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_failed_session_save_keeps_previous_session(self):
+        path = la.save_session(
+            "work", [{"role": "user", "content": "first"}])
+        before = path.read_text(encoding="utf-8")
+        with patch.object(la, "_atomic_write_text",
+                          side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                la.save_session(
+                    "work", [{"role": "user", "content": "second"}])
+        self.assertEqual(path.read_text(encoding="utf-8"), before)
+        self.assertEqual(
+            la.load_session("work"),
+            [{"role": "user", "content": "first"}])
+        # No temp litter left beside the session file.
+        self.assertEqual(
+            [p.name for p in path.parent.iterdir()
+             if p.name.endswith(".tmp")], [])
+
+    def test_session_keeps_one_bak_and_load_falls_back(self):
+        la.save_session("work", [{"role": "user", "content": "first"}])
+        path = la.save_session(
+            "work", [{"role": "user", "content": "second"}])
+        bak = Path(str(path) + ".bak")
+        self.assertTrue(bak.is_file())
+        self.assertIn("first", bak.read_text(encoding="utf-8"))
+        # The .bak generation is not itself listed as a session.
+        self.assertEqual(
+            [s["name"] for s in la.list_saved_sessions()], ["work"])
+        # A corrupt main file falls back to the .bak generation.
+        path.write_text("{corrupt", encoding="utf-8")
+        self.assertEqual(
+            la.load_session("work"),
+            [{"role": "user", "content": "first"}])
+
+    def test_state_writers_go_through_atomic_helper(self):
+        ctx = la.Context(self.tmp, auto_yes=True,
+                         print_fn=lambda *a: None)
+        with patch.object(la, "_atomic_write_json",
+                          wraps=la._atomic_write_json) as spy:
+            la._save_automation(ctx, {"name": "job",
+                                      "schedule": "every 1h",
+                                      "task": "check"})
+            la._silent_helper_save_state(
+                Path(self.tmp), {"last_check": None, "watched": [],
+                                 "seen": {}})
+            la._write_run_record(ctx, {"id": "run-20261217-091400-ab12",
+                                       "status": "running"})
+        self.assertEqual(spy.call_count, 3)
+        self.assertEqual(
+            json.loads(la._automation_file(ctx, "job").read_text(
+                encoding="utf-8"))["task"], "check")
+
 class TestSessionExport(unittest.TestCase):
     # Issue #55: saved sessions render to clean Markdown — header,
     # turns, tool calls/results, truncation notes, secrets redacted.
