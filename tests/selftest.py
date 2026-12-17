@@ -5816,6 +5816,31 @@ class TestGlobCharacterClass(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_reversed_range_class_does_not_crash(self):
+        # `[z-a]` is not a valid regex class; compiling it used to raise
+        # re.error out of list_files/code_diet and any tool reading a
+        # .gitignore containing one. Like fnmatch, the reversed range is
+        # dropped: an emptied class matches nothing, other members stay.
+        self.assertFalse(self._rx("[z-a].py").match("m.py"))
+        self.assertTrue(self._rx("[z-a0-9].py").match("5.py"))
+        self.assertFalse(self._rx("[z-a0-9].py").match("m.py"))
+        self.assertTrue(self._rx("[!z-a].py").match("m.py"))
+        self.assertFalse(self._rx("[!z-a].py").match("/.py"))
+        tmp = tempfile.mkdtemp()
+        try:
+            ctx = la.Context(tmp, auto_yes=True, print_fn=lambda *a: None)
+            (Path(tmp) / "m.py").write_text("x", encoding="utf-8")
+            (Path(tmp) / "a.log").write_text("x", encoding="utf-8")
+            (Path(tmp) / ".gitignore").write_text("[z-a].py\n*.log\n",
+                                                  encoding="utf-8")
+            out = la.run_tool(ctx, "list_files",
+                              {"pattern": "[z-a].py"}).splitlines()
+            self.assertEqual(out, ["(no files)"])
+            out = la.run_tool(ctx, "list_files", {}).splitlines()
+            self.assertEqual(out, [".gitignore", "m.py"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 class TestMemoryImports(unittest.TestCase):
     def setUp(self):
