@@ -806,7 +806,10 @@ class ToolTest(unittest.TestCase):
             url = bare.as_uri()
 
             before = set(Path(tempfile.gettempdir()).glob("hukix-digest-*"))
-            out = la.run_tool(self.ctx, "repo_digest", {"url": url})
+            # file:// is the fixture form only: it goes through the
+            # internal helper, never the public tool argument.
+            out = la._digest_remote(self.ctx, url, None, None,
+                                    _allow_file_url=True)
             self.assertIn("FILE: src/app.py", out)
             self.assertIn("print('hi')", out)
             self.assertIn("FILE: README.md", out)
@@ -816,13 +819,24 @@ class ToolTest(unittest.TestCase):
             # The temp clone is gone again, and the project root is untouched.
             self.assertEqual(set(Path(tempfile.gettempdir()).glob("hukix-digest-*")), before)
             self.assertNotIn("src/app.py", la.run_tool(self.ctx, "list_files", {}))
+            # Same digest as local mode, apart from the header line
+            # naming the URL instead of ".".
+            local = la.tool_repo_digest(la.Context(root=str(src)))
+            self.assertEqual(out.splitlines()[1:], local.splitlines()[1:])
+            # Oversized clone is refused and its temp dir removed.
+            with patch.object(la, "_DIGEST_URL_MAX_BYTES", 1):
+                with self.assertRaises(la.ToolError) as caught:
+                    la._digest_remote(self.ctx, url, None, None,
+                                      _allow_file_url=True)
+            self.assertIn("over the 1 byte cap", str(caught.exception))
+            self.assertEqual(set(Path(tempfile.gettempdir()).glob("hukix-digest-*")), before)
 
             out = la.run_tool(self.ctx, "repo_digest",
                               {"url": url, "path": "src"})
             self.assertIn("pass path or url, not both", out)
             out = la.run_tool(self.ctx, "repo_digest",
                               {"url": "https://example.com/a/b"})
-            self.assertIn("only github.com", out)
+            self.assertIn("only https://github.com", out)
             out = la.run_tool(self.ctx, "repo_digest",
                               {"url": "https://github.com/only-one"})
             self.assertIn("owner/repo", out)
@@ -882,10 +896,32 @@ class ToolTest(unittest.TestCase):
         out = la.run_tool(self.ctx, "repo_diagram", {"path": "nope"})
         self.assertIn("not a directory", out)
 
+    def test_repo_digest_remote_public_url_is_https_github_only(self):
+        # A model-supplied file:// (or http, ssh, ext::, lookalike
+        # host) URL must never digest a repo outside the project
+        # root or speak another transport; only the internal
+        # fixture helper may opt into file://, and that flag is not
+        # reachable through the tool dispatcher.
+        for url in ("file:///etc/repo.git",
+                    "http://github.com/o/r",
+                    "https://github.com.evil.example/o/r",
+                    "https://user@github.com/o/r",
+                    "git@github.com:o/r.git",
+                    "ext::sh -c id"):
+            out = la.run_tool(self.ctx, "repo_digest", {"url": url})
+            self.assertIn("only https://github.com", out, url)
+        out = la.run_tool(self.ctx, "repo_digest",
+                          {"url": "file:///etc/repo.git",
+                           "_allow_file_url": True})
+        self.assertIn("bad arguments", out)
+        self.assertNotIn("FILE:", out)
+
     def test_repo_digest_remote_rejects_escaping_subdir_and_branch(self):
         for url in ("https://github.com/o/r/tree/main/../../etc",
                     "https://github.com/o/r/tree/main/%2e%2e/%2e%2e/etc",
                     "https://github.com/o/r/tree/--upload-pack=touch",
+                    "https://github.com/o/r/tree/main/..%5c..%5cetc",
+                    "https://github.com/-o/r",
                     "https://github.com/../r"):
             out = la.run_tool(self.ctx, "repo_digest", {"url": url})
             self.assertTrue(
