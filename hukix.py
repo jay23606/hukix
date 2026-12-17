@@ -174,7 +174,8 @@ STOP_REASONS = frozenset({
 RUN_BEFORE_SHIP_MAX_BLOCKS = 2
 RUN_BEFORE_SHIP_PASS = "run-before-ship: PASS"
 # Tools whose successful call means generated code changed this turn.
-SHIP_WRITE_TOOLS = frozenset({"write_file", "edit_file", "apply_patch",
+SHIP_WRITE_TOOLS = frozenset({"write_file", "edit_file", "notebook_edit",
+                              "apply_patch",
                               "scaffold_project"})
 
 
@@ -453,6 +454,20 @@ TOOL_SPECS = [
             "force": {"type": "boolean", "description": "Edit even if the file changed since it was read (does not waive the prior-read rule)"},
         },
         "required": ["path", "old_text", "new_text"],
+    },
+    {
+        "name": "notebook_edit",
+        "description": "Edit a Jupyter notebook (.ipynb) cell by cell instead of raw-JSON edit_file surgery: action 'replace' swaps one cell's source, 'insert' adds a new cell, 'delete' removes one. Address a cell by cell_index (1-based, as read_file renders [1], [2], ...) or by cell_id. For 'insert', cell_index is the position the new cell takes (1 = first, omitted = append at the end) and cell_type is code (default), markdown or raw. Replacing a code cell clears its stale outputs and execution_count; every other cell, the notebook metadata and nbformat are preserved exactly. The file must have been read in this session since it last changed on disk (prior-read rule) — read_file it first. The edit is checkpointed, so /undo restores the notebook.",
+        "properties": {
+            "path": {"type": "string", "description": "Path to the .ipynb file, relative to the project root"},
+            "action": {"type": "string", "enum": ["replace", "insert", "delete"], "description": "What to do to the cell"},
+            "cell_index": {"type": "integer", "description": "1-based cell position as rendered by read_file; for insert, the position the new cell takes (omit to append)"},
+            "cell_id": {"type": "string", "description": "Cell id as rendered by read_file, instead of cell_index (for insert: insert before this cell)"},
+            "source": {"type": "string", "description": "New cell source (required for replace and insert)"},
+            "cell_type": {"type": "string", "enum": ["code", "markdown", "raw"], "description": "Cell type for insert (default code); for replace, changes the cell's type"},
+            "force": {"type": "boolean", "description": "Edit even if the file changed since it was read (does not waive the prior-read rule)"},
+        },
+        "required": ["path", "action"],
     },
     {
         "name": "delete_file",
@@ -2691,8 +2706,8 @@ def _render_notebook(p):
     Returns (text, sha256_hexdigest), or None when the file is not a
     parseable notebook — the caller then falls back to the plain-text
     read with a note. Cell outputs are summarised in one line each
-    (issue #275). Editing cells is out of scope: this is the read
-    path only.
+    (issue #275), and a cell's id is shown when it has one so
+    notebook_edit can address it by id (issue #672).
     """
     try:
         data = p.read_bytes()
@@ -2717,7 +2732,10 @@ def _render_notebook(p):
         elif not isinstance(source, str):
             source = str(source)
         lines.append("")
-        lines.append("[%d] %s:" % (index, cell_type))
+        cell_id = cell.get("id")
+        lines.append("[%d] %s%s:" % (index, cell_type,
+                                     " (id %s)" % cell_id
+                                     if cell_id else ""))
         lines.append(source.rstrip("\n") if source else "(empty cell)")
         outputs = cell.get("outputs") or []
         if cell_type == "code" and outputs:
@@ -4228,6 +4246,147 @@ def tool_edit_file(ctx, path, old_text, new_text, force=False):
         result = "edited %s (decoded as ISO-8859-1; bytes outside the edit preserved)" % path
     else:
         result = "edited %s" % path
+    return result + ("\n" + preview if preview else "")
+
+
+def _notebook_source_lines(source):
+    """Cell source as nbformat's list-of-lines (each keeping its \n)."""
+    return source.splitlines(keepends=True)
+
+
+def _notebook_new_cell_id(cells):
+    """A fresh cell id that collides with none of the existing ones."""
+    taken = {c.get("id") for c in cells if isinstance(c, dict)}
+    while True:
+        candidate = os.urandom(4).hex()
+        if candidate not in taken:
+            return candidate
+
+
+def tool_notebook_edit(ctx, path, action, cell_index=None, cell_id=None,
+                       source=None, cell_type=None, force=False):
+    """Cell-aware notebook edit: replace / insert / delete (issue #672).
+
+    read_file renders a notebook cell by cell (#275); editing one meant
+    raw-JSON edit_file surgery that risks cell ids, outputs and
+    metadata. This edits the parsed notebook instead: only the target
+    cell changes, every other cell and the notebook metadata/nbformat
+    round-trip untouched. A replaced code cell loses its outputs and
+    execution_count (they describe the old source); a new cell gets an
+    id when the notebook is nbformat 4.5+. Same prior-read rule and
+    checkpointing as edit_file, and the write itself is atomic.
+    """
+    action = str(action or "").strip().lower()
+    if action not in ("replace", "insert", "delete"):
+        raise ToolError("notebook_edit action must be 'replace', "
+                        "'insert' or 'delete', got %r" % (action,))
+    if cell_type is not None and cell_type not in ("code", "markdown",
+                                                   "raw"):
+        raise ToolError("notebook_edit cell_type must be 'code', "
+                        "'markdown' or 'raw', got %r" % (cell_type,))
+    if action in ("replace", "insert") and not isinstance(source, str):
+        raise ToolError("notebook_edit %s needs the new cell source"
+                        % action)
+    p = _resolve(ctx, path)
+    if p.suffix.lower() != ".ipynb":
+        raise ToolError("notebook_edit only edits .ipynb files: %s "
+                        "(use edit_file for plain text)" % path)
+    if not p.is_file():
+        if ctx.require_prior_read and ctx._registry_key(p) in ctx.read_registry:
+            raise ToolError(
+                "refusing to edit %s: it was deleted or replaced since it "
+                "was last read." % path)
+        if p.is_dir():
+            raise ToolError("cannot edit %s: it is a directory" % path)
+        raise ToolError("no such file: %s" % path)
+    raw = p.read_bytes()
+    ctx.check_prior_read(p, path, force)
+    try:
+        notebook = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise ToolError("%s is not a parseable Jupyter notebook; "
+                        "notebook_edit will not guess at its structure "
+                        "(read_file shows the raw text)" % path)
+    if not isinstance(notebook, dict) \
+            or not isinstance(notebook.get("cells"), list):
+        raise ToolError("%s is not a parseable Jupyter notebook "
+                        "(no cells list)" % path)
+    cells = notebook["cells"]
+    # Resolve the target position (0-based). cell_id wins when given;
+    # for insert it means "before this cell".
+    index = None
+    if cell_id is not None:
+        for i, cell in enumerate(cells):
+            if isinstance(cell, dict) and cell.get("id") == cell_id:
+                index = i
+                break
+        if index is None:
+            raise ToolError("no cell with id %r in %s (%d cells)"
+                            % (cell_id, path, len(cells)))
+    elif cell_index is not None:
+        if not isinstance(cell_index, int) \
+                or isinstance(cell_index, bool):
+            raise ToolError("cell_index must be an integer, got %r"
+                            % (cell_index,))
+        index = cell_index - 1
+    if action == "insert":
+        if index is None:
+            index = len(cells)
+        if not 0 <= index <= len(cells):
+            raise ToolError(
+                "cannot insert at cell %d in %s: it has %d cells, so "
+                "the position must be 1-%d"
+                % (index + 1, path, len(cells), len(cells) + 1))
+    else:
+        if index is None:
+            raise ToolError("notebook_edit %s needs cell_index or "
+                            "cell_id" % action)
+        if not 0 <= index < len(cells):
+            raise ToolError(
+                "no cell %d in %s: it has %d cells"
+                % (index + 1, path, len(cells)))
+        if not isinstance(cells[index], dict):
+            raise ToolError("cell %d in %s is not a cell object; "
+                            "refusing to edit it" % (index + 1, path))
+    preview = _show_blast_radius(ctx, p, path)
+    ctx.checkpoint(p)
+    if action == "delete":
+        removed = cells.pop(index)
+        result = ("deleted cell %d (%s) from %s (%d cells left)"
+                  % (index + 1, removed.get("cell_type", "unknown"),
+                     path, len(cells)))
+    elif action == "replace":
+        cell = cells[index]
+        cell["source"] = _notebook_source_lines(source)
+        if cell_type is not None:
+            cell["cell_type"] = cell_type
+        if cell.get("cell_type") == "code":
+            # Outputs describe the old source; keeping them would
+            # present results the new code never produced.
+            cell["outputs"] = []
+            cell["execution_count"] = None
+        else:
+            cell.pop("outputs", None)
+            cell.pop("execution_count", None)
+        result = ("replaced cell %d (%s) in %s"
+                  % (index + 1, cell.get("cell_type", "unknown"), path))
+    else:
+        kind = cell_type or "code"
+        cell = {"cell_type": kind, "metadata": {},
+                "source": _notebook_source_lines(source)}
+        if kind == "code":
+            cell["execution_count"] = None
+            cell["outputs"] = []
+        if (notebook.get("nbformat") or 0) >= 4 \
+                and (notebook.get("nbformat_minor") or 0) >= 5:
+            cell["id"] = _notebook_new_cell_id(cells)
+        cells.insert(index, cell)
+        result = ("inserted %s cell at position %d in %s (%d cells)"
+                  % (kind, index + 1, path, len(cells)))
+    text = json.dumps(notebook, indent=1, ensure_ascii=False) + "\n"
+    _atomic_write_text(p, text)
+    ctx.note_read(p, ctx._file_stamp(
+        p, hashlib.sha256(text.encode("utf-8")).hexdigest()))
     return result + ("\n" + preview if preview else "")
 
 
@@ -17286,6 +17445,7 @@ TOOL_FUNCS = {
     "read_pdf": tool_read_pdf,
     "write_file": tool_write_file,
     "edit_file": tool_edit_file,
+    "notebook_edit": tool_notebook_edit,
     "delete_file": tool_delete_file,
     "move_file": tool_move_file,
     "apply_patch": tool_apply_patch,
@@ -17352,7 +17512,8 @@ TOOL_FUNCS = {
     "remove_automation": tool_remove_automation,
 }
 
-WRITE_TOOLS = {"write_file", "edit_file", "delete_file", "move_file",
+WRITE_TOOLS = {"write_file", "edit_file", "notebook_edit",
+               "delete_file", "move_file",
                "apply_patch", "remember",
                "log_error", "decision_log", "remember_fix", "run_shell",
                "shell_session", "write_stdin", "run_before_ship",
@@ -17641,6 +17802,13 @@ def _dry_run_preview(ctx, name, args):
         head = "dry-run: would edit %s — nothing written" % path
         diff = _dry_run_diff(text, text.replace(old_text, new_text), path)
         return head + ("\n" + diff if diff else "\n(no change)")
+    if name == "notebook_edit":
+        path = args.get("path", "")
+        p = _resolve(ctx, path)
+        if not p.is_file():
+            raise ToolError("no such file: %s" % path)
+        return ("dry-run: would %s a cell in %s — nothing written"
+                % (args.get("action", "edit"), path))
     if name == "delete_file":
         path = args.get("path", "")
         p = _resolve(ctx, path)
@@ -18071,15 +18239,17 @@ def run_tool(ctx, name, args):
             result = "error: %s: %s" % (type(e).__name__, e)
         finally:
             ctx.auto_yes = saved_auto_yes
-        if (name in ("write_file", "edit_file", "apply_patch")
+        if (name in ("write_file", "edit_file", "notebook_edit",
+                     "apply_patch")
                 or (name == "lsp"
                     and (args or {}).get("action") == "rename")) \
                 and not result.startswith("error"):
             if name in ("write_file", "edit_file"):
                 result += _scan_on_write(ctx, (args or {}).get("path", ""))
             result += _run_hook(ctx, "after_write")
-        if name in ("write_file", "edit_file", "delete_file",
-                    "move_file") and not result.startswith("error"):
+        if name in ("write_file", "edit_file", "notebook_edit",
+                    "delete_file", "move_file") \
+                and not result.startswith("error"):
             # Intent drift alarm (issue #346): a warning appended to
             # the result and printed to the user, never a block. A
             # checker failure must not break a call that succeeded.
@@ -22506,8 +22676,8 @@ def _provider_label(provider):
 def _describe_call(name, args):
     if name == "run_shell":
         return "$ %s" % args.get("command", "")
-    if name in ("read_file", "write_file", "edit_file", "view_image",
-                "read_pdf"):
+    if name in ("read_file", "write_file", "edit_file",
+                "notebook_edit", "view_image", "read_pdf"):
         return "%s %s" % (name, args.get("path", ""))
     if name == "grep":
         return "grep %r" % args.get("pattern", "")
@@ -22761,8 +22931,8 @@ _COMPACT_SYSTEM = (
 _STATE_BLOCK_OPEN = "[state block — preserved across compaction]"
 _STATE_BLOCK_CLOSE = "[/state block]"
 _STATE_READ_TOOLS = ("read_file", "read_many_files", "view_image")
-_STATE_WRITE_TOOLS = ("write_file", "edit_file", "delete_file",
-                      "move_file", "scaffold_project")
+_STATE_WRITE_TOOLS = ("write_file", "edit_file", "notebook_edit",
+                      "delete_file", "move_file", "scaffold_project")
 _STATE_DECISION_RX = re.compile(
     r"\b(decided|decision|chose|chosen|going with|will use|"
     r"switched to|settled on)\b", re.IGNORECASE)
@@ -29511,7 +29681,7 @@ _IMPORT_CLAUDE_TOOL_MAP = {
     "MultiEdit": "edit_file", "Bash": "run_shell", "Grep": "grep",
     "Glob": "list_files", "LS": "list_files", "WebFetch": "read_url",
     "WebSearch": "web_search", "TodoWrite": "todo_write",
-    "NotebookRead": "read_file", "NotebookEdit": "edit_file",
+    "NotebookRead": "read_file", "NotebookEdit": "notebook_edit",
     "Task": "spawn_agent",
 }
 _IMPORT_OPENCODE_TOOL_MAP = {
