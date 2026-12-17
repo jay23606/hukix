@@ -923,9 +923,11 @@ TOOL_SPECS = [
     },
     {
         "name": "lsp",
-        "description": ("Ask a Python language server (pyright or jedi-language-server, "
+        "description": ("Ask a language server (pyright or jedi-language-server for "
+                        "Python; typescript-language-server for JavaScript/TypeScript, "
                         "started lazily on first use and shut down with the session) "
-                        "about a Python file: action 'definition', 'references' "
+                        "about a source file (.py, .js/.jsx/.mjs/.cjs, "
+                        ".ts/.tsx/.mts/.cts): action 'definition', 'references' "
                         "or 'hover' (type/docstring text) for the symbol at "
                         "path/line/character (1-based), 'diagnostics' for the "
                         "errors and warnings the server reports for path, or "
@@ -935,8 +937,10 @@ TOOL_SPECS = [
                         "file:line:column locations with the source line, hover "
                         "text, or severity/message diagnostics, capped at 100. "
                         "Needs a server installed (pip install pyright or "
-                        "pip install jedi-language-server; override the command "
-                        "with HUKIX_LSP_PYTHON) — without one it returns a clear "
+                        "pip install jedi-language-server for Python, npm install -g "
+                        "typescript-language-server typescript for JS/TS; override "
+                        "the command with HUKIX_LSP_PYTHON / "
+                        "HUKIX_LSP_TYPESCRIPT) — without one it returns a clear "
                         "error naming what to install instead of guessing. Prefer "
                         "this over grep for cross-file definitions and references."),
         "properties": {
@@ -944,7 +948,7 @@ TOOL_SPECS = [
                        "enum": ["definition", "references", "diagnostics",
                                 "hover", "rename"],
                        "description": "What to ask the language server"},
-            "path": {"type": "string", "description": "Python file relative to the project root"},
+            "path": {"type": "string", "description": "Python or JS/TS source file relative to the project root"},
             "line": {"type": "integer", "description": "1-based line of the symbol (definition/references/hover/rename)"},
             "character": {"type": "integer", "description": "1-based column of the symbol (definition/references/hover/rename)"},
             "new_name": {"type": "string", "description": "New identifier for the symbol (rename only)"},
@@ -10129,19 +10133,24 @@ def tool_search_code(ctx, pattern, glob=None, path="."):
 
 
 # --------------------------------------------------------------------------
-# LSP tool (issues #20, #276): definitions, references, diagnostics,
-# hover and rename from a Python language server (pyright or jedi-language-server) over stdio.
+# LSP tool (issues #20, #276, #668): definitions, references,
+# diagnostics, hover and rename from a language server over stdio —
+# pyright or jedi-language-server for Python, typescript-language-server
+# for JavaScript/TypeScript (the scaffold stacks), selected by file
+# extension. One client per (project root, language family).
 #
 # The server is a fallible external dependency, like an MCP server: it
-# is started lazily on the first lsp call for a project (cached on the
-# context, keyed by project root), every wait is bounded so a hung
+# is started lazily on the first lsp call for a project/language
+# (cached on the context, keyed by project root + language family),
+# every wait is bounded so a hung
 # server never hangs the agent loop, and every failure — no server
 # installed, a crash, a timeout, a server error — comes back as a tool
 # error naming the problem. close_lsp_clients shuts the servers down
 # with the session (finish_background_tasks calls it; an atexit hook
 # registered at start is the backstop). The command can be overridden
-# with HUKIX_LSP_PYTHON (a command line, e.g. "pyright-langserver
-# --stdio"); otherwise pyright-langserver, then jedi-language-server,
+# with HUKIX_LSP_PYTHON / HUKIX_LSP_TYPESCRIPT (a command line, e.g.
+# "pyright-langserver --stdio"); otherwise pyright-langserver, then
+# jedi-language-server (Python) or typescript-language-server (JS/TS),
 # is looked up on PATH.
 # --------------------------------------------------------------------------
 
@@ -10152,6 +10161,46 @@ LSP_HOVER_MAX_CHARS = 4000   # hover text cap, like other tool output
 LSP_INSTALL_HINT = ("install one with 'pip install pyright' or "
                     "'pip install jedi-language-server', or point "
                     "HUKIX_LSP_PYTHON at a language-server command")
+LSP_TYPESCRIPT_INSTALL_HINT = (
+    "install one with 'npm install -g typescript-language-server "
+    "typescript', or point HUKIX_LSP_TYPESCRIPT at a "
+    "language-server command")
+# File suffix -> (language family, LSP languageId). The family picks
+# the server; the languageId is what didOpen reports (issue #668).
+LSP_LANGUAGES = {
+    ".py": ("python", "python"),
+    ".js": ("typescript", "javascript"),
+    ".mjs": ("typescript", "javascript"),
+    ".cjs": ("typescript", "javascript"),
+    ".jsx": ("typescript", "javascriptreact"),
+    ".ts": ("typescript", "typescript"),
+    ".mts": ("typescript", "typescript"),
+    ".cts": ("typescript", "typescript"),
+    ".tsx": ("typescript", "typescriptreact"),
+}
+# Reserved words a JS/TS rename target may not be (rename validation;
+# Python uses keyword.iskeyword instead).
+_LSP_JS_RESERVED = frozenset(
+    "break case catch class const continue debugger default delete do "
+    "else export extends false finally for function if import in "
+    "instanceof new null return super switch this throw true try "
+    "typeof var void while with yield let static enum await "
+    "implements package protected interface private public abstract "
+    "boolean byte char double final float goto int long native short "
+    "synchronized transient volatile".split())
+
+
+def _lsp_language_for_path(path):
+    """Language family ('python' / 'typescript') for `path`, or None
+    when the lsp tool does not support its extension."""
+    entry = LSP_LANGUAGES.get(Path(path).suffix.lower())
+    return entry[0] if entry else None
+
+
+def _lsp_language_id(path):
+    """LSP languageId for `path`'s extension ('python' fallback)."""
+    entry = LSP_LANGUAGES.get(Path(path).suffix.lower())
+    return entry[1] if entry else "python"
 
 
 
@@ -10417,9 +10466,31 @@ def tool_semantic_search(ctx, query, limit=8, embed_fn=None):
 
 
 
-def _lsp_server_command():
-    """Argv for the Python language server, or ToolError naming what
-    to install when none is available."""
+def _lsp_server_command(language="python"):
+    """Argv for the `language` family's language server, or ToolError
+    naming what to install when none is available."""
+    if language == "typescript":
+        override = os.environ.get("HUKIX_LSP_TYPESCRIPT", "").strip()
+        if override:
+            try:
+                argv = shlex.split(override)
+            except ValueError as e:
+                raise ToolError("HUKIX_LSP_TYPESCRIPT is not a valid "
+                                "command line (%s): %r" % (e, override))
+            if not argv or shutil.which(argv[0]) is None:
+                raise ToolError(
+                    "no TypeScript/JavaScript language server: "
+                    "HUKIX_LSP_TYPESCRIPT=%r but %r was not found — %s"
+                    % (override, argv[0] if argv else "",
+                       LSP_TYPESCRIPT_INSTALL_HINT))
+            return argv
+        server = shutil.which("typescript-language-server")
+        if server:
+            return [server, "--stdio"]
+        raise ToolError(
+            "no TypeScript/JavaScript language server found on PATH "
+            "(looked for typescript-language-server) — %s"
+            % LSP_TYPESCRIPT_INSTALL_HINT)
     override = os.environ.get("HUKIX_LSP_PYTHON", "").strip()
     if override:
         try:
@@ -10469,9 +10540,11 @@ class LspClient:
     fresh server instead of reusing a broken one.
     """
 
-    def __init__(self, root, command, env, no_network=False):
+    def __init__(self, root, command, env, no_network=False,
+                 language="python"):
         self.root = Path(root)
         self.command = list(command)
+        self.language = language
         self.dead = False
         self._closed = False
         self._next_id = 0
@@ -10506,8 +10579,14 @@ class LspClient:
             self.proc = subprocess.Popen(argv, **kwargs)
         except OSError as e:
             self._stderr.close()
-            raise ToolError("could not start Python language server "
-                            "%r: %s — %s" % (argv[0], e, LSP_INSTALL_HINT))
+            hint = (LSP_TYPESCRIPT_INSTALL_HINT
+                    if self.language == "typescript"
+                    else LSP_INSTALL_HINT)
+            raise ToolError("could not start %s language server "
+                            "%r: %s — %s"
+                            % ("TypeScript/JavaScript"
+                               if self.language == "typescript"
+                               else "Python", argv[0], e, hint))
         self._reader = threading.Thread(target=self._read_loop,
                                         daemon=True)
         self._reader.start()
@@ -10543,7 +10622,7 @@ class LspClient:
                 self.proc.stdin.flush()
             except (BrokenPipeError, ValueError, OSError):
                 self.dead = True
-                raise ToolError("Python language server (%s) closed "
+                raise ToolError("language server (%s) closed "
                                 "the connection" % self.command[0])
 
     def _notify(self, method, params):
@@ -10572,15 +10651,15 @@ class LspClient:
             # the next question either; eviction starts a fresh one.
             self.dead = True
             raise ToolError(
-                "Python language server (%s) timed out after %ds "
+                "language server (%s) timed out after %ds "
                 "waiting for %s" % (self.command[0], limit,
                                     label or method))
         if msg is None:  # EOF: the reader woke every waiter
-            raise ToolError("Python language server (%s) closed the "
+            raise ToolError("language server (%s) closed the "
                             "connection" % self.command[0])
         if "error" in msg:
             err = msg.get("error") or {}
-            raise ToolError("Python language server error on %s: %s"
+            raise ToolError("language server error on %s: %s"
                             % (label or method,
                                err.get("message") or err))
         return msg.get("result")
@@ -10676,7 +10755,7 @@ class LspClient:
             version = 1
         self._open_docs[uri] = (text, version)
         self._notify("textDocument/didOpen", {"textDocument": {
-            "uri": uri, "languageId": "python",
+            "uri": uri, "languageId": _lsp_language_id(path),
             "version": version, "text": text}})
         return uri, True
 
@@ -10753,25 +10832,30 @@ class LspClient:
             pass
 
 
-def _get_lsp_client(ctx):
-    """The project's language server, started on first use. Cached on
-    the context keyed by project root; a dead client is replaced."""
+def _get_lsp_client(ctx, language="python"):
+    """The project's `language` server, started on first use. Cached
+    on the context keyed by (project root, language family), so a
+    Python and a TypeScript server can run side by side; a dead
+    client is replaced."""
     clients = getattr(ctx, "lsp_clients", None)
     if clients is None:
         clients = ctx.lsp_clients = {}
         ctx._lsp_lock = threading.Lock()
+    key = (str(ctx.root), language)
     with ctx._lsp_lock:
-        client = clients.get(str(ctx.root))
+        client = clients.get(key)
         if client is not None and (client.dead
                                    or client.proc.poll() is not None):
-            clients.pop(str(ctx.root), None)
+            clients.pop(key, None)
             client.close()
             client = None
         if client is None:
-            client = LspClient(ctx.root, _lsp_server_command(),
+            client = LspClient(ctx.root,
+                               _lsp_server_command(language),
                                _child_env(ctx),
-                               no_network=_ctx_no_network(ctx))
-            clients[str(ctx.root)] = client
+                               no_network=_ctx_no_network(ctx),
+                               language=language)
+            clients[key] = client
             # Backstop for exit paths that never reach
             # finish_background_tasks; close() is idempotent.
             import atexit
@@ -11076,24 +11160,36 @@ def tool_lsp(ctx, action, path, line=None, character=None,
         raise ToolError("lsp action must be 'definition', 'references', "
                         "'diagnostics', 'hover' or 'rename', not %r"
                         % (action,))
-    if action == "rename" and (not isinstance(new_name, str)
-                               or not new_name.isidentifier()
-                               or keyword.iskeyword(new_name)):
-        raise ToolError("lsp rename needs new_name to be a valid "
-                        "Python identifier, not %r" % (new_name,))
     target = _resolve(ctx, path)
     if not target.is_file():
         raise ToolError("no such file: %s" % path)
-    if target.suffix != ".py":
-        raise ToolError("lsp only supports Python files for now: %s"
-                        % path)
+    language = _lsp_language_for_path(target)
+    if language is None:
+        raise ToolError(
+            "lsp only supports Python (.py) and JavaScript/TypeScript "
+            "(.js/.jsx/.mjs/.cjs/.ts/.tsx/.mts/.cts) files: %s" % path)
+    if action == "rename":
+        if language == "python":
+            valid = (isinstance(new_name, str)
+                     and new_name.isidentifier()
+                     and not keyword.iskeyword(new_name))
+            kind = "Python"
+        else:
+            valid = (isinstance(new_name, str)
+                     and re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*",
+                                      new_name) is not None
+                     and new_name not in _LSP_JS_RESERVED)
+            kind = "JavaScript/TypeScript"
+        if not valid:
+            raise ToolError("lsp rename needs new_name to be a valid "
+                            "%s identifier, not %r" % (kind, new_name))
     if action != "diagnostics":
         for name, value in (("line", line), ("character", character)):
             if isinstance(value, bool) or not isinstance(value, int) \
                     or value < 1:
                 raise ToolError("lsp %s needs a 1-based integer %s"
                                 % (action, name))
-    client = _get_lsp_client(ctx)
+    client = _get_lsp_client(ctx, language)
     try:
         if action == "diagnostics":
             return _format_lsp_diagnostics(
@@ -11121,9 +11217,10 @@ def tool_lsp(ctx, action, path, line=None, character=None,
             # Never reuse a crashed/timed-out server: evict it so the
             # next call starts fresh. A plain server error (bad
             # position, ...) keeps the healthy client.
+            key = (str(ctx.root), language)
             with ctx._lsp_lock:
-                if ctx.lsp_clients.get(str(ctx.root)) is client:
-                    ctx.lsp_clients.pop(str(ctx.root), None)
+                if ctx.lsp_clients.get(key) is client:
+                    ctx.lsp_clients.pop(key, None)
             client.close()
         raise
 

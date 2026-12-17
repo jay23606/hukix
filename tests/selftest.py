@@ -23945,7 +23945,7 @@ class TestLspTool(unittest.TestCase):
                                       "character": 7})
         # One server for the project, reused across calls.
         self.assertEqual(self._marker_events(), ["started"])
-        client = self.ctx.lsp_clients[str(self.ctx.root)]
+        client = self.ctx.lsp_clients[(str(self.ctx.root), "python")]
         la.finish_background_tasks(self.ctx)
         self.assertEqual(self.ctx.lsp_clients, {})
         self.assertIsNotNone(client.proc.poll())
@@ -24052,6 +24052,121 @@ class TestLspTool(unittest.TestCase):
             "action": "hover", "path": "main.py",
             "line": 3, "character": 7})
         self.assertIn("Fake hover for `greet`", hover)
+
+    # -- TypeScript/JavaScript route (issue #668) -------------------
+    def _ts_fixture(self):
+        (self.root / "util.ts").write_text(
+            "export function greet(name: string): string {\n"
+            '  return "hello " + name;\n}\n', encoding="utf-8")
+        (self.root / "app.ts").write_text(
+            'import { greet } from "./util";\n'
+            'console.log(greet("a"));\n'
+            'console.log(greet("b"));\n', encoding="utf-8")
+        fake = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "fake_lsp_server.py")
+        env = patch.dict(os.environ, {
+            "HUKIX_LSP_TYPESCRIPT": "%s %s" % (
+                shlex.quote(sys.executable), shlex.quote(fake))})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_typescript_definition_and_references(self):
+        self._ts_fixture()
+        result = la.run_tool(self.ctx, "lsp", {
+            "action": "definition", "path": "app.ts",
+            "line": 2, "character": 14})
+        self.assertIn("util.ts:1:17", result)
+        self.assertIn("export function greet", result)
+        refs = la.run_tool(self.ctx, "lsp", {
+            "action": "references", "path": "app.ts",
+            "line": 2, "character": 14})
+        self.assertIn("app.ts:2:13", refs)
+        self.assertIn("app.ts:3:13", refs)
+        # didOpen reported the TypeScript languageId, not "python".
+        langs = Path(str(self.marker) + ".langs").read_text(
+            encoding="utf-8").splitlines()
+        self.assertIn("typescript", langs)
+        self.assertNotIn("python", langs)
+
+    def test_typescript_rename_and_validation(self):
+        self._ts_fixture()
+        result = la.run_tool(self.ctx, "lsp", {
+            "action": "rename", "path": "app.ts", "line": 2,
+            "character": 14, "new_name": "salute"})
+        self.assertIn("renamed to salute:", result)
+        self.assertIn("export function salute",
+                      (self.root / "util.ts").read_text(
+                          encoding="utf-8"))
+        self.assertNotIn("greet", (self.root / "app.ts").read_text(
+            encoding="utf-8"))
+        for bad in ("not a name", "class", "9lives"):
+            result = la.run_tool(self.ctx, "lsp", {
+                "action": "rename", "path": "app.ts", "line": 2,
+                "character": 14, "new_name": bad})
+            self.assertTrue(result.startswith("error:"), (bad, result))
+            self.assertIn("JavaScript/TypeScript identifier", result)
+
+    def test_python_and_typescript_clients_side_by_side(self):
+        self._ts_fixture()
+        la.run_tool(self.ctx, "lsp", {"action": "definition",
+                                      "path": "main.py", "line": 3,
+                                      "character": 7})
+        la.run_tool(self.ctx, "lsp", {"action": "definition",
+                                      "path": "app.ts", "line": 2,
+                                      "character": 14})
+        self.assertEqual(
+            set(self.ctx.lsp_clients),
+            {(str(self.ctx.root), "python"),
+             (str(self.ctx.root), "typescript")})
+        self.assertEqual(self._marker_events(),
+                         ["started", "started"])
+        la.finish_background_tasks(self.ctx)
+        self.assertEqual(self.ctx.lsp_clients, {})
+
+    def test_typescript_discovery_and_missing_server(self):
+        with patch.dict(os.environ):
+            os.environ.pop("HUKIX_LSP_TYPESCRIPT", None)
+            found = {"typescript-language-server":
+                     "/bin/typescript-language-server"}
+            with patch.object(la.shutil, "which",
+                              side_effect=lambda name: found.get(name)):
+                self.assertEqual(
+                    la._lsp_server_command("typescript"),
+                    ["/bin/typescript-language-server", "--stdio"])
+            with patch.object(la.shutil, "which",
+                              side_effect=lambda name: None):
+                with self.assertRaises(la.ToolError) as caught:
+                    la._lsp_server_command("typescript")
+        self.assertIn("npm install -g typescript-language-server",
+                      str(caught.exception))
+        self.assertIn("HUKIX_LSP_TYPESCRIPT", str(caught.exception))
+
+    def test_typescript_missing_override_names_what_to_install(self):
+        self._ts_fixture()
+        with patch.dict(os.environ, {
+                "HUKIX_LSP_TYPESCRIPT": "definitely-not-a-server-xyz"}):
+            result = la.run_tool(self.ctx, "lsp", {
+                "action": "diagnostics", "path": "app.ts"})
+        self.assertTrue(result.startswith("error:"), result)
+        self.assertIn("npm install -g typescript-language-server",
+                      result)
+        self.assertEqual(self.ctx.lsp_clients, {})
+
+    def test_lsp_language_routing_by_extension(self):
+        for path, family in (("a.py", "python"), ("a.js", "typescript"),
+                             ("a.jsx", "typescript"),
+                             ("a.mjs", "typescript"),
+                             ("a.cjs", "typescript"),
+                             ("a.ts", "typescript"),
+                             ("a.tsx", "typescript"),
+                             ("a.mts", "typescript"),
+                             ("a.cts", "typescript")):
+            self.assertEqual(la._lsp_language_for_path(path), family)
+        self.assertIsNone(la._lsp_language_for_path("notes.txt"))
+        self.assertEqual(la._lsp_language_id("a.tsx"),
+                         "typescriptreact")
+        self.assertEqual(la._lsp_language_id("a.jsx"),
+                         "javascriptreact")
 
     def test_lsp_is_read_only_and_works_in_plan_mode(self):
         self.assertIn("lsp", la.READ_ONLY_TOOLS)
