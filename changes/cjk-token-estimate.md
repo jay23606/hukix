@@ -1,0 +1,1 @@
+- The offline token estimator now charges CJK ideographs, kana and hangul at ~1 token per character (Thai/Lao/Khmer/Myanmar at ~1 per 2) instead of treating a spaceless sentence as one whitespace-delimited word at 1 token per 4 letters, so the context guard no longer undercounts CJK-heavy transcripts ~4x (fixes #642). Adds 2 selftests.
