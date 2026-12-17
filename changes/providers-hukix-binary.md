@@ -1,0 +1,1 @@
+- Azure OpenAI and AWS Bedrock examples in `docs/providers.md` now invoke the `hukix` binary instead of the old `nexvora` name (fixes #654). Docs-only change; no selftests added.
