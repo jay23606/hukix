@@ -3277,6 +3277,111 @@ class TestTrustScore(unittest.TestCase):
         self.assertIn("src/weak.py -", out.getvalue())
 
 
+
+class TestNotebookEdit(unittest.TestCase):
+    # Issue #672: cell-aware notebook editing (replace/insert/delete
+    # by 1-based index or cell id), preserving everything else.
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.root = Path(self.tmp)
+        self.ctx = la.Context(self.tmp, auto_yes=True,
+                              print_fn=lambda *a: None)
+        self.notebook = {
+            "cells": [
+                {"cell_type": "markdown", "id": "intro1",
+                 "metadata": {"tags": ["keep"]},
+                 "source": ["# Title\n"]},
+                {"cell_type": "code", "id": "code01",
+                 "execution_count": 3, "metadata": {},
+                 "source": ["x = 1\n"],
+                 "outputs": [{"output_type": "stream",
+                              "name": "stdout", "text": ["1\n"]}]},
+                {"cell_type": "code", "id": "code02",
+                 "execution_count": None, "metadata": {},
+                 "source": ["print(x)"], "outputs": []},
+            ],
+            "metadata": {"kernelspec": {"name": "python3"}},
+            "nbformat": 4, "nbformat_minor": 5,
+        }
+        (self.root / "nb.ipynb").write_text(
+            json.dumps(self.notebook), encoding="utf-8")
+        la.run_tool(self.ctx, "read_file", {"path": "nb.ipynb"})
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _cells(self):
+        data = json.loads((self.root / "nb.ipynb").read_text(
+            encoding="utf-8"))
+        return data, data["cells"]
+
+    def test_replace_by_index_clears_outputs_keeps_rest(self):
+        out = la.run_tool(self.ctx, "notebook_edit", {
+            "path": "nb.ipynb", "action": "replace", "cell_index": 2,
+            "source": "x = 2\nprint(x)\n"})
+        self.assertIn("replaced cell 2 (code)", out)
+        data, cells = self._cells()
+        self.assertEqual(cells[1]["source"], ["x = 2\n", "print(x)\n"])
+        self.assertEqual(cells[1]["outputs"], [])
+        self.assertIsNone(cells[1]["execution_count"])
+        self.assertEqual(cells[1]["id"], "code01")
+        # Untouched cells and notebook metadata round-trip exactly.
+        self.assertEqual(cells[0], self.notebook["cells"][0])
+        self.assertEqual(cells[2], self.notebook["cells"][2])
+        self.assertEqual(data["metadata"], self.notebook["metadata"])
+        self.assertEqual((data["nbformat"], data["nbformat_minor"]),
+                         (4, 5))
+
+    def test_insert_and_delete_by_id(self):
+        out = la.run_tool(self.ctx, "notebook_edit", {
+            "path": "nb.ipynb", "action": "insert", "cell_id": "code02",
+            "cell_type": "markdown", "source": "## Notes\n"})
+        self.assertIn("inserted markdown cell at position 3", out)
+        _data, cells = self._cells()
+        self.assertEqual(len(cells), 4)
+        self.assertEqual(cells[2]["cell_type"], "markdown")
+        self.assertNotIn("outputs", cells[2])
+        # nbformat 4.5: the new cell carries a fresh, unique id.
+        self.assertTrue(cells[2]["id"])
+        self.assertNotIn(cells[2]["id"],
+                         {"intro1", "code01", "code02"})
+        out = la.run_tool(self.ctx, "notebook_edit", {
+            "path": "nb.ipynb", "action": "delete",
+            "cell_id": "intro1"})
+        self.assertIn("deleted cell 1 (markdown)", out)
+        _data, cells = self._cells()
+        self.assertEqual([c["id"] for c in cells][0], "code01")
+        self.assertEqual(len(cells), 3)
+
+    def test_append_and_errors(self):
+        out = la.run_tool(self.ctx, "notebook_edit", {
+            "path": "nb.ipynb", "action": "insert",
+            "source": "print('end')"})
+        self.assertIn("inserted code cell at position 4", out)
+        for args, needle in (
+                ({"action": "replace", "cell_index": 99,
+                  "source": "y"}, "no cell 99"),
+                ({"action": "delete", "cell_id": "nope"},
+                 "no cell with id"),
+                ({"action": "frobnicate"}, "action must be"),
+                ({"action": "replace", "cell_index": 1},
+                 "needs the new cell source")):
+            out = la.run_tool(self.ctx, "notebook_edit",
+                              dict(args, path="nb.ipynb"))
+            self.assertIn("error:", out)
+            self.assertIn(needle, out)
+        (self.root / "bad.ipynb").write_text("{not json",
+                                             encoding="utf-8")
+        la.run_tool(self.ctx, "read_file", {"path": "bad.ipynb"})
+        out = la.run_tool(self.ctx, "notebook_edit", {
+            "path": "bad.ipynb", "action": "delete", "cell_index": 1})
+        self.assertIn("not a parseable Jupyter notebook", out)
+        # Plan mode blocks it like every other write tool.
+        self.ctx.plan_mode = True
+        out = la.run_tool(self.ctx, "notebook_edit", {
+            "path": "nb.ipynb", "action": "delete", "cell_index": 1})
+        self.assertIn("plan mode", out)
+
 class TestReadManyFiles(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
