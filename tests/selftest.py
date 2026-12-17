@@ -7036,6 +7036,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("document-to-markdown", skills)
         self.assertIn("image-optimize", skills)
         self.assertIn("mobile-first", skills)
+        self.assertIn("database-migrations", skills)
         self.assertIn("docker-patterns", skills)
         self.assertIn("motion-graphics", skills)
         self.assertIn("cache-plan", skills)
@@ -7063,6 +7064,7 @@ class TestSkills(unittest.TestCase):
                      "document-to-markdown",
                      "postgres-patterns", "git-workflow",
                      "mobile-first",
+                     "database-migrations",
                      "speed-audit", "image-optimize",
                      "form-safety", "upload-safety",
                      "graphic-design",
@@ -7362,6 +7364,20 @@ class TestSkills(unittest.TestCase):
                        'When NOT to use'):
             self.assertIn(needle, image_optimize_body, needle)
         self.assertLessEqual(len(image_optimize_body), 16000)
+        # database-migrations (fixes #517): adapted from ECC,
+        # rewritten for Hukix — expand-migrate-contract, reversible
+        # down, batched backfill, never edit a shipped migration,
+        # rollback tested up/down/up.
+        dm_body = skills["database-migrations"]["body"]
+        for needle in ("ECC", "expand-migrate-contract",
+                       "zero", "reversible", "backfill", "batches",
+                       "Never edit a shipped migration",
+                       "Test the rollback", "Worked example",
+                       "Proof check", "When NOT to use",
+                       "loophalt_scan"):
+            self.assertIn(needle, dm_body, needle)
+        self.assertLessEqual(len(dm_body), 16000)
+
         # motion-graphics (fixes #507): detailed design skill —
         mg_body = skills["motion-graphics"]["body"]
         for needle in ("storyboard", "safe area", "16:9", "9:16",
@@ -7539,6 +7555,11 @@ class TestSkills(unittest.TestCase):
 
         out = la.run_tool(ctx, "use_skill", {"name": "image-optimize"})
         self.assertIn("srcset", out)
+        self.assertIn("When NOT to use", out)
+
+        out = la.run_tool(ctx, "use_skill",
+                          {"name": "database-migrations"})
+        self.assertIn("expand-migrate-contract", out)
         self.assertIn("When NOT to use", out)
 
         out = la.run_tool(ctx, "use_skill", {"name": "docker-patterns"})
