@@ -543,6 +543,56 @@ class ToolTest(unittest.TestCase):
         self.assertIn("ISO-8859-1", out)
         self.assertEqual((self.root / "latin.txt").read_bytes(), b"caf\xe9\n")
 
+    def test_edit_file_writes_atomically_preserving_mode_and_latin1(self):
+        # Issue #635: edit_file must go through the atomic writer like
+        # write_file, keeping the file mode and latin-1 bytes intact.
+        target = self.root / "latin.txt"
+        target.write_bytes(b"caf\xe9 au lait\nsecond line\n")
+        os.chmod(target, 0o640)
+        la.run_tool(self.ctx, "read_file", {"path": "latin.txt"})
+        with patch.object(la, "_atomic_write_bytes",
+                          wraps=la._atomic_write_bytes) as spy:
+            out = la.run_tool(self.ctx, "edit_file",
+                              {"path": "latin.txt",
+                               "old_text": "second line",
+                               "new_text": "SECOND LINE"})
+        self.assertIn("edited latin.txt", out)
+        self.assertEqual(spy.call_count, 1)
+        self.assertEqual(target.read_bytes(),
+                         b"caf\xe9 au lait\nSECOND LINE\n")
+        self.assertEqual(os.stat(target).st_mode & 0o777, 0o640)
+        self.assertEqual(list(self.root.glob(".latin.txt.*.tmp")), [])
+
+    def test_interrupted_edit_keeps_original_file(self):
+        # Issue #635: a crash mid-edit must not truncate the file.
+        target = self.root / "keep.txt"
+        target.write_text("original line\n", encoding="utf-8")
+        la.run_tool(self.ctx, "read_file", {"path": "keep.txt"})
+        with patch("hukix.os.fsync", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                la.tool_edit_file(self.ctx, "keep.txt",
+                                  "original line", "new line")
+        self.assertEqual(target.read_text(encoding="utf-8"),
+                         "original line\n")
+        self.assertEqual(list(self.root.glob(".keep.txt.*.tmp")), [])
+
+    def test_undo_restore_writes_atomically(self):
+        # Issue #635: checkpoint restore (undo) uses the atomic writer
+        # too, for both the bytes and text checkpoint shapes.
+        target = self.root / "undo.txt"
+        target.write_bytes(b"caf\xe9\n")
+        la.run_tool(self.ctx, "read_file", {"path": "undo.txt"})
+        la.run_tool(self.ctx, "edit_file",
+                    {"path": "undo.txt", "old_text": "caf",
+                     "new_text": "CAF"})
+        self.assertEqual(target.read_bytes(), b"CAF\xe9\n")
+        with patch.object(la, "_atomic_write_bytes",
+                          wraps=la._atomic_write_bytes) as spy:
+            msg = self.ctx.undo_last()
+        self.assertIn("restored", msg)
+        self.assertGreaterEqual(spy.call_count, 1)
+        self.assertEqual(target.read_bytes(), b"caf\xe9\n")
+
     def test_read_file_bounds_long_lines_and_truncates_output(self):
         (self.root / "long.txt").write_text("x" * 100000, encoding="utf-8")
         with patch.object(la, "MAX_READ_FILE_BYTES", 8, create=True), \
