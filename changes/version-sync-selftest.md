@@ -1,0 +1,1 @@
+- Selftest now asserts the `pyproject.toml` version matches `hukix.VERSION`, so a release can no longer ship mismatched pip metadata vs `--version` (fixes #658).
