@@ -233,6 +233,13 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   (`scrollWidth` equals the viewport width), body type readable
   without zooming, and the nav plus primary CTA walked end to end
   on the small viewport before widening step by step.
+- `database-migrations` — change a live schema without downtime:
+  expand-migrate-contract in separate deploys, a reversible `down`
+  written before the `up`, backfills in bounded idempotent batches,
+  never editing a shipped migration, and the rollback tested
+  up/down/up on a scratch database. Adapted for Hukix from the ECC
+  `database-migrations` skill (affaan-m/ECC), rewritten from
+  scratch.
 - `docker-patterns` — containerise an app Hukix built: multi-stage
   builds, pinned base images, a non-root user proved with
   `docker exec id`, `.dockerignore`, healthchecks that check the
