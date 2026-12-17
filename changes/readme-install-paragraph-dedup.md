@@ -1,0 +1,1 @@
+- README install section: removed a duplicated, spliced paragraph (fixes #652). The CLI-reference sentence and the install-troubleshooting sentence each appeared twice, split mid-thought; both now appear once, cleanly.
