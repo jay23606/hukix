@@ -22634,7 +22634,12 @@ def _parse_fallback_models(entries, provider):
     """Parse fallback_models config entries into (provider_name, model) pairs.
 
     Each entry is "provider:model" or a bare model name (same provider as
-    the current one). Unparseable entries are dropped.
+    the current one). Only a prefix that is a known provider name makes
+    an entry "provider:model" (issue #630): a bare model id containing
+    a colon — an OpenRouter ":free" variant or a Bedrock id ending
+    ":0" — stays a bare model on the current provider instead of being
+    split into a bogus provider and silently dropped. Unparseable
+    entries are dropped.
     """
     current = getattr(provider, "name", None) or ""
     chain = []
@@ -22642,8 +22647,8 @@ def _parse_fallback_models(entries, provider):
         entry = (entry or "").strip()
         if not entry:
             continue
-        if ":" in entry:
-            name, _, model = entry.partition(":")
+        name, sep, model = entry.partition(":")
+        if sep and name.strip().lower() in CONFIG_PROVIDERS and model.strip():
             name, model = name.strip().lower(), model.strip()
         else:
             name, model = current, entry
@@ -29176,7 +29181,13 @@ def validate_config_data(data, path=".hukix.json"):
             for item in value:
                 if ":" in item:
                     name = item.split(":", 1)[0].strip().lower()
-                    if name not in CONFIG_PROVIDERS:
+                    # A bare model id may itself contain a colon
+                    # (issue #630): "nvidia/...:free" or a Bedrock
+                    # "...-v1:0". Those prefixes carry a "/" or "."
+                    # and are not provider-shaped; a plain unknown
+                    # word before the colon is a provider typo.
+                    if (name not in CONFIG_PROVIDERS
+                            and "/" not in name and "." not in name):
                         error("fallback_models",
                               "entries like \"provider:model\" with a known "
                               "provider, or a bare model name", item)
