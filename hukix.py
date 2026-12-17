@@ -13803,7 +13803,10 @@ def _shell_has_chaining(command, is_windows=False):
     `;`, `&&`, `||`, `|`, newlines, backticks and `$(...)` outside quotes
     are chaining. Inside single quotes everything is literal; inside
     double quotes `;`/`&`/`|` are literal but backticks and `$(...)`
-    still run, so those still count.
+    still run, so those still count. Unquoted `<`/`>` count too:
+    redirection writes or reads files the allowlisted first word never
+    named (`echo pwned > out.txt`, `cat < /etc/passwd`), and process
+    substitution runs a second command outright (`echo <(id)`).
     """
     in_single = in_double = False
     text = command.strip()
@@ -13821,7 +13824,7 @@ def _shell_has_chaining(command, is_windows=False):
             in_single = not in_single
         elif ch == '"' and not in_single:
             in_double = not in_double
-        elif ch in ";\n\r|" and not in_single and not in_double:
+        elif ch in ";\n\r|<>" and not in_single and not in_double:
             return True
         elif ch == "&" and not in_single and not in_double:
             # On Windows a lone `&` is PowerShell's call operator, not

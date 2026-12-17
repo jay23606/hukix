@@ -20596,6 +20596,22 @@ class TestWindowsSupport(unittest.TestCase):
         self.assertFalse(la._shell_has_chaining('echo "a;b"'))
         self.assertFalse(la._shell_has_chaining("pytest --version"))
 
+    def test_redirection_and_process_substitution_chain(self):
+        # An allowlisted first word must not pre-approve redirection or
+        # process substitution: those write/read files, or run a second
+        # command, that the allowlist never named.
+        for cmd in ("echo pwned > out.txt", "echo pwned >> out.txt",
+                    "echo <(id)", "cat < /etc/passwd", "diff <(a) <(b)"):
+            self.assertTrue(la._shell_has_chaining(cmd), cmd)
+            self.assertFalse(
+                la._shell_allowlisted(cmd, ["echo", "cat", "diff"]), cmd)
+        self.assertTrue(la._shell_has_chaining("echo hi > out.txt",
+                                               is_windows=True))
+        # Quoted or escaped angle brackets are literal arguments.
+        for cmd in ('echo "a>b"', "echo 'a>b'", "echo a\\>b", "echo hi"):
+            self.assertFalse(la._shell_has_chaining(cmd), cmd)
+        self.assertTrue(la._shell_allowlisted("echo hi", ["echo"]))
+
     def test_windows_allowlist(self):
         self.assertTrue(la._shell_allowlisted("npm --version", ["npm"],
                                               is_windows=True))
