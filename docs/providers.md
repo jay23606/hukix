@@ -786,7 +786,7 @@ by **deployment**, not model id, so `--model` (or
 ```bash
 export AZURE_OPENAI_API_KEY=...
 export AZURE_OPENAI_ENDPOINT=https://<resource>.openai.azure.com
-nexvora --provider azure --model my-gpt-deployment
+hukix --provider azure --model my-gpt-deployment
 ```
 
 Requests go to
