@@ -5807,6 +5807,27 @@ def _glob_to_regex(pat):
                     prefix, body = "^/", body[1:]
                 elif body.startswith("^"):
                     prefix, body = "^", body[1:]
+                # A reversed range like `[z-a]` is not a valid regex
+                # class (`re.error: bad character range`), so compiling
+                # it crashed list_files/code_diet and every tool reading
+                # a .gitignore containing one. fnmatch drops a reversed
+                # range from the class; do the same, so `[z-a0-9]` keeps
+                # matching digits and a class left empty matches nothing
+                # (or, negated, any single non-separator character).
+                kept = []
+                k = 0
+                while k < len(body):
+                    if (k + 2 < len(body) and body[k + 1] == "-"
+                            and ord(body[k]) > ord(body[k + 2])):
+                        k += 3
+                        continue
+                    kept.append(body[k])
+                    k += 1
+                body = "".join(kept)
+                if not body:
+                    out.append("[^/]" if prefix else "(?!)")
+                    i = j + 1
+                    continue
                 # Escape "]" and "[" so the class stays one valid regex set.
                 body = body.replace("[", r"\[").replace("]", r"\]")
                 out.append("[" + prefix + body + "]")
