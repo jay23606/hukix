@@ -3927,10 +3927,10 @@ def _blast_radius_preview(ctx, p, display_path):
     itself, ignored paths, skip dirs, binary/oversized files and
     anything outside the project root never count.
     """
-    try:
-        rel = p.relative_to(ctx.root)
-    except ValueError:
+    containing = _containing_workspace_root(ctx, p)
+    if containing is None:
         return ""
+    rel = p.relative_to(containing)
     stem = p.parent.name if p.name == "__init__.py" else p.stem
     if not stem or stem.startswith("."):
         return ""
@@ -3956,11 +3956,11 @@ def _blast_radius_preview(ctx, p, display_path):
                    r"['\"][^'\"]*(?:%s|%s)(?:\.[a-z]+)?['\"]"
                    % (re.escape(rel_noext), re.escape(stem))),
     ]
-    rules = _gitignore_rules(ctx.root)
+    rules = _gitignore_rules(containing)
     counts = {}
     scanned = 0
-    for dirpath, dirnames, filenames in os.walk(ctx.root):
-        rel_dir = Path(dirpath).relative_to(ctx.root)
+    for dirpath, dirnames, filenames in os.walk(containing):
+        rel_dir = Path(dirpath).relative_to(containing)
         keep = []
         for d in sorted(dirnames):
             if d in _SKIP_DIRS:
@@ -3979,7 +3979,7 @@ def _blast_radius_preview(ctx, p, display_path):
             frel = (rel_dir / fn).as_posix() if str(rel_dir) != "." else fn
             if frel == rel.as_posix() or _is_ignored(frel, False, rules):
                 continue
-            if not _within_root(ctx.root, f.resolve()):
+            if not _within_root(containing, f.resolve()):
                 continue
             scanned += 1
             try:
@@ -6407,7 +6407,7 @@ def tool_repo_map(ctx, path=".", max_chars=None):
         dirnames[:] = [d for d in sorted(dirnames) if d not in _SKIP_DIRS]
         for fn in sorted(filenames):
             p = Path(dirpath) / fn
-            files.append((p.relative_to(ctx.root).as_posix(), p))
+            files.append((_workspace_display_path(ctx, p), p))
     if not files:
         return "(no files)"
     ref_counts = {}
@@ -6642,7 +6642,9 @@ def tool_code_map(ctx, path=".", max_depth=None):
     rels = [ln for ln in listing.splitlines()
             if ln and not ln.startswith("... [listing capped")]
     # Display paths relative to the mapped directory, not the root.
-    base_rel = base.relative_to(ctx.root).as_posix()
+    # list_files prints workspace display paths (../sibling/... for an
+    # extra root, issue #627), so strip that same prefix.
+    base_rel = _workspace_display_path(ctx, base)
     if base_rel != ".":
         prefix = base_rel + "/"
         rels = [r[len(prefix):] if r.startswith(prefix) else r for r in rels]
@@ -7486,13 +7488,18 @@ def tool_code_diet(ctx, path=".", pattern=None):
     base = _resolve(ctx, path)
     if not base.is_dir():
         raise ToolError("not a directory: %s" % path)
-    rules = _gitignore_rules(ctx.root)
-    base_rel = base.relative_to(ctx.root).as_posix()
+    # A scan rooted in another workspace repo (issue #627) uses that
+    # repo's .gitignore and repo-relative paths for ignore/glob
+    # matching, while findings print workspace display paths
+    # (../sibling/...), exactly as the caller addressed them.
+    containing = _containing_workspace_root(ctx, base) or ctx.root
+    rules = _gitignore_rules(containing)
+    base_rel = base.relative_to(containing).as_posix()
     pattern_rx = (re.compile("^" + _glob_to_regex(pattern) + "$")
                   if pattern else None)
     files = []
     for dirpath, dirnames, filenames in os.walk(base):
-        rel_dir = Path(dirpath).relative_to(ctx.root)
+        rel_dir = Path(dirpath).relative_to(containing)
         keep = []
         for d in sorted(dirnames):
             if d in _CODE_DIET_SKIP_DIRS:
@@ -7506,20 +7513,19 @@ def tool_code_diet(ctx, path=".", pattern=None):
             if not fn.endswith(".py"):
                 continue
             f = Path(dirpath) / fn
-            if not _within_root(ctx.root, f.resolve()):
+            if not _within_workspace(ctx, f.resolve()):
                 continue
             rel = (rel_dir / fn).as_posix() if str(rel_dir) != "." else fn
             if _is_ignored(rel, False, rules):
                 continue
             if pattern_rx and not _glob_match(pattern_rx, rel, base_rel):
                 continue
-            files.append(rel)
+            files.append((_workspace_display_path(ctx, f), f))
     files.sort()
 
     scanned, trees, parse_errors = {}, {}, []
-    for rel in files:
-        text = (ctx.root / rel).read_text(encoding="utf-8",
-                                           errors="replace")
+    for rel, f in files:
+        text = f.read_text(encoding="utf-8", errors="replace")
         try:
             tree = ast.parse(text, filename=rel)
         except SyntaxError as e:
@@ -7736,14 +7742,15 @@ def _scan_bug_prophecy(ctx, base):
     never read, and the scan stops (noted in the output) at
     _BUG_PROPHECY_MAX_FILES so a huge tree stays cheap.
     """
-    rules = _gitignore_rules(ctx.root)
+    containing = _containing_workspace_root(ctx, base) or ctx.root
+    rules = _gitignore_rules(containing)
     findings = []
     scanned = 0
     truncated = False
     for dirpath, dirnames, filenames in os.walk(base):
         if truncated:
             break
-        rel_dir = Path(dirpath).relative_to(ctx.root)
+        rel_dir = Path(dirpath).relative_to(containing)
         keep = []
         for d in sorted(dirnames):
             if d in _SKIP_DIRS or d == ".hukix":
@@ -7763,8 +7770,9 @@ def _scan_bug_prophecy(ctx, base):
             if scanned >= _BUG_PROPHECY_MAX_FILES:
                 truncated = True
                 break
-            if not _within_root(ctx.root, f.resolve()):
+            if not _within_workspace(ctx, f.resolve()):
                 continue
+            rel = _workspace_display_path(ctx, f)
             try:
                 if f.stat().st_size > _BUG_PROPHECY_MAX_BYTES:
                     continue
@@ -8405,9 +8413,12 @@ def tool_dream(ctx, path=".", limit=10):
     base = _resolve(ctx, path)
     if not base.is_dir():
         raise ToolError("not a directory: %s" % path)
-    rel = base.relative_to(ctx.root).as_posix()
+    rel = _workspace_display_path(ctx, base)
+    # Scan the repo base belongs to (issue #627): its .gitignore and
+    # repo-relative candidate paths, like repo_diagram.
+    containing = _containing_workspace_root(ctx, base) or ctx.root
     candidates, n_markers, n_untested, n_oversized = _dream_candidates(
-        ctx.root, base)
+        containing, base)
     if not candidates:
         return ("Dreaming Agent — no improvement candidates in %s. "
                 "The tree is clean; sleep well." % (rel or "."))
@@ -8763,7 +8774,8 @@ def tool_regret_index(ctx, path=".", limit=10):
     base = _resolve(ctx, path)
     if not base.exists():
         raise ToolError("not a file or directory: %s" % path)
-    files, test_blob, truncated = _regret_source_files(ctx.root, base)
+    containing = _containing_workspace_root(ctx, base) or ctx.root
+    files, test_blob, truncated = _regret_source_files(containing, base)
     scored = []
     for rel, p in files:
         try:
@@ -8775,7 +8787,7 @@ def tool_regret_index(ctx, path=".", limit=10):
         score, reasons = _regret_score(rel, text, test_blob)
         scored.append((score, rel, reasons))
     scored.sort(key=lambda t: (-t[0], t[1]))
-    rel_base = base.relative_to(ctx.root).as_posix() or "."
+    rel_base = _workspace_display_path(ctx, base) or "."
     if not scored:
         return ("Regret Index — no source files to score in %s."
                 % rel_base)
@@ -8878,7 +8890,8 @@ def _code_doctor_files(ctx, base):
     """
     if base.is_file():
         return [base] if base.suffix == ".py" else []
-    rules = _gitignore_rules(ctx.root)
+    containing = _containing_workspace_root(ctx, base) or ctx.root
+    rules = _gitignore_rules(containing)
     found = []
     for dirpath, dirnames, filenames in os.walk(str(base)):
         keep = []
@@ -8886,7 +8899,7 @@ def _code_doctor_files(ctx, base):
             full = Path(dirpath) / name
             if name in _CODE_DOCTOR_SKIP_DIRS or full.is_symlink():
                 continue
-            rel = full.relative_to(ctx.root).as_posix()
+            rel = full.relative_to(containing).as_posix()
             if _is_ignored(rel, True, rules):
                 continue
             keep.append(name)
@@ -8895,7 +8908,7 @@ def _code_doctor_files(ctx, base):
             if not name.endswith(".py"):
                 continue
             full = Path(dirpath) / name
-            rel = full.relative_to(ctx.root).as_posix()
+            rel = full.relative_to(containing).as_posix()
             if _is_ignored(rel, False, rules):
                 continue
             found.append(full)
@@ -8979,7 +8992,7 @@ def tool_code_doctor(ctx, path=".", max_findings=50):
     scanned = 0
     unreadable = 0
     for full in files[:_CODE_DOCTOR_MAX_FILES]:
-        rel = full.relative_to(ctx.root).as_posix()
+        rel = _workspace_display_path(ctx, full)
         try:
             raw = full.read_bytes()
         except OSError:
@@ -10006,7 +10019,8 @@ def knowledge_debt_report(ctx, path=".", threshold=None, limit=15):
             raise ToolError("threshold must be an integer percentage")
         if not 0 <= max_debt <= 100:
             raise ToolError("threshold must be between 0 and 100")
-    files, unexplained, errors = _knowledge_debt_scan(ctx.root, base)
+    containing = _containing_workspace_root(ctx, base) or ctx.root
+    files, unexplained, errors = _knowledge_debt_scan(containing, base)
     total = sum(n for _, n, _ in files)
     missing = sum(u for _, _, u in files)
     score = int(round(100.0 * missing / total)) if total else 0
@@ -13381,10 +13395,7 @@ def tool_thinking_compiler(ctx, path=".", code=None):
                     "%s — nothing to predict." % (path or "."))
         findings = []
         for candidate in candidates:
-            try:
-                rel = str(candidate.relative_to(ctx.root))
-            except ValueError:
-                rel = candidate.name
+            rel = _workspace_display_path(ctx, candidate)
             try:
                 source = candidate.read_text(
                     encoding="utf-8", errors="replace")
@@ -13549,10 +13560,13 @@ def silent_helper_scan(root, paths=None, ctx=None):
     files = _silent_helper_files(root, paths, ctx=ctx)
     problems, by_fp = [], {}
     for path in files:
-        try:
-            rel = str(path.relative_to(root))
-        except ValueError:
-            rel = path.name
+        if ctx is not None:
+            rel = _workspace_display_path(ctx, path)
+        else:
+            try:
+                rel = str(path.relative_to(root))
+            except ValueError:
+                rel = path.name
         first_line, lines = _silent_helper_read_lines(path)
         for offset, raw in enumerate(lines):
             level = _silent_helper_classify(raw)
@@ -13626,7 +13640,7 @@ def tool_silent_helper(ctx, action="check", paths=None):
     state = _silent_helper_load_state(root)
     if action == "status":
         if paths is not None:
-            watched = [str(p.relative_to(root)) for p in
+            watched = [_workspace_display_path(ctx, p) for p in
                        _silent_helper_files(root, paths, ctx=ctx)]
         elif state["watched"]:
             watched = list(state["watched"])
@@ -13641,7 +13655,7 @@ def tool_silent_helper(ctx, action="check", paths=None):
                  "  last check: %s" % (state["last_check"] or "never")]
         return "\n".join(lines)
     files, problems = silent_helper_scan(root, paths, ctx=ctx)
-    watched = [str(p.relative_to(root)) for p in files]
+    watched = [_workspace_display_path(ctx, p) for p in files]
     if not files:
         return ("Silent Helper: quiet — no log files found "
                 "(*.log in the project root, logs/*.log); pass "
@@ -13813,7 +13827,10 @@ def tool_silent_tests(ctx, path=None):
         raise ToolError("silent_tests probes one Python file: "
                         "%s is not a .py file in the project" % path)
     root = Path(ctx.root).resolve()
-    rel = target.relative_to(root).as_posix()
+    # Workspace display path (../sibling/... for an extra root): the
+    # generated probe resolves it against the primary root, so it
+    # still loads the sibling module (issue #627).
+    rel = _workspace_display_path(ctx, target)
     try:
         tree = ast.parse(target.read_text(encoding="utf-8",
                                           errors="replace"))
@@ -14069,7 +14086,7 @@ def tool_browser_qa(ctx, url, action="dom", path=None, width=1280,
             detail = (proc.stderr or "").strip().splitlines()
             raise ToolError("browser_qa screenshot failed for %s%s"
                             % (url, (": " + detail[-1][:200]) if detail else ""))
-        rel = screenshot_path.relative_to(ctx.root)
+        rel = _workspace_display_path(ctx, screenshot_path)
         return ("Screenshot of %s saved to %s (%d bytes, %dx%d). "
                 "Use view_image on it to inspect the rendered page."
                 % (url, rel, screenshot_path.stat().st_size, width, height))
