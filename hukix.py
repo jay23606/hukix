@@ -22744,6 +22744,36 @@ def estimate_cost_usd(input_tokens, output_tokens, model=None,
             + (output_tokens or 0) * rates[1]) / 1_000_000
 
 
+def _spaceless_script_charge(ch):
+    """Per-character token charge for scripts written without spaces.
+
+    CJK ideographs, kana and hangul cost ~1 token per character in
+    BPE / SentencePiece tokenizers (issue #642); Thai, Lao, Khmer and
+    Myanmar run words together too and cost roughly 1 token per 2
+    characters. Returns 0 for ordinary spaced-script characters.
+    """
+    o = ord(ch)
+    if (0x1100 <= o <= 0x11FF      # hangul jamo
+            or 0x2E80 <= o <= 0x303F   # CJK radicals, ideographic desc.
+            or 0x3040 <= o <= 0x33FF   # hiragana, katakana, CJK compat
+            or 0x3400 <= o <= 0x4DBF   # CJK ext. A
+            or 0x4E00 <= o <= 0x9FFF   # CJK unified ideographs
+            or 0xA960 <= o <= 0xA97F   # hangul jamo ext. A
+            or 0xAC00 <= o <= 0xD7AF   # hangul syllables
+            or 0xF900 <= o <= 0xFAFF   # CJK compatibility ideographs
+            or 0xFE30 <= o <= 0xFE6F   # CJK compat forms
+            or 0xFF00 <= o <= 0xFF65   # fullwidth forms
+            or 0xFF66 <= o <= 0xFF9D   # halfwidth katakana
+            or 0x20000 <= o <= 0x2FA1F):  # CJK ext. B and beyond
+        return 1.0
+    if (0x0E00 <= o <= 0x0E7F      # Thai
+            or 0x0E80 <= o <= 0x0EFF   # Lao
+            or 0x1000 <= o <= 0x109F   # Myanmar
+            or 0x1780 <= o <= 0x17FF):  # Khmer
+        return 0.5
+    return 0.0
+
+
 def _approx_token_count(text):
     """Offline token estimate for one string (issue #29).
 
@@ -22759,7 +22789,12 @@ def _approx_token_count(text):
       words split roughly every 4-6 characters);
     - digits cost ~1 token per 3 (numbers tokenize in ~3-digit chunks);
     - punctuation and symbols cost ~1 token per 2 (``"key":`` merges
-      into a few tokens, it is not one token per character).
+      into a few tokens, it is not one token per character);
+    - characters from spaceless scripts (CJK, kana, hangul at ~1 token
+      each; Thai/Lao/Khmer/Myanmar at ~1 per 2) are charged per
+      character, not per whitespace-delimited word (issue #642) —
+      otherwise a 400-character CJK sentence estimates to ~100 tokens
+      and the context guard overflows the provider window.
 
     Calibrated against known counts for fixture strings (see
     TestTokenCounting): the fixtures land within ~25% of the real
@@ -22770,11 +22805,15 @@ def _approx_token_count(text):
     """
     total = 0
     for word in (text or "").split():
-        letters = sum(1 for ch in word if ch.isalpha() or ch == "'")
+        spaceless = sum(_spaceless_script_charge(ch) for ch in word)
+        letters = sum(1 for ch in word
+                      if (ch.isalpha() or ch == "'")
+                      and not _spaceless_script_charge(ch))
         digits = sum(1 for ch in word if ch.isdigit())
-        punct = len(word) - letters - digits
-        total += max(1, round(0.25 * letters + 0.33 * digits
-                              + 0.5 * punct))
+        punct = len(word) - letters - digits - sum(
+            1 for ch in word if _spaceless_script_charge(ch))
+        total += max(1, round(spaceless + 0.25 * letters
+                              + 0.33 * digits + 0.5 * punct))
     return total
 
 
