@@ -1,0 +1,1 @@
+- README provider list now includes xAI (Grok), Azure OpenAI and AWS Bedrock, matching the provider guides in `docs/providers.md` (fixes #653). Docs-only change; no selftests added.
