@@ -9747,6 +9747,15 @@ class TestSkills(unittest.TestCase):
         self.assertIn("docs/writing-skills.md", readme)
         self.assertIn("backend-patterns", readme)
         self.assertIn("api-design", readme)
+        # Every shipped skill must be registered in this guide,
+        # so the registry can never silently fall behind
+        # .hukix/skills/ again (fixes #657).
+        skills_dir = REPO_ROOT / ".hukix" / "skills"
+        shipped = sorted(p.name for p in skills_dir.iterdir()
+                         if (p / "SKILL.md").is_file())
+        self.assertTrue(shipped)
+        for name in shipped:
+            self.assertIn(f"`{name}`", text, name)
 
 
 class TestReverseEngineeringSkill(unittest.TestCase):

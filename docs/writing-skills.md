@@ -343,6 +343,18 @@ Five complete examples ship in this repo, under `.hukix/skills/`:
   with the project's own tests, a live request per route and a
   `loophalt_scan` before the work is called done.
 
+- `detail-data` — extract and detail project data for
+  AI-assisted analysis and reporting, traced to source
+  evidence rather than memory.
+- `detail-team-process` — plan, run or review team rituals,
+  delivery, reviews, incidents and stakeholder work.
+- `dreaming` — run a nightly dreaming pass: build the repo
+  improvement list and turn the top items into tasks.
+- `self-teacher` — log mistakes and lessons to the error
+  diary and run the weekly review promoting recurring lessons.
+- `time-saver` — plan what to do and what to skip:
+  prioritise tasks and surface low-effort, high-impact changes.
+
 Load any one in a session with `use_skill` and read it as the
 finished article before writing your own.
 
