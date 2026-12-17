@@ -2365,6 +2365,100 @@ class TestServeSite(unittest.TestCase):
         self.assertIn("task bg-1", out)
         self.assertEqual(self.ctx.background_tasks["bg-1"]["status"], "running")
 
+    def _fetch_status(self, url, headers=None):
+        req = urllib.request.Request(url, headers=headers or {})
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, resp.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode("utf-8", "replace")
+
+    def _start_static(self):
+        out = la.run_tool(self.ctx, "serve_site", {})
+        match = re.search(r"http://127\.0\.0\.1:(\d+)/", out)
+        self.assertIsNotNone(match, out)
+        return int(match.group(1))
+
+    def test_static_preview_refuses_dotfiles_and_listings(self):
+        # #638: pointing serve_site at a project root exposed .env,
+        # .hukix.json and .git/config, plus directory listings.
+        (self.root / ".env").write_text("SECRET=dotfile-secret\n",
+                                        encoding="utf-8")
+        (self.root / ".hukix.json").write_text('{"k": "dotfile-secret"}',
+                                               encoding="utf-8")
+        git = self.root / ".git"
+        git.mkdir()
+        (git / "config").write_text("dotfile-secret", encoding="utf-8")
+        sub = self.root / "assets"
+        sub.mkdir()
+        (sub / "app.js").write_text("console.log(1)", encoding="utf-8")
+        well_known = self.root / ".well-known"
+        well_known.mkdir()
+        (well_known / "security.txt").write_text("Contact: mailto:a@b.c",
+                                                 encoding="utf-8")
+        port = self._start_static()
+        base = "http://127.0.0.1:%d" % port
+        status, body = self._fetch_status(base + "/")
+        self.assertEqual(status, 200)
+        self.assertIn("preview-marker", body)
+        for path in ("/.env", "/%2eenv", "/.hukix.json", "/.git/config",
+                     "/assets/../.env"):
+            status, body = self._fetch_status(base + path)
+            self.assertEqual(status, 404, path)
+            self.assertNotIn("dotfile-secret", body, path)
+        # No directory listing for a directory without index.html,
+        # while real assets and .well-known/ still serve.
+        status, body = self._fetch_status(base + "/assets/")
+        self.assertEqual(status, 404)
+        self.assertNotIn("app.js", body)
+        status, body = self._fetch_status(base + "/assets/app.js")
+        self.assertEqual(status, 200)
+        self.assertIn("console.log", body)
+        status, body = self._fetch_status(base + "/.well-known/security.txt")
+        self.assertEqual(status, 200)
+        self.assertIn("Contact:", body)
+
+    def test_static_preview_refuses_symlink_escapes(self):
+        # A symlink with an innocent name must not smuggle a dotfile
+        # or a file outside the served directory past the check.
+        (self.root / ".env").write_text("SECRET=symlink-secret\n",
+                                        encoding="utf-8")
+        (self.root / "page.html").write_text("linked-page",
+                                             encoding="utf-8")
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        outside_file = Path(outside.name) / "outside.txt"
+        outside_file.write_text("symlink-secret", encoding="utf-8")
+        try:
+            (self.root / "leak.txt").symlink_to(self.root / ".env")
+            (self.root / "escape.txt").symlink_to(outside_file)
+            (self.root / "alias.html").symlink_to(self.root / "page.html")
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks unavailable")
+        port = self._start_static()
+        base = "http://127.0.0.1:%d" % port
+        for path in ("/leak.txt", "/escape.txt"):
+            status, body = self._fetch_status(base + path)
+            self.assertEqual(status, 404, path)
+            self.assertNotIn("symlink-secret", body, path)
+        status, body = self._fetch_status(base + "/alias.html")
+        self.assertEqual(status, 200)
+        self.assertIn("linked-page", body)
+
+    def test_static_preview_rejects_non_loopback_host(self):
+        # A DNS-rebinding page reaches loopback under its own name;
+        # only loopback Host headers may read the preview.
+        port = self._start_static()
+        base = "http://127.0.0.1:%d/" % port
+        status, body = self._fetch_status(
+            base, headers={"Host": "evil.example:%d" % port})
+        self.assertEqual(status, 403)
+        self.assertNotIn("preview-marker", body)
+        status, body = self._fetch_status(
+            base, headers={"Host": "localhost:%d" % port})
+        self.assertEqual(status, 200)
+        self.assertIn("preview-marker", body)
+
     def test_uses_the_next_free_port_when_the_preferred_one_is_taken(self):
         taken = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         taken.bind(("127.0.0.1", 0))
