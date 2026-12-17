@@ -10,7 +10,8 @@ most likely to hit (auth, rate limit, model not found).
 
 Inside a session, `/doctor` prints the provider and model in use,
 whether the relevant key variable is set (never its value), and a link
-back to this guide.
+back to this guide; `hukix doctor` runs the same checkup without
+starting a session (see "Verify your setup" below).
 
 ## All providers at a glance
 
@@ -18,7 +19,7 @@ back to this guide.
 |---|---|---|---|---|
 | `anthropic` | `ANTHROPIC_API_KEY` | `claude-sonnet-4-5` | Yes (native `tool_use`) | Yes |
 | `openai` | `OPENAI_API_KEY` | `gpt-4.1` | Yes (function calling) | Yes |
-| `openai-compatible` | `OPENAI_API_KEY` (+ `OPENAI_BASE_URL`) | `gpt-4.1` | Model-dependent | Model-dependent |
+| `openai-compatible` (alias `compatible`) | `OPENAI_API_KEY` (+ `OPENAI_BASE_URL`) | `gpt-4.1` | Model-dependent | Model-dependent |
 | `gemini` | `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) | `gemini-3-flash-preview` | Yes (function declarations) | Yes |
 | `moonshot` | `MOONSHOT_API_KEY` | `kimi-k3` | Model-dependent | Model-dependent |
 | `groq` | `GROQ_API_KEY` | `openai/gpt-oss-120b` | Model-dependent | Model-dependent |
@@ -87,6 +88,7 @@ first. `/model` shows the current provider and model in a session, and
 preset, bare `/model` also lists the models the runtime reports from
 its OpenAI-compatible `GET /models` endpoint, so the choices come from
 the server itself; if the server is down it prints one line saying so
+and changes nothing.
 
 ### Cheap model for compaction and sub-agents
 
@@ -108,7 +110,6 @@ call can still override the model for that child with its `model`
 argument. The small model must exist on the same provider — a name
 from another provider fails with "model not found", just like a wrong
 `--model` would.
-and changes nothing.
 
 Inside the Muse environment, most providers can also fall back to
 a connected account when their env var is unset: OpenAI (plain `openai`
@@ -116,6 +117,47 @@ only, no custom base URL), Gemini, Moonshot, Groq, OpenRouter,
 Mistral, DeepSeek, Cerebras, Fireworks and IteraCompute. Anthropic and the local presets have no such fallback, and
 neither does a generic OpenAI-compatible endpoint. Outside Muse,
 the env var (or no key, for a local preset) is the only route.
+
+## Verify your setup
+
+Whichever provider you picked above, verify it the same way before
+starting real work:
+
+1. **Run the checkup.** With the key exported and the provider
+   selected (`.hukix.json` or `HUKIX_PROVIDER` — `hukix doctor` takes
+   no `--provider` flag):
+
+   ```bash
+   export GROQ_API_KEY=<redacted>
+   HUKIX_PROVIDER=groq hukix doctor
+   ```
+
+   It checks the config file, that the provider's key variable is set
+   (presence only — the value is never printed; local presets need no
+   key), and that the endpoint answers a models-list request with
+   that credential, plus MCP server startup and scanner availability.
+   Each failing check prints the likely cause and the concrete fix.
+   Exit code 0 means every check passed (warnings allowed); 1 means
+   something failed, so it can gate scripts. Inside a session,
+   `/doctor` runs the same checks against the provider that session
+   actually started with — use it when you selected the provider with
+   `--provider` for that run only.
+2. **Read the endpoint result.** A 401/403 there means the credential
+   was rejected (wrong or revoked key — see the provider's **Auth**
+   notes below); a 404 means the endpoint answered but has no models
+   list at that URL, so check `OPENAI_BASE_URL` or the local preset's
+   base-URL variable; no answer at all from a local preset means the
+   server is not running or is on another port.
+3. **Send one real turn.** The checkup never sends a generation
+   request, so a billing gate or a model your account cannot access
+   only surfaces on the first turn:
+
+   ```bash
+   hukix --provider groq "Reply with the single word: ready"
+   ```
+
+   If that fails, the error is classified for you — see "How provider
+   errors look" next, then the provider's troubleshooting notes.
 
 ## How provider errors look
 
