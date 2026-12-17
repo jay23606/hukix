@@ -2382,9 +2382,9 @@ class Context:
             return "moved %s back to %s" % (path, old[1])
         p.parent.mkdir(parents=True, exist_ok=True)
         if isinstance(old, bytes):
-            p.write_bytes(old)
+            _atomic_write_bytes(p, old)
         else:
-            p.write_text(old, encoding="utf-8")
+            _atomic_write_text(p, old)
         return "restored %s to its previous content" % path
 
 
@@ -3840,10 +3840,12 @@ def tool_read_pdf(ctx, path, start_page=None, end_page=None):
     return _truncate(body)
 
 
-def _atomic_write_text(p, content):
-    """Write text via temp file + rename so an interrupted write never
-    leaves a truncated target (issue #81). The temp file is removed on any
-    failure, including Ctrl+C."""
+def _atomic_write_bytes(p, data):
+    """Write bytes via temp file + rename so an interrupted write never
+    leaves a truncated target (issues #81, #635). The temp file is
+    removed on any failure, including Ctrl+C. An existing file keeps
+    its mode and owner; the bytes land exactly as given, so callers
+    with a non-UTF-8 encoding (edit_file's latin-1 path) lose nothing."""
     # Write through symlinks so the link is kept and its target is updated.
     target = Path(os.path.realpath(str(p)))
     try:
@@ -3855,14 +3857,14 @@ def _atomic_write_text(p, content):
     tmp = str(target.parent / ("." + target.name + "." + os.urandom(8).hex() + ".tmp"))
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+        with os.fdopen(fd, "wb") as f:
             if st is not None:
                 os.fchmod(f.fileno(), st.st_mode & 0o7777)
                 try:
                     os.fchown(f.fileno(), st.st_uid, st.st_gid)
                 except OSError:
                     pass  # not permitted for non-root; keep current owner
-            f.write(content)
+            f.write(data)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, str(target))
@@ -3872,6 +3874,11 @@ def _atomic_write_text(p, content):
         except OSError:
             pass
         raise
+
+
+def _atomic_write_text(p, content):
+    """UTF-8 text variant of _atomic_write_bytes (issue #81)."""
+    _atomic_write_bytes(p, content.encode("utf-8"))
 
 
 def _atomic_write_json(p, data, indent=1, sort_keys=False, newline=True):
@@ -4254,7 +4261,7 @@ def tool_edit_file(ctx, path, old_text, new_text, force=False):
     ctx.checkpoint(p)
     try:
         data = text.replace(old_text, new_text).encode(encoding)
-        p.write_bytes(data)
+        _atomic_write_bytes(p, data)
     except UnicodeEncodeError:
         raise ToolError(
             "new_text contains characters that cannot be stored in %s, "
@@ -5917,7 +5924,7 @@ def tool_apply_patch(ctx, patch):
                         p.unlink()
                 else:
                     p.parent.mkdir(parents=True, exist_ok=True)
-                    p.write_bytes(old)
+                    _atomic_write_bytes(p, old)
             except OSError:
                 pass
             ctx.forget_read(p)
@@ -11315,7 +11322,7 @@ def _apply_lsp_workspace_edit(ctx, edit):
         originals = {str(t): raw for t, raw, _n, _c in planned}
         for target in written:
             try:
-                target.write_bytes(originals[str(target)])
+                _atomic_write_bytes(target, originals[str(target)])
             except OSError:
                 pass
         del ctx.checkpoints[checkpoint_mark:]
