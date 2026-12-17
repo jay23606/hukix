@@ -1,0 +1,1 @@
+- `edit_file` and checkpoint restore (undo, apply_patch and LSP rename rollbacks) now write through a new `_atomic_write_bytes` helper (temp file + fsync + rename, mode/owner preserved), so an interrupted edit can no longer truncate the file and latin-1 bytes outside the edit survive exactly (fixes #635). Adds 3 selftests.
