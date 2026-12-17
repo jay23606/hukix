@@ -8930,6 +8930,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("speed-audit", skills)
         self.assertIn("form-safety", skills)
         self.assertIn("graphic-design", skills)
+        self.assertIn("time-saver", skills)
         self.assertIn("upload-safety", skills)
         self.assertIn("link-check", skills)
         self.assertIn("mermaid-diagrams", skills)
@@ -8981,6 +8982,7 @@ class TestSkills(unittest.TestCase):
                      "git-workflow", "mobile-first", "pixel-art",
                      "database-migrations", "speed-audit", "image-optimize",
                      "form-safety", "upload-safety", "graphic-design",
+                     "time-saver",
                      "docker-patterns", "motion-graphics", "cache-plan",
                      "auth-flow", "context-budget", "video-director", "seo",
                      "prompt-optimizer", "verification-loop",
@@ -9154,6 +9156,11 @@ class TestSkills(unittest.TestCase):
         for needle in ('One message per piece', 'hierarchy', 'thumbnail size', 'two families max', 'safe margins', 'full-size', 'Proof check', 'When NOT to use'):
             self.assertIn(needle, graphic_design_body, needle)
         self.assertLessEqual(len(graphic_design_body), 16000)
+        # time-saver (fixes #656): detailed skill —
+        time_saver_body = skills["time-saver"]["body"]
+        for needle in ('budget', 'Estimate effort in time', 'who notices', 'impact per hour', 'do / defer / skip', 'Worked example', 'Proof check', 'When NOT to use'):
+            self.assertIn(needle, time_saver_body, needle)
+        self.assertLessEqual(len(time_saver_body), 16000)
         # upload-safety (fixes #541): detailed web skill —
         upload_safety_body = skills["upload-safety"]["body"]
         for needle in ('allowlist', 'by content', 'outside the web root', 'random names', 'quotas', 'renamed executable', 'Worked example', 'Proof check', 'When NOT to use'):
@@ -9524,6 +9531,8 @@ class TestSkills(unittest.TestCase):
         self.assertIn("Server validation for truth", out)
         out = la.run_tool(ctx, "use_skill", {"name": "graphic-design"})
         self.assertIn("One message per piece", out)
+        out = la.run_tool(ctx, "use_skill", {"name": "time-saver"})
+        self.assertIn("impact per hour", out)
         out = la.run_tool(ctx, "use_skill", {"name": "upload-safety"})
         self.assertIn("Allowlist types by content", out)
         out = la.run_tool(ctx, "use_skill", {"name": "link-check"})

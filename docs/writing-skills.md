@@ -352,8 +352,11 @@ Five complete examples ship in this repo, under `.hukix/skills/`:
   improvement list and turn the top items into tasks.
 - `self-teacher` — log mistakes and lessons to the error
   diary and run the weekly review promoting recurring lessons.
-- `time-saver` — plan what to do and what to skip:
-  prioritise tasks and surface low-effort, high-impact changes.
+- `time-saver` — plan what to do and what to skip when the list
+  is longer than the time available: fix the budget first,
+  estimate in time with assumptions stated, score impact by who
+  notices, and present a do / defer / skip split with the maths
+  shown and buffer left over.
 
 Load any one in a session with `use_skill` and read it as the
 finished article before writing your own.
