@@ -43,6 +43,7 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -52,6 +53,45 @@ from pathlib import Path
 EVALS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = EVALS_DIR.parent
 DEFAULT_TASKS_DIR = EVALS_DIR / "tasks"
+
+
+def _kill_tree(proc):
+    """Kill proc and the processes in its process group. Processes that
+    detach themselves (setsid, daemonize) leave the group and are not
+    reached here."""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                       capture_output=True)
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def run_group(argv, timeout, **kwargs):
+    """Like subprocess.run(capture_output=True, text=True, timeout=...),
+    but the child starts in its own process group, so the whole group can
+    be killed (killpg on POSIX, taskkill /T on Windows).  The group is
+    killed on timeout and on any other exception, such as Ctrl-C, so
+    agent children such as dev servers or shells do not outlive the eval
+    (fixes #667).  The child keeps the harness's session and controlling
+    terminal on POSIX.
+    """
+    if os.name == "nt":
+        group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    else:
+        group = {"preexec_fn": os.setpgrp}
+    proc = subprocess.Popen(argv, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True,
+                            **group, **kwargs)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except BaseException:
+        _kill_tree(proc)
+        proc.communicate()
+        raise
+    return subprocess.CompletedProcess(argv, proc.returncode, out, err)
 
 
 def default_agent_cmd():
@@ -117,9 +157,8 @@ def build_agent_argv(agent_cmd, task, workdir):
 def run_checker(task, workdir, timeout=60):
     """Run the task's checker against workdir. Returns (passed, output)."""
     try:
-        proc = subprocess.run(
-            [sys.executable, str(task.checker), str(workdir)],
-            capture_output=True, text=True, timeout=timeout)
+        proc = run_group(
+            [sys.executable, str(task.checker), str(workdir)], timeout)
     except subprocess.TimeoutExpired:
         return False, "checker timed out after %ss" % timeout
     output = (proc.stdout + proc.stderr).strip()
@@ -146,9 +185,7 @@ def run_task(task, agent_cmd=None, timeout=600, keep_workdir=False):
         env["HUKIX_EVAL_TASK"] = task.name
         env["HUKIX_EVAL_WORKDIR"] = str(workdir)
         try:
-            proc = subprocess.run(argv, cwd=str(workdir), env=env,
-                                  capture_output=True, text=True,
-                                  timeout=timeout)
+            proc = run_group(argv, timeout, cwd=str(workdir), env=env)
             result["agent_exit"] = proc.returncode
             agent_output = (proc.stdout + proc.stderr).strip()
         except subprocess.TimeoutExpired:
