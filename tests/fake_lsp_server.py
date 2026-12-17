@@ -8,9 +8,11 @@ project on disk instead of analysing anything:
 - initialize: minimal capabilities.
 - textDocument/didOpen: publishes one error diagnostic for every
   occurrence of the name `undefined_name_xyz` in the opened text.
-- textDocument/definition: the `def <word>` / `class <word>` line for
-  the word at the requested position, searched across the project's
-  .py files (so a use in main.py resolves cross-file to helper.py).
+- textDocument/definition: the `def <word>` / `class <word>` (Python)
+  or `function <word>` / `const <word>` / `let <word>` / `var <word>`
+  (JS/TS, issue #668) line for the word at the requested position,
+  searched across the project's source files (so a use in main.py
+  resolves cross-file to helper.py, or app.ts to util.ts).
 - textDocument/references: every `<word>(` call site in the project,
   excluding the definition line itself.
 - textDocument/hover: markdown naming the word and its definition line.
@@ -90,8 +92,19 @@ def word_at(uri, position):
     return ""
 
 
-def project_files():
-    return sorted(ROOT.rglob("*.py")) if ROOT else []
+SOURCE_SUFFIXES = (".py", ".js", ".jsx", ".mjs", ".cjs",
+                   ".ts", ".tsx", ".mts", ".cts")
+
+
+def project_files(uri=""):
+    # Only the opened file's language family: a TypeScript server
+    # never answers from .py files and vice versa (issue #668).
+    if not ROOT:
+        return []
+    python = uri.endswith(".py")
+    return sorted(p for p in ROOT.rglob("*")
+                  if p.suffix in SOURCE_SUFFIXES and p.is_file()
+                  and (p.suffix == ".py") == python)
 
 
 def publish_diagnostics(uri, text):
@@ -133,6 +146,10 @@ while True:
     elif method == "textDocument/didOpen":
         doc = params.get("textDocument") or {}
         OPEN_DOCS[doc.get("uri", "")] = doc.get("text", "")
+        marker = os.environ.get("FAKE_LSP_MARKER")
+        if marker:  # languageIds seen, for the JS/TS routing tests
+            with open(marker + ".langs", "a", encoding="utf-8") as fh:
+                fh.write((doc.get("languageId") or "") + "\n")
         publish_diagnostics(doc.get("uri", ""), doc.get("text", ""))
     elif method == "textDocument/didClose":
         OPEN_DOCS.pop((params.get("textDocument") or {}).get("uri", ""),
@@ -143,8 +160,11 @@ while True:
         word = word_at((params.get("textDocument") or {}).get("uri", ""),
                        params.get("position") or {})
         found = None
-        pattern = re.compile(r"^(?:def|class)\s+(%s)\b" % re.escape(word))
-        for path in project_files():
+        pattern = re.compile(
+            r"^(?:export\s+)?(?:default\s+)?"
+            r"(?:def|class|function|const|let|var)\s+(%s)\b"
+            % re.escape(word))
+        for path in project_files((params.get("textDocument") or {}).get("uri", "")):
             for lno, line in enumerate(
                     path.read_text(encoding="utf-8").splitlines()):
                 match = pattern.match(line)
@@ -159,10 +179,12 @@ while True:
                        params.get("position") or {})
         pattern = re.compile(r"\b(%s)\s*\(" % re.escape(word))
         found = []
-        for path in project_files():
+        for path in project_files((params.get("textDocument") or {}).get("uri", "")):
             for lno, line in enumerate(
                     path.read_text(encoding="utf-8").splitlines()):
-                if re.match(r"(?:def|class)\s", line):
+                if re.match(r"(?:export\s+)?(?:default\s+)?"
+                            r"(?:def|class|function|const|let|var)\s",
+                            line):
                     continue  # the declaration is not a call site
                 for match in pattern.finditer(line):
                     found.append(location(path, lno, match.start(1)))
@@ -171,8 +193,11 @@ while True:
         word = word_at((params.get("textDocument") or {}).get("uri", ""),
                        params.get("position") or {})
         definition = ""
-        pattern = re.compile(r"^(?:def|class)\s+%s\b" % re.escape(word))
-        for path in project_files():
+        pattern = re.compile(
+            r"^(?:export\s+)?(?:default\s+)?"
+            r"(?:def|class|function|const|let|var)\s+%s\b"
+            % re.escape(word))
+        for path in project_files((params.get("textDocument") or {}).get("uri", "")):
             for line in path.read_text(encoding="utf-8").splitlines():
                 if pattern.match(line):
                     definition = line.strip()
@@ -181,8 +206,11 @@ while True:
                 break
         result = None
         if word:
-            value = "```python\n%s\n```\n\nFake hover for `%s`." % (
-                definition or word, word)
+            uri = (params.get("textDocument") or {}).get("uri", "")
+            fence = ("python" if uri.endswith(".py")
+                     else "typescript")
+            value = "```%s\n%s\n```\n\nFake hover for `%s`." % (
+                fence, definition or word, word)
             result = {"contents": {"kind": "markdown", "value": value}}
         send({"jsonrpc": "2.0", "id": rid, "result": result})
     elif method == "textDocument/rename":
@@ -192,7 +220,7 @@ while True:
         changes = {}
         if word and new_name:
             pattern = re.compile(r"\b%s\b" % re.escape(word))
-            for path in project_files():
+            for path in project_files((params.get("textDocument") or {}).get("uri", "")):
                 edits = []
                 lines = path.read_text(encoding="utf-8").splitlines()
                 for lno, line in enumerate(lines):
