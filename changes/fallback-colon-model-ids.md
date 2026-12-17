@@ -1,0 +1,1 @@
+- `fallback_models` entries are only split as `provider:model` when the prefix is a known provider name, so bare model ids containing a colon (OpenRouter `:free` variants, Bedrock ids ending `:0`) stay on the current provider instead of being dropped as a bogus provider; config validation accepts the same shapes (fixes #630). Adds 2 selftests.
