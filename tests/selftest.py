@@ -14843,6 +14843,7 @@ class TestProviderGuides(unittest.TestCase):
     EXPECTED = {
         "anthropic": ("ANTHROPIC_API_KEY", "claude-sonnet-4-5"),
         "openai": ("OPENAI_API_KEY", "gpt-4.1"),
+        "openai-compatible": ("OPENAI_API_KEY", "gpt-4.1"),
         "gemini": ("GEMINI_API_KEY", "gemini-3-flash-preview"),
         "moonshot": ("MOONSHOT_API_KEY", "kimi-k3"),
         "groq": ("GROQ_API_KEY", "openai/gpt-oss-120b"),
@@ -14874,6 +14875,29 @@ class TestProviderGuides(unittest.TestCase):
         # Summary table plus the three troubleshooting topics.
         for needle in ("Tool calling", "Vision", "**Auth:**",
                        "**Rate limit:**", "**Model not found:**"):
+            self.assertIn(needle, text, needle)
+
+    def test_guide_stays_in_sync_with_provider_code(self):
+        # Issue #401: the guide is only useful while it matches the
+        # code, so derive the checklist from the code itself — a new
+        # provider, key variable or local preset fails here until
+        # docs/providers.md documents it. (EXPECTED above pins the
+        # default models, which live inline in _make_provider.)
+        text = (REPO_ROOT / "docs" / "providers.md").read_text(
+            encoding="utf-8")
+        for name in sorted(la.CONFIG_PROVIDERS):
+            self.assertIn("`%s`" % name, text, name)
+        for name, env_vars in sorted(la.PROVIDER_KEY_ENVS.items()):
+            for env_var in env_vars:
+                self.assertIn(env_var, text, (name, env_var))
+        self.assertIn("OPENAI_BASE_URL", text)
+        for name, preset in sorted(la.LOCAL_PROVIDER_PRESETS.items()):
+            self.assertIn(preset["base_url_env"], text, name)
+            self.assertIn(preset["base_url"], text, name)
+            self.assertIn(preset["default_model"], text, name)
+        # Every provider section ends in the same verify step.
+        for needle in ("## Verify your setup", "hukix doctor",
+                       "`/doctor`"):
             self.assertIn(needle, text, needle)
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn("docs/providers.md", readme)
