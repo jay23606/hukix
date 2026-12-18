@@ -27,6 +27,13 @@ REPL already work exactly as designed.
   `groq`, `openrouter`, `mistral`, `deepseek`, `cerebras`, `fireworks`, `iteracompute`, `azure`, `bedrock` or `xai` (empty = agent default /
   auto-detect from API keys).
 - `hukix.model` — model override (empty = provider default).
+- `hukix.offline` / `hukix.plan` — pass `--offline` / `--plan` on every
+  launch (default off).
+- `hukix.extraArgs` — extra CLI arguments passed on every launch, one
+  array entry per argument (e.g. `["--yes"]`); each entry is quoted like
+  any other argument.
+- `hukix.reuseTerminal` — reuse the named Hukix terminal while it is
+  still open instead of creating a new one per launch (default on).
 
 ## Install
 
