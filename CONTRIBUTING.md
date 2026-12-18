@@ -6,7 +6,7 @@ needed to develop and test.
 
 ## Setup
 
-Python 3.10 or newer, nothing else — the agent is standard library only,
+Python 3.10–3.14 (the supported range in `pyproject.toml`), nothing else — the agent is standard library only,
 no third-party packages.
 
 ```bash
@@ -30,7 +30,7 @@ python3 -m unittest tests.selftest
 
 The suite is self-contained: a scripted mock provider drives the real
 loop and tools end to end, so it needs no network and no API key. It
-runs on Python 3.10 (oldest supported) and 3.14 on Linux, plus
+runs on every supported Python (3.10–3.14) on Linux, plus
 macOS and Windows jobs; the same command runs in CI
 (`.github/workflows/selftest.yml`) on every push to `main` and on
 every pull request.

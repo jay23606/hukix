@@ -8,7 +8,9 @@ version = "0.10.7"
 description = "Hukix — a terminal coding agent that builds websites and apps from one prompt, with the Loophalt security scanner built in"
 readme = "README.md"
 license = { text = "MIT" }
-requires-python = ">=3.10"
+# Supported range is exactly what CI tests on Linux (#665); widen
+# the ceiling only once the new Python is in the matrix.
+requires-python = ">=3.10,<3.15"
 authors = [{ name = "Loophalt contributors" }]
 keywords = ["ai-agent", "coding-assistant", "cli", "security", "loophalt", "app-builder"]
 classifiers = [
@@ -16,6 +18,11 @@ classifiers = [
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Software Development",
     "Topic :: Security",
 ]
