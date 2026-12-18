@@ -61,3 +61,14 @@ test("marketplace packaging: icon, .vscodeignore and CHANGELOG are present", () 
     assert.ok(changelog.includes(command), `CHANGELOG 0.1.0 should describe ${command}`);
   }
 });
+
+test("package.json carries marketplace source/support metadata", () => {
+  assert.deepEqual(pkg.repository, {
+    type: "git",
+    url: "https://github.com/loophalt/hukix.git",
+    directory: "vscode-extension",
+  });
+  assert.equal(pkg.homepage, "https://hukix.dev");
+  assert.deepEqual(pkg.bugs, { url: "https://github.com/loophalt/hukix/issues" });
+  assert.ok(Array.isArray(pkg.keywords) && pkg.keywords.includes("hukix"));
+});
