@@ -78,6 +78,13 @@ test("buildSelectionPrompt uses singular wording for a single line", () => {
   assert.ok(prompt.startsWith("Please answer this question about /workspace/src/app.js (line 5):"));
 });
 
+test("buildSelectionPrompt caps long code and uses a fence longer than embedded backticks", () => {
+  const prompt = buildSelectionPrompt({ question: "q", code: "```\n" + "x".repeat(21000) });
+  assert.match(prompt, /\n````\n```\n/);
+  assert.ok(prompt.includes("[Selection truncated to 20000 characters.]"));
+  assert.ok(prompt.length < 20200);
+});
+
 test("selectionPromptArg keeps quotes, substitutions and backticks inside one quoted argument", () => {
   const details = {
     question: "don't run $(touch /tmp/pwn) or `id`?",
