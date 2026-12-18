@@ -8204,6 +8204,19 @@ def tool_repo_diagram(ctx, path=".", max_components=34):
         lines.append("")
         lines.append("Note: %d more components omitted (cap %d); pass a "
                      "narrower path for the rest." % (graph["omitted"], cap))
+    skipped = graph.get("skipped_large") or []
+    if skipped:
+        # Oversized files stay listed as components, but their
+        # imports were not scanned (issue #644) — say so, naming
+        # the first few, instead of silently dropping their edges.
+        shown = ", ".join(skipped[:5])
+        if len(skipped) > 5:
+            shown += ", and %d more" % (len(skipped) - 5)
+        lines.append("")
+        lines.append("Note: %d oversized source file%s skipped "
+                     "(over the %d byte cap; imports not scanned): %s."
+                     % (len(skipped), "s" if len(skipped) != 1 else "",
+                        _diagram.MAX_SOURCE_FILE_BYTES, shown))
     lines.append("")
     lines.append("Every node links to a real path in this tree; the diagram "
                  "is compiled deterministically from the import graph — "

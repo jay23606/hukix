@@ -946,6 +946,26 @@ class ToolTest(unittest.TestCase):
         out = la.run_tool(self.ctx, "repo_diagram", {"path": "nope"})
         self.assertIn("not a directory", out)
 
+    def test_repo_diagram_skips_oversized_source_file(self):
+        # Issue #644: a source file over the 1 MiB cap must not be
+        # read whole or scanned for imports; it stays a component,
+        # its edges are absent, and the skip is reported. A small
+        # file importing the same target still produces its edge.
+        (self.root / "big.py").write_text(
+            "import helper\n# " + "x" * (1024 * 1024) + "\n",
+            encoding="utf-8")
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "small.py", "content": "import helper\n"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "helper.py", "content": ""})
+        out = la.run_tool(self.ctx, "repo_diagram", {})
+        self.assertIn("- big.py (1 file)", out)
+        self.assertIn("1 oversized source file skipped", out)
+        self.assertIn("big.py", out.split("skipped", 1)[1])
+        # Sorted components: big.py=c0, helper.py=c1, small.py=c2.
+        self.assertIn("c2 --> c1", out)       # small -> helper scanned
+        self.assertNotIn("c0 --> c1", out)    # big -> helper not scanned
+
     def test_repo_diagram_root_file_and_same_named_directory_stay_separate(self):
         # Issue #643: foo.py and foo/ used to collapse into one "foo"
         # component with merged files and edges. They are separate
