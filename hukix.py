@@ -66,7 +66,6 @@ import difflib
 import fnmatch
 import hashlib
 import hmac
-import hmac
 import io
 import ipaddress
 import json
@@ -8429,7 +8428,7 @@ def tool_ownership_map(ctx, path="."):
     Reports file paths, sizes, and which loophalt rules apply, giving
     a view of code comprehension across the project.
     """
-    from hukix import _is_ignored, _gitignore_rules, READ_ONLY_TOOLS, WRITE_TOOLS
+    from hukix import _is_ignored, _gitignore_rules, READ_ONLY_TOOLS
 
     base = _resolve(ctx, path)
     if not base.is_dir():
@@ -8439,17 +8438,13 @@ def tool_ownership_map(ctx, path="."):
     rels = tool_list_files(ctx, path=".", pattern=None)
     rels = [ln for ln in rels.splitlines() if ln and not ln.startswith("... [listing")]
     included = []
-    skipped = []
     for rel in sorted(rels):
         full = base / rel
         if not full.is_file():
             continue
-        name = full.name.lower()
         size = full.stat().st_size
         # Check loophalt scanner availability
         has_scanner = ctx.scanner is not None
-        # Check if file has been read in this session
-        was_read = rel in ctx.read_registry
         # Determine which tools can understand this file
         understanding = []
         if "read_file" in READ_ONLY_TOOLS:
@@ -15959,7 +15954,7 @@ def tool_git_info(ctx, action="status", count=None, path=None,
             "--format=%h %ad %an: %s"], directory)
         if proc.returncode != 0:
             raise ToolError("git log failed: %s" % proc.stderr.strip()[:300])
-        lines = [l for l in proc.stdout.splitlines() if l.strip()]
+        lines = [line for line in proc.stdout.splitlines() if line.strip()]
         if directory == ctx.root:
             header = "git log (last %d commit(s)):" % len(lines)
         else:
@@ -15973,11 +15968,11 @@ def tool_git_info(ctx, action="status", count=None, path=None,
         if proc.returncode != 0:
             raise ToolError("git branch failed: %s"
                             % proc.stderr.strip()[:300])
-        lines = [l for l in proc.stdout.splitlines() if l.strip()]
+        lines = [line for line in proc.stdout.splitlines() if line.strip()]
         if not lines:
             return "git branch: no branches yet"
         out = ["git branch (%d):" % len(lines)]
-        out.extend("  " + l for l in lines[:GIT_INFO_BRANCH_MAX])
+        out.extend("  " + line for line in lines[:GIT_INFO_BRANCH_MAX])
         if len(lines) > GIT_INFO_BRANCH_MAX:
             out.append("  ... and %d more"
                        % (len(lines) - GIT_INFO_BRANCH_MAX))
@@ -20257,8 +20252,7 @@ class McpHttpServer:
             frames.append((event, "\n".join(data_lines)))
         return frames
 
-    @staticmethod
-    def _check_rpc(msg, rid, label):
+    def _check_rpc(self, msg, rid, label):
         """Validate one JSON-RPC response object and return its result."""
         if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
             raise ToolError("MCP server sent a malformed response for %s"
@@ -31542,7 +31536,6 @@ def _import_from_opencode(root, home_path, scope):
 
 def _import_from_aider(root, home_path, scope):
     contrib = _import_empty()
-    notes = contrib["notes"]
     label = "aider"
 
     def _simple_yaml(path):
