@@ -14864,6 +14864,78 @@ class TestAutomations(unittest.TestCase):
                          datetime(2026, 12, 5, 9, 30))
         self.assertTrue(la.automation_is_due(spec, datetime(2026, 12, 5, 9, 45)))
 
+    def test_weekly_schedule_label_normalises(self):
+        self.assertIn("saved", self._create(name="monday-report",
+                                            schedule="Monday 09:30"))
+        self.assertEqual(self._spec("monday-report")["schedule"], "mon 09:30")
+        self.assertIn("saved", self._create(name="weekday-check",
+                                            schedule="weekdays 09:30"))
+        self.assertEqual(self._spec("weekday-check")["schedule"],
+                         "weekdays 09:30")
+        self.assertIn("saved", self._create(name="twice-weekly",
+                                            schedule="thu,mon 09:30"))
+        self.assertEqual(self._spec("twice-weekly")["schedule"],
+                         "mon,thu 09:30")
+        for bad in ("funday 09:30", "mon 25:00", "mon, 09:30", "mon"):
+            out = self._create(name="bad-weekly", schedule=bad)
+            self.assertTrue(out.startswith("error:"), bad)
+
+    def test_due_weekly(self):
+        # 2026-12-07 is a Monday.
+        spec = {"name": "w", "schedule": "mon 09:30", "enabled": True,
+                "created_at": "2026-12-06T12:00:00", "last_run": None}
+        self.assertFalse(la.automation_is_due(spec, datetime(2026, 12, 7, 9, 0)))
+        self.assertEqual(la.automation_next_due(spec, datetime(2026, 12, 7, 9, 0)),
+                         datetime(2026, 12, 7, 9, 30))
+        self.assertTrue(la.automation_is_due(spec, datetime(2026, 12, 7, 10, 0)))
+        # Missed Monday still catches up on Tuesday (downtime), like daily.
+        self.assertTrue(la.automation_is_due(spec, datetime(2026, 12, 8, 10, 0)))
+        spec["last_run"] = "2026-12-07T09:35:00"
+        self.assertFalse(la.automation_is_due(spec, datetime(2026, 12, 8, 10, 0)))
+        self.assertEqual(la.automation_next_due(spec, datetime(2026, 12, 8, 10, 0)),
+                         datetime(2026, 12, 14, 9, 30))
+        # A job created after this week's scheduled time does not fire
+        # for an occurrence before it existed.
+        fresh = {"name": "fresh", "schedule": "mon 09:30", "enabled": True,
+                 "created_at": "2026-12-08T10:00:00", "last_run": None}
+        self.assertFalse(la.automation_is_due(fresh, datetime(2026, 12, 8, 11, 0)))
+        self.assertEqual(la.automation_next_due(fresh, datetime(2026, 12, 8, 11, 0)),
+                         datetime(2026, 12, 14, 9, 30))
+
+    def test_due_weekdays_skips_weekend(self):
+        # 2026-12-04 is a Friday; 2026-12-05/06 are Sat/Sun.
+        spec = {"name": "wd", "schedule": "weekdays 09:30", "enabled": True,
+                "last_run": "2026-12-04T09:35:00"}
+        self.assertFalse(la.automation_is_due(spec, datetime(2026, 12, 5, 10, 0)))
+        self.assertFalse(la.automation_is_due(spec, datetime(2026, 12, 6, 10, 0)))
+        self.assertEqual(la.automation_next_due(spec, datetime(2026, 12, 5, 10, 0)),
+                         datetime(2026, 12, 7, 9, 30))
+        self.assertTrue(la.automation_is_due(spec, datetime(2026, 12, 7, 9, 45)))
+
+    def test_weekly_due_across_dst(self):
+        try:
+            from zoneinfo import ZoneInfo
+            tz = ZoneInfo("America/New_York")
+        except Exception:
+            self.skipTest("zoneinfo/tzdata unavailable")
+        # Spring forward: Sun 2026-03-08. A Monday 09:30 job checked on
+        # Friday (EST) is next due Monday 09:30 EDT — wall clock holds,
+        # the UTC offset moves.
+        spec = {"name": "dst", "schedule": "mon 09:30", "enabled": True,
+                "last_run": "2026-03-02T09:35:00-05:00"}
+        nxt = la.automation_next_due(spec, datetime(2026, 3, 6, 10, 0, tzinfo=tz))
+        self.assertEqual((nxt.year, nxt.month, nxt.day, nxt.hour, nxt.minute),
+                         (2026, 3, 9, 9, 30))
+        self.assertEqual(nxt.utcoffset(), timedelta(hours=-4))
+        # Fall back: Sun 2026-11-01. Weekdays 09:30 after Friday's run
+        # (EDT) lands Monday 09:30 EST.
+        spec = {"name": "dst2", "schedule": "weekdays 09:30", "enabled": True,
+                "last_run": "2026-10-30T09:35:00-04:00"}
+        nxt = la.automation_next_due(spec, datetime(2026, 10, 30, 10, 0, tzinfo=tz))
+        self.assertEqual((nxt.year, nxt.month, nxt.day, nxt.hour, nxt.minute),
+                         (2026, 11, 2, 9, 30))
+        self.assertEqual(nxt.utcoffset(), timedelta(hours=-5))
+
     def test_disabled_never_due(self):
         spec = {"name": "off", "schedule": "15m", "enabled": False, "last_run": None}
         self.assertFalse(la.automation_is_due(spec, datetime(2026, 12, 4, 12, 0)))
