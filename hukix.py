@@ -12669,9 +12669,19 @@ def tool_web_search(ctx, query, limit=8):
         with urllib.request.urlopen(req, timeout=30) as resp:
             data = json.loads(resp.read().decode("utf-8", "replace"))
     except urllib.error.HTTPError as e:
-        raise ToolError("Yep search failed: HTTP %d" % e.code)
+        yep_error = "Yep search failed: HTTP %d" % e.code
     except urllib.error.URLError as e:
-        raise ToolError("Yep search failed: %s" % e.reason)
+        yep_error = "Yep search failed: %s" % e.reason
+    else:
+        yep_error = None
+    if yep_error:
+        try:
+            fallback = _web_search_ddg_lite(query, limit)
+        except ToolError as e:
+            raise ToolError("%s; DuckDuckGo Lite fallback failed: %s" %
+                            (yep_error, e))
+        return "%s\n\nYep failed (%s); using keyless DuckDuckGo Lite." % (
+            fallback, yep_error)
     results = data.get("results") or []
     if not results:
         return "No results for %r." % query
