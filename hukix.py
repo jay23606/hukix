@@ -12300,19 +12300,54 @@ def tool_scaffold_project(ctx, template, name, directory=None):
     files = TEMPLATES[template](name)
     fence = _scaffold_run_fence()
     written = []
-    for rel, content in sorted(files.items()):
-        dest = target / rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        text = content.replace("{{NAME}}", name).replace("{{NAME_SLUG}}", _slugify(name))
-        if rel == "README.md" and fence != "bash":
-            text = text.replace("```bash", "```" + fence)
-        # Checkpointed like every other file write, so /undo, /diff
-        # and the per-task diff summary (issue #381) see the
-        # scaffolded files as this session's creations.
-        ctx.checkpoint(dest)
-        dest.write_text(text, encoding="utf-8")
-        written.append(_workspace_display_path(ctx, dest))
-        ctx.note_read(dest)  # scaffolded content is known to the agent
+    written_paths = []
+    created_dirs = []
+    try:
+        for rel, content in sorted(files.items()):
+            dest = target / rel
+            # Remember which directories this scaffold creates so a
+            # mid-write failure can remove exactly those (issue #634);
+            # a pre-existing empty target directory is left in place.
+            missing = []
+            parent = dest.parent
+            while not parent.exists():
+                missing.append(parent)
+                if parent == target or parent.parent == parent:
+                    break
+                parent = parent.parent
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            created_dirs.extend(missing)
+            text = content.replace("{{NAME}}", name).replace("{{NAME_SLUG}}", _slugify(name))
+            if rel == "README.md" and fence != "bash":
+                text = text.replace("```bash", "```" + fence)
+            # Checkpointed like every other file write, so /undo, /diff
+            # and the per-task diff summary (issue #381) see the
+            # scaffolded files as this session's creations.
+            ctx.checkpoint(dest)
+            dest.write_text(text, encoding="utf-8")
+            written_paths.append(dest)
+            written.append(_workspace_display_path(ctx, dest))
+            ctx.note_read(dest)  # scaffolded content is known to the agent
+    except OSError as exc:
+        # Roll back the partial tree: without this the target is left
+        # non-empty, so the guard above refuses every retry and the
+        # user has to delete the half-written project by hand.
+        for path in written_paths:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        for dirpath in sorted(set(created_dirs),
+                              key=lambda p: len(p.parts), reverse=True):
+            try:
+                dirpath.rmdir()  # only succeeds once empty
+            except OSError:
+                pass
+        raise ToolError(
+            "scaffold failed partway (%s) — rolled back %d file(s) in %s, "
+            "so the scaffold can be retried" % (
+                exc, len(written_paths),
+                _workspace_display_path(ctx, target)))
     return "Scaffolded %s project %r in %s:\n%s" % (
         template, name, _workspace_display_path(ctx, target), "\n".join("  " + w for w in written))
 
