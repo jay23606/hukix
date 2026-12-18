@@ -22947,9 +22947,9 @@ class TestImportSettings(unittest.TestCase):
 
 
 class TestShellCompletions(unittest.TestCase):
-    """Shell completions (issue #45): `hukix completions bash|zsh`
-    prints an installable script covering subcommands, flags, provider
-    names and saved session names."""
+    """Shell completions (issues #45, #661): `hukix completions
+    bash|zsh|fish|powershell` prints an installable script covering
+    subcommands, flags, provider names and saved session names."""
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="hukix-completions-")
@@ -23022,6 +23022,39 @@ class TestShellCompletions(unittest.TestCase):
         self.assertIn("complete -c hukix", script)
         self.assertIn("complete -c nexvora", script)
 
+    def test_powershell_script_contains_live_cli_surface(self):
+        script = la._powershell_completions_script()
+        for flag in la._completion_flags(la._build_main_parser()):
+            self.assertIn("'%s'" % flag, script, flag)
+        for provider in sorted(la.CONFIG_PROVIDERS):
+            self.assertIn("'%s'" % provider, script, provider)
+        for word in ("completions", "config", "run", "runs", "sessions",
+                     "export", "validate", "show",
+                     "bash", "zsh", "fish", "powershell",
+                     "Get-HukixSessionName"):
+            self.assertIn(word, script, word)
+        self.assertIn("Register-ArgumentCompleter -Native", script)
+        self.assertIn("-CommandName hukix, nexvora", script)
+        self.assertIn("[System.Management.Automation.CompletionResult]",
+                      script)
+
+    def test_powershell_script_parses(self):
+        shell = shutil.which("pwsh") or shutil.which("powershell")
+        if not shell:
+            self.skipTest("PowerShell not installed")
+        script = os.path.join(self.tmp, "comp.ps1")
+        Path(script).write_text(la._powershell_completions_script(),
+                                encoding="utf-8")
+        parse = ("$tokens = $null; $errors = $null; "
+                 "[void][System.Management.Automation.Language.Parser]"
+                 "::ParseFile('%s', [ref]$tokens, [ref]$errors); "
+                 "if ($errors) { $errors | ForEach-Object "
+                 "{ $_.Message }; exit 1 }" % script)
+        proc = subprocess.run(
+            [shell, "-NoProfile", "-NonInteractive", "-Command", parse],
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+
     def test_fish_script_parses(self):
         if not shutil.which("fish"):
             self.skipTest("fish not installed")
@@ -23086,7 +23119,7 @@ class TestShellCompletions(unittest.TestCase):
             ["install", "list", "update", "remove"])
         self.assertEqual(
             self._bash_complete(["hukix", "completions", ""], 2),
-            ["bash", "zsh", "fish"])
+            ["bash", "zsh", "fish", "powershell"])
         flags = self._bash_complete(["hukix", "--"], 1)
         self.assertIn("--provider", flags)
         self.assertIn("--resume", flags)
@@ -23111,19 +23144,24 @@ class TestShellCompletions(unittest.TestCase):
         bash = la._bash_completions_script()
         fish = la._fish_completions_script()
         zsh = la._zsh_completions_script()
+        powershell = la._powershell_completions_script()
         for name in la.CLI_SUBCOMMANDS:
             self.assertIn(name, bash, name)
             self.assertIn(name, fish, name)
             self.assertIn("'%s:" % name, zsh, name)
+            self.assertIn("'%s'" % name, powershell, name)
         for action in la.SESSION_ACTIONS:
             self.assertIn(action, bash, action)
             self.assertIn(action, fish, action)
             self.assertIn("'%s:" % action, zsh, action)
+            self.assertIn("'%s'" % action, powershell, action)
 
     def test_completions_subcommand(self):
         for shell, marker in (("bash", "_hukix_complete"),
                               ("zsh", "_hukix()"),
-                              ("fish", "complete -c hukix")):
+                              ("fish", "complete -c hukix"),
+                              ("powershell",
+                               "Register-ArgumentCompleter")):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 rc = la.main(["completions", shell])
@@ -23132,7 +23170,7 @@ class TestShellCompletions(unittest.TestCase):
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             with self.assertRaises(SystemExit) as caught:
-                la.main(["completions", "powershell"])
+                la.main(["completions", "tcsh"])
         self.assertEqual(caught.exception.code, 2)
         with contextlib.redirect_stderr(err):
             with self.assertRaises(SystemExit) as caught:
@@ -23143,9 +23181,11 @@ class TestShellCompletions(unittest.TestCase):
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn("completions", readme)
         self.assertIn("hukix completions bash", readme)
+        self.assertIn("hukix completions powershell", readme)
         reference = (REPO_ROOT / "docs" / "cli-reference.md").read_text(
             encoding="utf-8")
         self.assertIn("`hukix completions", reference)
+        self.assertIn("powershell", reference)
 
 
 class TestDetachedRuns(unittest.TestCase):
