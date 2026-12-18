@@ -22578,6 +22578,30 @@ HOSTED_PROVIDER_NAMES = frozenset(
     - set(_OPENAI_COMPAT_PROVIDER_NAMES))
 
 
+# The model each hosted provider uses when neither --model, the config
+# nor the model env var names one (issue #629). _make_provider reads
+# its defaults from here — one table, so the pricing selftest can
+# assert every entry prices to a number and a future default-model
+# change cannot silently land unpriced. Local presets keep their
+# defaults in LOCAL_PROVIDER_PRESETS (priced at zero by "*").
+PROVIDER_DEFAULT_MODELS = {
+    "anthropic": "claude-sonnet-4-5",
+    "openai": "gpt-4.1",
+    "gemini": "gemini-3-flash-preview",
+    "moonshot": "kimi-k3",
+    "groq": "openai/gpt-oss-120b",
+    "openrouter": "nvidia/nemotron-3-ultra-550b-a55b:free",
+    "mistral": "codestral-latest",
+    "azure": "gpt-4.1",
+    "bedrock": BEDROCK_DEFAULT_MODEL,
+    "deepseek": "deepseek-chat",
+    "cerebras": "gpt-oss-120b",
+    "fireworks": "accounts/fireworks/models/gpt-oss-120b",
+    "iteracompute": "deepseek/deepseek-v4.1-flash",
+    "xai": "grok-4.7",
+}
+
+
 def _parse_model_list(data):
     """Model ids from an OpenAI-compatible GET /models payload.
 
@@ -22822,7 +22846,9 @@ def _make_provider(provider_name=None, model=None, offline=False):
         key = os.environ.get("ANTHROPIC_API_KEY")
         if not key:
             raise ToolError("ANTHROPIC_API_KEY is not set")
-        return AnthropicProvider(key, model or _model_env() or "claude-sonnet-4-5")
+        return AnthropicProvider(
+            key, model or _model_env()
+            or PROVIDER_DEFAULT_MODELS["anthropic"])
     if provider_name in _OPENAI_COMPAT_PROVIDER_NAMES:
         key = os.environ.get("OPENAI_API_KEY")
         base_url = (os.environ.get("OPENAI_BASE_URL")
@@ -22844,8 +22870,9 @@ def _make_provider(provider_name=None, model=None, offline=False):
             key = "local"
         if not key:
             raise ToolError("OPENAI_API_KEY is not set")
-        return OpenAIProvider(key, model or _model_env() or "gpt-4.1",
-                              base_url)
+        return OpenAIProvider(
+            key, model or _model_env()
+            or PROVIDER_DEFAULT_MODELS["openai"], base_url)
     if provider_name == "gemini":
         key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
         if not key:
@@ -22853,7 +22880,9 @@ def _make_provider(provider_name=None, model=None, offline=False):
             key = _connector_key("custom.gemini")
         if not key:
             raise ToolError("GEMINI_API_KEY is not set")
-        return GeminiProvider(key, model or _model_env() or "gemini-3-flash-preview")
+        return GeminiProvider(
+            key, model or _model_env()
+            or PROVIDER_DEFAULT_MODELS["gemini"])
     if provider_name == "moonshot":
         # Kimi (Moonshot AI) — an OpenAI-compatible API on its own host.
         key = os.environ.get("MOONSHOT_API_KEY")
@@ -22861,7 +22890,9 @@ def _make_provider(provider_name=None, model=None, offline=False):
             key = _connector_key("custom.moonshot")
         if not key:
             raise ToolError("MOONSHOT_API_KEY is not set")
-        prov = OpenAIProvider(key, model or _model_env() or "kimi-k3",
+        prov = OpenAIProvider(
+            key, model or _model_env()
+            or PROVIDER_DEFAULT_MODELS["moonshot"],
                               "https://api.moonshot.ai/v1")
         prov.name = "moonshot"
         return prov
@@ -22873,7 +22904,9 @@ def _make_provider(provider_name=None, model=None, offline=False):
             key = _connector_key("custom.groq")
         if not key:
             raise ToolError("GROQ_API_KEY is not set")
-        prov = OpenAIProvider(key, model or _model_env() or "openai/gpt-oss-120b",
+        prov = OpenAIProvider(
+            key, model or _model_env()
+            or PROVIDER_DEFAULT_MODELS["groq"],
                               "https://api.groq.com/openai/v1")
         prov.name = "groq"
         return prov
@@ -22884,8 +22917,9 @@ def _make_provider(provider_name=None, model=None, offline=False):
             key = _connector_key("custom.openrouter")
         if not key:
             raise ToolError("OPENROUTER_API_KEY is not set")
-        prov = OpenAIProvider(key, model or _model_env()
-                              or "nvidia/nemotron-3-ultra-550b-a55b:free",
+        prov = OpenAIProvider(
+            key, model or _model_env()
+            or PROVIDER_DEFAULT_MODELS["openrouter"],
                               "https://openrouter.ai/api/v1")
         prov.name = "openrouter"
         return prov
@@ -22897,7 +22931,9 @@ def _make_provider(provider_name=None, model=None, offline=False):
             key = _connector_key("custom.mistral")
         if not key:
             raise ToolError("MISTRAL_API_KEY is not set")
-        prov = OpenAIProvider(key, model or _model_env() or "codestral-latest",
+        prov = OpenAIProvider(
+            key, model or _model_env()
+            or PROVIDER_DEFAULT_MODELS["mistral"],
                               "https://api.mistral.ai/v1")
         prov.name = "mistral"
         return prov
@@ -22915,7 +22951,8 @@ def _make_provider(provider_name=None, model=None, offline=False):
                 "AZURE_OPENAI_ENDPOINT is not set (e.g. "
                 "https://<resource>.openai.azure.com)")
         deployment = (model or os.environ.get("AZURE_OPENAI_DEPLOYMENT")
-                      or _model_env() or "gpt-4.1")
+                      or _model_env()
+                      or PROVIDER_DEFAULT_MODELS["azure"])
         return AzureOpenAIProvider(
             key, deployment, endpoint,
             os.environ.get("AZURE_OPENAI_API_VERSION")
@@ -22933,7 +22970,7 @@ def _make_provider(provider_name=None, model=None, offline=False):
         return BedrockProvider(
             access_key, secret_key,
             model or os.environ.get("BEDROCK_MODEL_ID") or _model_env()
-            or BEDROCK_DEFAULT_MODEL,
+            or PROVIDER_DEFAULT_MODELS["bedrock"],
             region, os.environ.get("AWS_SESSION_TOKEN"))
     if provider_name == "deepseek":
         # DeepSeek — an OpenAI-compatible API on its own host.
@@ -22942,7 +22979,9 @@ def _make_provider(provider_name=None, model=None, offline=False):
             key = _connector_key("custom.deepseek")
         if not key:
             raise ToolError("DEEPSEEK_API_KEY is not set")
-        prov = OpenAIProvider(key, model or _model_env() or "deepseek-chat",
+        prov = OpenAIProvider(
+            key, model or _model_env()
+            or PROVIDER_DEFAULT_MODELS["deepseek"],
                               "https://api.deepseek.com/v1")
         prov.name = "deepseek"
         return prov
@@ -22956,7 +22995,9 @@ def _make_provider(provider_name=None, model=None, offline=False):
             key = _connector_key("custom.cerebras")
         if not key:
             raise ToolError("CEREBRAS_API_KEY is not set")
-        prov = OpenAIProvider(key, model or _model_env() or "gpt-oss-120b",
+        prov = OpenAIProvider(
+            key, model or _model_env()
+            or PROVIDER_DEFAULT_MODELS["cerebras"],
                               "https://api.cerebras.ai/v1")
         prov.name = "cerebras"
         return prov
@@ -22972,8 +23013,9 @@ def _make_provider(provider_name=None, model=None, offline=False):
             key = _connector_key("custom.fireworks")
         if not key:
             raise ToolError("FIREWORKS_API_KEY is not set")
-        prov = OpenAIProvider(key, model or _model_env()
-                              or "accounts/fireworks/models/gpt-oss-120b",
+        prov = OpenAIProvider(
+            key, model or _model_env()
+            or PROVIDER_DEFAULT_MODELS["fireworks"],
                               "https://api.fireworks.ai/inference/v1")
         prov.name = "fireworks"
         return prov
@@ -22989,8 +23031,9 @@ def _make_provider(provider_name=None, model=None, offline=False):
             key = _connector_key("custom.iteracompute")
         if not key:
             raise ToolError("ITERACOMPUTE_API_KEY is not set")
-        prov = OpenAIProvider(key, model or _model_env()
-                              or "deepseek/deepseek-v4.1-flash",
+        prov = OpenAIProvider(
+            key, model or _model_env()
+            or PROVIDER_DEFAULT_MODELS["iteracompute"],
                               "https://api.iteracompute.com/v1")
         prov.name = "iteracompute"
         return prov
@@ -23001,7 +23044,9 @@ def _make_provider(provider_name=None, model=None, offline=False):
             key = _connector_key("custom.xai")
         if not key:
             raise ToolError("XAI_API_KEY is not set")
-        prov = OpenAIProvider(key, model or _model_env() or "grok-4.7",
+        prov = OpenAIProvider(
+            key, model or _model_env()
+            or PROVIDER_DEFAULT_MODELS["xai"],
                               "https://api.x.ai/v1")
         prov.name = "xai"
         return prov
@@ -29328,6 +29373,55 @@ DEFAULT_PRICES = {
         "mistral-large-latest": {"input": 2.0, "output": 6.0, "cached_input": 2.0},
         "mistral-medium-latest": {"input": 0.40, "output": 2.0, "cached_input": 0.40},
         "mistral-small-latest": {"input": 0.10, "output": 0.30, "cached_input": 0.10},
+    },
+    # Issue #629: the remaining hosted providers' default models.
+    # List prices checked 2026-12-18; where a provider tiers its
+    # prices, the row is the standard tier and says so — the estimate
+    # caveat above applies, and config overrides still win.
+    "deepseek": {
+        # deepseek-chat routes to DeepSeek V4.1 Flash; peak rates
+        # (off-peak is half on every column).
+        "deepseek-chat": {"input": 0.30, "output": 1.20,
+                          "cached_input": 0.006},
+    },
+    "cerebras": {
+        # No published cached-input discount: cached bills full price.
+        "gpt-oss-120b": {"input": 0.35, "output": 0.75,
+                          "cached_input": 0.35},
+    },
+    "fireworks": {
+        # Standard serverless tier (Priority is 1.2x).
+        "accounts/fireworks/models/gpt-oss-120b": {
+            "input": 0.15, "output": 0.60, "cached_input": 0.015},
+    },
+    "xai": {
+        # Prompts under 200K tokens; at/above 200K every column
+        # doubles for the whole request.
+        "grok-4.7": {"input": 2.0, "output": 6.0, "cached_input": 0.50},
+    },
+    "azure": {
+        # Global Standard deployment (Data Zone / Regional are 1.1x).
+        "gpt-4.1": {"input": 2.0, "output": 8.0, "cached_input": 0.50},
+    },
+    "bedrock": {
+        # The default is the US cross-Region profile, which carries
+        # the 10% regional premium over the global $3/$15/$0.30.
+        "us.anthropic.claude-sonnet-4-5-20250929-v1:0": {
+            "input": 3.30, "output": 16.50, "cached_input": 0.33},
+        "anthropic.claude-sonnet-4-5-20250929-v1:0": {
+            "input": 3.0, "output": 15.0, "cached_input": 0.30},
+        "global.anthropic.claude-sonnet-4-5-20250929-v1:0": {
+            "input": 3.0, "output": 15.0, "cached_input": 0.30},
+    },
+    "openrouter": {
+        # The default model is a ":free" route (also priced by the
+        # suffix rule in _price_for); the row makes it explicit.
+        "nvidia/nemotron-3-ultra-550b-a55b:free": {
+            "input": 0.0, "output": 0.0, "cached_input": 0.0},
+    },
+    "iteracompute": {
+        "deepseek/deepseek-v4.1-flash": {
+            "input": 0.14, "output": 0.55, "cached_input": 0.006},
     },
     "ollama": {"*": {"input": 0.0, "output": 0.0, "cached_input": 0.0}},
     "lmstudio": {"*": {"input": 0.0, "output": 0.0, "cached_input": 0.0}},
