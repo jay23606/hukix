@@ -646,6 +646,17 @@ additions block containing only the scan facts the file does not
 already state, and appends it on confirmation. Run `/init` again
 after the project changes shape to pick up new commands or layout.
 
+Hukix also writes local state under `.hukix/` that must not be
+committed: the semantic index (`.hukix/semantic-index.json`, which
+embeds chunks of your source), detached runs (`.hukix/runs/`),
+automations (`.hukix/automations/`), auto-memory, the error diary,
+the decision log, silent tests, the generated wiki and browser
+screenshots. On `/init` and on `build_index`, Hukix appends
+`.gitignore` entries for those state paths (only the ones missing;
+existing entries are kept). Shareable project config stays
+trackable: `.hukix/skills/`, `.hukix/commands/`, `.hukix/agents/`
+and `.hukix/plugins/` are safe to commit and are never gitignored.
+
 `INTENT.md` (Memory Code v1, issue #343) is the companion statement
 of *why* the project exists and what must not change. The root file
 loads with the project memory (above); a `.hukix/INTENT.md`
