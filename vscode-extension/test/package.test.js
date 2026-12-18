@@ -72,3 +72,12 @@ test("package.json carries marketplace source/support metadata", () => {
   assert.deepEqual(pkg.bugs, { url: "https://github.com/loophalt/hukix/issues" });
   assert.ok(Array.isArray(pkg.keywords) && pkg.keywords.includes("hukix"));
 });
+
+test("package.json declares extraArgs/offline/plan/reuseTerminal settings", () => {
+  const props = pkg.contributes.configuration.properties;
+  assert.deepEqual(props["hukix.extraArgs"].default, []);
+  assert.equal(props["hukix.extraArgs"].type, "array");
+  assert.equal(props["hukix.offline"].default, false);
+  assert.equal(props["hukix.plan"].default, false);
+  assert.equal(props["hukix.reuseTerminal"].default, true);
+});

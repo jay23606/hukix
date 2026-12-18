@@ -1,0 +1,1 @@
+- VS Code extension reuses the named Hukix terminal while it is still alive (configurable via `hukix.reuseTerminal`) and adds `hukix.extraArgs` plus `hukix.offline`/`hukix.plan` toggles, quoted like other launch arguments (fixes #650). Adds 3 extension tests; no selftests added.
