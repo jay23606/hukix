@@ -1,0 +1,1 @@
+- `repo_diagram` no longer reads every source file fully: files over a 1 MiB cap (matching the other scanners) stay listed as components but their imports are not scanned, and the output reports the skipped files instead of silently dropping their edges (fixes #644). Adds `test_repo_diagram_skips_oversized_source_file` with an oversized fixture.
