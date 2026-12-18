@@ -1,0 +1,1 @@
+- Hardened CI: the selftest workflow now declares top-level `permissions: contents: read`, every action is pinned to a full commit SHA (with version comment), and `.github/dependabot.yml` keeps the `github-actions` pins fresh weekly. Selftest guards all three (fixes #663).
