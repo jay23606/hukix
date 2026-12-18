@@ -22153,11 +22153,12 @@ def _is_loopback_url(url):
         return False
 
 
-# Provider names that are always hosted: their endpoint is fixed in
-# code (or a vendor host), never a local server (issue #389).
-HOSTED_PROVIDER_NAMES = frozenset({
-    "anthropic", "gemini", "moonshot", "groq", "openrouter", "mistral",
-    "deepseek", "cerebras", "iteracompute"})
+# Every provider name --provider and the config "provider" key accept.
+CONFIG_PROVIDERS = {"anthropic", "openai", "openai-compatible", "compatible",
+                    "ollama", "lmstudio", "llamacpp", "vllm", "gemini",
+                    "moonshot", "groq", "openrouter", "mistral", "deepseek",
+                    "cerebras", "fireworks", "iteracompute", "azure",
+                    "bedrock", "xai"}
 
 # Provider names that can be local when their base URL is loopback:
 # the generic OpenAI-compatible route (issue #389).
@@ -22215,6 +22216,18 @@ LOCAL_PROVIDER_PRESETS = {
              "base_url_env": "VLLM_BASE_URL",
              "default_model": "local-model"},
 }
+
+
+# Provider names that are always hosted: their endpoint is fixed in
+# code (or a vendor host), never a local server (issue #389).
+# Derived, not listed (issue #625): every CONFIG_PROVIDERS entry that
+# is neither a local preset nor an OpenAI-compatible name is hosted,
+# so a newly added provider is refused by --offline (and by offline
+# config validation) until it is deliberately classified local or
+# compatible, instead of silently slipping through a stale list.
+HOSTED_PROVIDER_NAMES = frozenset(
+    CONFIG_PROVIDERS - set(LOCAL_PROVIDER_PRESETS)
+    - set(_OPENAI_COMPAT_PROVIDER_NAMES))
 
 
 def _parse_model_list(data):
@@ -28910,13 +28923,6 @@ def run_friendly_review(provider, ctx, base=""):
     if not text:
         raise ToolError("the model returned an empty review")
     return text
-
-
-CONFIG_PROVIDERS = {"anthropic", "openai", "openai-compatible", "compatible",
-                    "ollama", "lmstudio", "llamacpp", "vllm", "gemini",
-                    "moonshot", "groq", "openrouter", "mistral", "deepseek",
-                    "cerebras", "fireworks", "iteracompute", "azure",
-                    "bedrock", "xai"}
 
 
 def _usage_int(value):
