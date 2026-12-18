@@ -11,6 +11,7 @@ const {
   buildLaunchCommand,
   buildSelectionPrompt,
   detectShellType,
+  findReusableTerminal,
   shellQuote,
 } = require("./helpers");
 
@@ -37,10 +38,17 @@ function terminalShellType() {
 
 function launch(extraArgs, name) {
   const cfg = vscode.workspace.getConfiguration("hukix");
-  const terminal = vscode.window.createTerminal({
-    name: name || "Hukix",
-    cwd: workspaceCwd(),
-  });
+  const terminalName = name || "Hukix";
+  // Reuse the named terminal while it is still alive (issue #650) so
+  // a day of commands does not litter the panel with Hukix terminals;
+  // hukix.reuseTerminal=false restores a fresh terminal per launch.
+  const terminal =
+    (cfg.get("reuseTerminal") !== false &&
+      findReusableTerminal(vscode.window.terminals, terminalName)) ||
+    vscode.window.createTerminal({
+      name: terminalName,
+      cwd: workspaceCwd(),
+    });
   terminal.sendText(
     buildLaunchCommand(
       cfg.get("command"),
