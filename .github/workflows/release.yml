@@ -1,0 +1,79 @@
+# Release automation (issue #666): pushing a v* tag (or dispatching
+# manually with the tag to release) verifies the version strings,
+# collects the changelog fragments, runs the selftest, builds the
+# sdist and wheel, attests build provenance, and publishes a GitHub
+# release with the artefacts. PyPI publishing stays off until a
+# maintainer configures trusted publishing and sets the repository
+# variable PUBLISH_TO_PYPI=true.
+name: release
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, e.g. v0.10.8 (must match the version in pyproject.toml and hukix.py)"
+        required: true
+        type: string
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Resolve release tag
+        id: tag
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Verify version sync
+        run: python3 scripts/check_version_sync.py --tag "${{ steps.tag.outputs.tag }}"
+      - name: Collect changelog fragments
+        run: |
+          python3 scripts/collect_changelog.py --check
+          python3 scripts/collect_changelog.py
+      - name: Run selftest
+        run: python3 -m unittest tests.selftest
+      - name: Build sdist and wheel
+        run: |
+          python3 -m pip install "build==1.2.2"
+          python3 -m build
+          cd dist && sha256sum * > SHA256SUMS
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "dist/*"
+      - name: Extract release notes
+        run: |
+          awk '/^## Unreleased/{flag=1; next} /^## /{flag=0} flag' \
+            CHANGELOG.md > release-notes.md
+          test -s release-notes.md || echo "Release ${{ steps.tag.outputs.tag }}" > release-notes.md
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ steps.tag.outputs.tag }}" dist/* \
+            --title "Hukix ${{ steps.tag.outputs.tag }}" \
+            --notes-file release-notes.md
+      - name: Publish to PyPI (trusted publishing)
+        if: vars.PUBLISH_TO_PYPI == 'true'
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/

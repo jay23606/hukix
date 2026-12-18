@@ -17279,6 +17279,39 @@ class TestCiWorkflow(unittest.TestCase):
         self.assertIn("[tool.mypy]", pyproject)
 
 
+    def test_release_workflow_and_version_sync(self):
+        # Release automation (issue #666): a tag-triggered workflow
+        # that verifies version sync, collects fragments, builds and
+        # publishes with provenance; the sync script itself agrees
+        # with the tree and rejects a mismatched tag.
+        workflow = (REPO_ROOT / ".github" / "workflows"
+                    / "release.yml").read_text(encoding="utf-8")
+        for needle in ('tags: ["v*"]', "workflow_dispatch",
+                       "check_version_sync.py",
+                       "collect_changelog.py",
+                       "python3 -m unittest tests.selftest",
+                       "python3 -m build",
+                       "attest-build-provenance",
+                       "gh release create",
+                       "PUBLISH_TO_PYPI"):
+            self.assertIn(needle, workflow, needle)
+        script = str(REPO_ROOT / "scripts" / "check_version_sync.py")
+        ok = subprocess.run([sys.executable, script, "--tag",
+                             "v" + la.VERSION],
+                            capture_output=True, text=True)
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        self.assertIn("version sync OK", ok.stdout)
+        bad = subprocess.run([sys.executable, script, "--tag",
+                              "v0.0.0"],
+                             capture_output=True, text=True)
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn("does not match", bad.stdout)
+        contributing = (REPO_ROOT / "CONTRIBUTING.md").read_text(
+            encoding="utf-8")
+        self.assertIn("## Releasing", contributing)
+        self.assertIn("check_version_sync.py", contributing)
+
+
 class TestContributing(unittest.TestCase):
     # CONTRIBUTING.md and the issue/PR templates are the first thing a
     # new contributor reads; if they drift from the repo they mislead

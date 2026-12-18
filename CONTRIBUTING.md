@@ -76,5 +76,26 @@ pull request against `main`.
 - The PR template asks for a summary, the linked issue, and the tests
   you ran — fill it in, including the selftest result.
 
+## Releasing
+
+Releases are automated by `.github/workflows/release.yml` (issue
+#666); the maintainer checklist is:
+
+1. Bump the version in both places — `version` in `pyproject.toml`
+   and `VERSION` in `hukix.py` — and merge that change to `main`.
+   `python3 scripts/check_version_sync.py` verifies the two agree.
+2. Tag the release commit and push the tag: `git tag vX.Y.Z &&
+   git push origin vX.Y.Z` (or dispatch the release workflow
+   manually with the tag).
+3. The workflow verifies the tag matches the version strings,
+   collects the `changes/` fragments into `CHANGELOG.md`, runs the
+   selftest, builds the sdist and wheel with checksums, attests
+   build provenance, and publishes a GitHub release whose notes are
+   the collected Unreleased section.
+4. PyPI publishing is opt-in: configure trusted publishing for the
+   project on PyPI, then set the repository variable
+   `PUBLISH_TO_PYPI=true`; the workflow's final step publishes
+   `dist/` with no stored token.
+
 By contributing you agree that your contribution is licensed under
 the project's MIT license.
