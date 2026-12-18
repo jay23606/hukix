@@ -1,0 +1,1 @@
+- `scaffold_project` now rolls back the files and directories it created when a write fails midway, so no half-written project blocks a retry (fixes #634). Adds 1 selftest injecting a mid-scaffold write failure and verifying the retry succeeds.
