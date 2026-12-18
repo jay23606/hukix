@@ -17128,6 +17128,17 @@ class TestCiWorkflow(unittest.TestCase):
                        "3.10–3.14"):
             self.assertIn(needle, ci, needle)
 
+    def test_workflow_runs_ruff_and_mypy(self):
+        workflow = (REPO_ROOT / ".github" / "workflows"
+                    / "selftest.yml").read_text(encoding="utf-8")
+        self.assertIn("lint:", workflow)
+        self.assertIn("ruff check", workflow)
+        self.assertIn("mypy", workflow)
+        pyproject = (REPO_ROOT / "pyproject.toml").read_text(
+            encoding="utf-8")
+        self.assertIn("[tool.ruff]", pyproject)
+        self.assertIn("[tool.mypy]", pyproject)
+
 
 class TestContributing(unittest.TestCase):
     # CONTRIBUTING.md and the issue/PR templates are the first thing a
