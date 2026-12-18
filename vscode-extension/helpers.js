@@ -148,17 +148,22 @@ function buildSelectionPrompt({ question, filePath, startLine, endLine, code }) 
   const range =
     startLine === endLine ? `line ${startLine}` : `lines ${startLine}-${endLine}`;
   const where = hasRange ? `${path} (${range})` : path;
-  const selected = String(code == null ? "" : code)
+  const rawSelected = String(code == null ? "" : code)
     .replace(/\r\n?/g, "\n")
     .replace(/\n$/, "");
+  const limit = 20000;
+  const selected = rawSelected.length > limit
+    ? rawSelected.slice(0, limit) + "\n[Selection truncated to 20000 characters.]"
+    : rawSelected;
+  const fence = "`".repeat(Math.max(3, ...Array.from(rawSelected.matchAll(/`+/g), (m) => m[0].length + 1)));
   return [
     `Please answer this question about ${where}:`,
     "",
     String(question == null ? "" : question),
     "",
-    "```",
+    fence,
     selected,
-    "```",
+    fence,
   ].join("\n");
 }
 
