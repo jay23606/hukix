@@ -8,7 +8,9 @@ const {
   baseArgs,
   buildLaunchCommand,
   buildSelectionPrompt,
+  configExtraArgs,
   detectShellType,
+  findReusableTerminal,
   launchArgs,
   quoteCommand,
   selectionPromptArg,
@@ -300,4 +302,30 @@ test("buildLaunchCommand quotes a metacharacter command and unsafe extra args", 
     buildLaunchCommand("hukix", config(), ["- fix the bug"], "linux", "posix"),
     "hukix '- fix the bug'"
   );
+});
+
+test("offline/plan toggles and extraArgs reach the launch command, quoted", () => {
+  const cfg = config({ offline: true, plan: true, extraArgs: ["--yes", "two words", "--x;evil"] });
+  assert.deepEqual(baseArgs(cfg), ["--offline", "--plan", "--yes", "two words", "--x;evil"]);
+  assert.equal(
+    buildLaunchCommand("hukix", cfg, ["--review"], "linux", "posix"),
+    "hukix --offline --plan --yes 'two words' '--x;evil' --review"
+  );
+  assert.equal(
+    buildLaunchCommand("hukix", cfg, [], "win32", "cmd"),
+    'hukix --offline --plan --yes "two words" "--x;evil"'
+  );
+  // Toggles off and a malformed extraArgs setting add nothing.
+  assert.deepEqual(baseArgs(config({ offline: false, plan: false, extraArgs: "--yes" })), []);
+  assert.deepEqual(configExtraArgs(config({ extraArgs: ["--yes", "", 42, null] })), ["--yes"]);
+});
+
+test("findReusableTerminal returns only a live terminal with the name", () => {
+  const live = { name: "Hukix" };
+  const dead = { name: "Hukix", exitStatus: { code: 0 } };
+  const other = { name: "Hukix Build" };
+  assert.equal(findReusableTerminal([dead, other, live], "Hukix"), live);
+  assert.equal(findReusableTerminal([dead, other], "Hukix"), undefined);
+  assert.equal(findReusableTerminal([], "Hukix"), undefined);
+  assert.equal(findReusableTerminal(undefined, "Hukix"), undefined);
 });
