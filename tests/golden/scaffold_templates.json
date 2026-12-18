@@ -1,6 +1,6 @@
 {
   "astro": {
-    ".gitignore": "c760594e89b7b78ec030eb86107c075f9d8177fa7987881c04ff6ea47d5d40cc",
+    ".gitignore": "d2ea4cf8a801f6998d6324d350091928205b57b0befe1da91d012cd165b19a80",
     "README.md": "c4ded8202ed1ab80eb7d9b80ba38130129d4affb5dc97b600626abecb4ab3c60",
     "astro.config.mjs": "798588989ee6c06dff6d284a53901e260829c9b4f5ea7ed4bc37981a465cde3b",
     "package.json": "9e8f43e87be1d6af0fd2e76f89919a43384138d0d324ea94e278f56e5a1b2aa7",
@@ -29,7 +29,7 @@
     "styles.css": "666bcf20b69e77e0b456bce93c7f1713b9b075e278e33baf11c297826d35b60a"
   },
   "django": {
-    ".gitignore": "95d4775f1b16a1c91c46dff7f2cf212682e03fa9abb53bbd376f41fd63678570",
+    ".gitignore": "102b47b45760c8239986884cce35e98216dfad6b55328e25e47e0993762a84d2",
     "README.md": "2306b9a4627414903c5f307c850d26f2df5e980e5b7dd5b0db84e21e819306df",
     "config/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "config/settings.py": "8a56a0a71d14fa0532df5645360208dc7152e60a5862359ab3e5788f198cd429",
@@ -95,7 +95,7 @@
     "styles.css": "c125cd101598425fbde34579fdfd5248009a665026fadc03c8826b386534c16f"
   },
   "sveltekit": {
-    ".gitignore": "f97f85b0e91f15c9a45517c5fc6404f218c97f101353ed64d8ad644539fcb92d",
+    ".gitignore": "a944cf127e00df80ef6c2471fd5fc6e205bbdc36485436b1803c45c53cb620e4",
     "README.md": "0089f76d4b6da4e69cfdfe1e10dc8b7cdc63dbd1e600886588823bb8cadf713c",
     "package.json": "491dae42caba26627cc5ba48c6472c9b3ef09b39f7103f80afbb2f87c6f494ff",
     "src/app.html": "604c79659ed086206c2a5ce041d24128a1a872973c9d4c08e8182e18d816a571",
@@ -107,7 +107,7 @@
     "vite.config.js": "f4b4540d12ade130e001856bdfcd9a0b7b9d5dbf8a4c27fd49802cf12d125487"
   },
   "vite-react": {
-    ".gitignore": "790e3169bc19b046fe55ba1da6d13b976c28363c8c00462a2195fe5faf260910",
+    ".gitignore": "902d3e9b8ac3e72a306c25a9d6b29e746f0fad3a6cca06d98c3bf7f853786b8a",
     "README.md": "59f165aa4faaf90efd3f669ca199cd5e001ca403109345e1f0b3389fceb86d7b",
     "index.html": "e1bc7a12ba6efd864693733c63abdd51a0c96a440522f66de64744b7da30dbe4",
     "package.json": "6311eb11ff2eabdbc33906d0fdf7569aeef39c96b7c085f11014b30e477e701f",

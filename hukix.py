@@ -6222,6 +6222,61 @@ def _glob_to_regex(pat):
     return "".join(out)
 
 
+# Hukix state that must never be committed (issue #660): the semantic
+# index embeds chunks of the user's source, and runs/automations/
+# memory/diary files are session artefacts. Shareable project config
+# under .hukix/ — skills/, commands/, agents/, plugins/ — is
+# deliberately not listed, so it stays trackable.
+HUKIX_STATE_GITIGNORE_ENTRIES = (
+    ".hukix/semantic-index.json",
+    ".hukix/runs/",
+    ".hukix/automations/",
+    ".hukix/memory.md",
+    ".hukix/error-diary.md",
+    ".hukix/decisions.md",
+    ".hukix/silent-tests/",
+    ".hukix/silent-helper.json",
+    ".hukix/wiki/",
+    ".hukix/browser/",
+)
+
+
+def ensure_hukix_state_gitignored(root):
+    """Append missing Hukix state entries to ``root/.gitignore`` (#660).
+
+    Returns the entries added (empty when everything was already
+    covered, including a blanket ``.hukix/`` the user wrote
+    themselves). Existing .gitignore content is preserved; only the
+    missing entries are appended, under a comment naming the
+    shareable paths that stay trackable.
+    """
+    gitignore = Path(root) / ".gitignore"
+    try:
+        existing = gitignore.read_text(encoding="utf-8",
+                                       errors="replace")
+    except OSError:
+        existing = ""
+    present = {line.strip() for line in existing.splitlines()}
+    if ".hukix/" in present or ".hukix" in present:
+        return []
+    missing = [entry for entry in HUKIX_STATE_GITIGNORE_ENTRIES
+               if entry not in present]
+    if not missing:
+        return []
+    block = ("# Hukix local state — do not commit (the semantic index "
+             "embeds\n"
+             "# source chunks). Shareable .hukix/skills, commands, "
+             "agents and\n"
+             "# plugins stay trackable.\n"
+             + "\n".join(missing) + "\n")
+    if existing and not existing.endswith("\n"):
+        existing += "\n"
+    if existing:
+        existing += "\n"
+    _atomic_write_text(gitignore, existing + block)
+    return missing
+
+
 def _gitignore_rules(root):
     """Parse the project-root .gitignore into (negated, dir_only, regex) rules.
 
@@ -10733,6 +10788,11 @@ def _semantic_project_files(ctx):
             keep.append(d)
         dirnames[:] = keep
         for fn in sorted(filenames):
+            if fn == ".gitignore" and str(rel_dir) == ".":
+                # Ignore rules, not source; build_index itself
+                # appends Hukix state entries to it (#660), so
+                # indexing it would re-embed on every refresh.
+                continue
             f = Path(dirpath) / fn
             if not _within_root(ctx.root, f.resolve()):
                 continue
@@ -10763,6 +10823,11 @@ def build_semantic_index(ctx, embed_fn=None):
     if embed_fn is None:
         raise ToolError(_NO_EMBEDDING_PROVIDER)
     model = getattr(embed_fn, "model", None)
+    # The index embeds source chunks; make sure it cannot be
+    # committed by a routine `git add .` (issue #660). Done before
+    # the scan so the .gitignore this creates is indexed in the
+    # same build instead of looking like a change on the next one.
+    gitignore_added = ensure_hukix_state_gitignored(ctx.root)
     old = _load_semantic_index(ctx) or {}
     old_files = old.get("files") or {}
     if old.get("model") != model:
@@ -10801,6 +10866,7 @@ def build_semantic_index(ctx, embed_fn=None):
     _atomic_write_json(path, index, indent=None, newline=False)
     return {"files": len(files), "reused": reused, "embedded": embedded,
             "chunks": sum(len(f["chunks"]) for f in files.values()),
+            "gitignore_added": gitignore_added,
             "path": SEMANTIC_INDEX_REL.as_posix()}
 
 
@@ -10811,10 +10877,14 @@ def tool_build_index(ctx, embed_fn=None):
         if str(e) == _NO_EMBEDDING_PROVIDER:
             return _NO_EMBEDDING_PROVIDER
         raise
-    return ("semantic index built at %s: %d files, %d chunks "
-            "(%d files re-embedded, %d unchanged and reused)"
-            % (stats["path"], stats["files"], stats["chunks"],
-               stats["embedded"], stats["reused"]))
+    result = ("semantic index built at %s: %d files, %d chunks "
+              "(%d files re-embedded, %d unchanged and reused)"
+              % (stats["path"], stats["files"], stats["chunks"],
+                 stats["embedded"], stats["reused"]))
+    if stats.get("gitignore_added"):
+        result += ("; added Hukix state entries to .gitignore so the "
+                   "index is not committed")
+    return result
 
 
 def _cosine(a, b):
@@ -11861,7 +11931,7 @@ main {
   padding: 0 1rem;
 }
 """,
-        ".gitignore": "node_modules/\ndist/\n",
+        ".gitignore": "node_modules/\ndist/\n.hukix/semantic-index.json\n.hukix/runs/\n.hukix/automations/\n.hukix/memory.md\n.hukix/error-diary.md\n.hukix/decisions.md\n.hukix/silent-tests/\n.hukix/silent-helper.json\n.hukix/wiki/\n.hukix/browser/\n",
         "README.md": "# {{NAME}}\n\nVite + React single-page app scaffolded by Hukix.\n\n```bash\nnpm install\nnpm run dev\n```\n\nBuild for production with `npm run build` and preview the build with `npm run preview`.\n",
     }
 
@@ -11969,7 +12039,7 @@ export default defineConfig({ plugins: [sveltekit()] });
 </style>
 """,
         "static/robots.txt": "User-agent: *\nAllow: /\n",
-        ".gitignore": "node_modules/\n.svelte-kit/\nbuild/\n",
+        ".gitignore": "node_modules/\n.svelte-kit/\nbuild/\n.hukix/semantic-index.json\n.hukix/runs/\n.hukix/automations/\n.hukix/memory.md\n.hukix/error-diary.md\n.hukix/decisions.md\n.hukix/silent-tests/\n.hukix/silent-helper.json\n.hukix/wiki/\n.hukix/browser/\n",
         "README.md": "# {{NAME}}\n\nSvelteKit app scaffolded by Hukix.\n\n```bash\nnpm install\nnpm run dev\n```\n\nBuild for production with `npm run build` and preview the build with `npm run preview`. The scaffold uses `@sveltejs/adapter-auto`; swap in the adapter for your host before deploying.\n",
     }
 
@@ -12058,7 +12128,7 @@ def index(request):
 </html>
 """,
         "requirements.txt": "Django>=5.0\n",
-        ".gitignore": "__pycache__/\n*.pyc\ndb.sqlite3\n.env\n",
+        ".gitignore": "__pycache__/\n*.pyc\ndb.sqlite3\n.env\n.hukix/semantic-index.json\n.hukix/runs/\n.hukix/automations/\n.hukix/memory.md\n.hukix/error-diary.md\n.hukix/decisions.md\n.hukix/silent-tests/\n.hukix/silent-helper.json\n.hukix/wiki/\n.hukix/browser/\n",
         "README.md": "# {{NAME}}\n\nDjango app scaffolded by Hukix.\n\n```bash\npip install -r requirements.txt\npython manage.py migrate\npython manage.py runserver\n```\n\nSet `DJANGO_SECRET_KEY` and `DJANGO_DEBUG=0` in the environment before deploying.\n",
     }
 
@@ -12120,7 +12190,7 @@ import Base from "../layouts/Base.astro";
 </Base>
 """,
         "public/robots.txt": "User-agent: *\nAllow: /\nSitemap: /sitemap-index.xml\n",
-        ".gitignore": "node_modules/\ndist/\n.astro/\n",
+        ".gitignore": "node_modules/\ndist/\n.astro/\n.hukix/semantic-index.json\n.hukix/runs/\n.hukix/automations/\n.hukix/memory.md\n.hukix/error-diary.md\n.hukix/decisions.md\n.hukix/silent-tests/\n.hukix/silent-helper.json\n.hukix/wiki/\n.hukix/browser/\n",
         "README.md": "# {{NAME}}\n\nAstro site scaffolded by Hukix (zero JS by default, SEO-ready layout).\n\n```bash\nnpm install\nnpm run dev\n```\n\nBefore deploying, set `site` in `astro.config.mjs` to your production URL; add `@astrojs/sitemap` for a generated sitemap (robots.txt already points at `/sitemap-index.xml`).\n",
     }
 
@@ -25618,6 +25688,11 @@ def draft_init_memory(root, facts=None):
         lines.append("## %s" % section)
         lines.extend("- %s" % item for item in items)
         lines.append("")
+    lines.append("Hukix local state under `.hukix/` is listed in "
+                 "`.gitignore` so it is not committed; shareable "
+                 "`.hukix/skills`, `commands`, `agents` and `plugins` "
+                 "stay trackable.")
+    lines.append("")
     lines.append("Drafted by `/init` from a project scan — every line "
                  "above was verified on disk. Edit freely; delete "
                  "what is wrong and add what the scan cannot see "
@@ -25673,6 +25748,10 @@ def run_init(ctx, input_fn=None):
                                                    encoding="utf-8")
         print("Wrote HUKIX.md. It loads as project memory from "
               "the next turn.")
+        if ensure_hukix_state_gitignored(ctx.root):
+            print("Added Hukix state entries to .gitignore "
+                  "(shareable .hukix/skills, commands, agents and "
+                  "plugins stay trackable).")
         return True
     additions = propose_init_additions(
         _init_read_text(existing, limit=1 << 20), facts)
@@ -25695,6 +25774,10 @@ def run_init(ctx, input_fn=None):
     with open(existing, "a", encoding="utf-8") as f:
         f.write("\n" + additions)
     print("Appended the scan additions to %s." % existing.name)
+    if ensure_hukix_state_gitignored(ctx.root):
+        print("Added Hukix state entries to .gitignore "
+              "(shareable .hukix/skills, commands, agents and "
+              "plugins stay trackable).")
     return True
 
 
