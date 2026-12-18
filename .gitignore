@@ -14,3 +14,17 @@ worktrees/
 node_modules/
 dist/
 *.vsix
+
+# Hukix local state — do not commit (the semantic index embeds
+# source chunks). Shareable .hukix/skills, commands, agents and
+# plugins stay trackable.
+.hukix/semantic-index.json
+.hukix/runs/
+.hukix/automations/
+.hukix/memory.md
+.hukix/error-diary.md
+.hukix/decisions.md
+.hukix/silent-tests/
+.hukix/silent-helper.json
+.hukix/wiki/
+.hukix/browser/
