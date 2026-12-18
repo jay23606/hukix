@@ -105,13 +105,34 @@ function quoteCommand(command, platform = process.platform, shellType) {
   return shell === "powershell" ? "& " + quoted : quoted;
 }
 
+// Extra CLI arguments from the hukix.extraArgs setting: an array of
+// strings, each delivered as one argv entry. Non-string or empty
+// entries (workspace settings can hold anything) are dropped.
+function configExtraArgs(config) {
+  const extra = config.get("extraArgs");
+  if (!Array.isArray(extra)) return [];
+  return extra.filter((arg) => typeof arg === "string" && arg !== "");
+}
+
 function baseArgs(config) {
   const args = [];
   const provider = config.get("provider");
   const model = config.get("model");
   if (PROVIDERS.includes(provider)) args.push("--provider", provider);
   if (model) args.push("--model", model);
+  if (config.get("offline")) args.push("--offline");
+  if (config.get("plan")) args.push("--plan");
+  args.push(...configExtraArgs(config));
   return args;
+}
+
+// The still-alive terminal with this name, if any (issue #650): a
+// terminal whose shell has exited carries an exitStatus, and sending
+// text to it would go nowhere, so it never counts as reusable.
+function findReusableTerminal(terminals, name) {
+  return (terminals || []).find(
+    (terminal) => terminal && terminal.name === name && terminal.exitStatus === undefined
+  );
 }
 
 function launchArgs(command, config, extraArgs = []) {
@@ -131,7 +152,9 @@ function buildLaunchCommand(command, config, extraArgs = [], platform = process.
     parts.push("--provider", shellQuote(provider, platform, shell));
   }
   if (model) parts.push("--model", shellQuote(model, platform, shell));
-  for (const arg of extraArgs || []) {
+  if (config.get("offline")) parts.push("--offline");
+  if (config.get("plan")) parts.push("--plan");
+  for (const arg of configExtraArgs(config).concat(extraArgs || [])) {
     const value = String(arg);
     // Only a plain flag ("--review", "-h") may pass bare; anything else
     // starting with "-" (a prompt, or "--x;evil") is quoted like any
@@ -176,7 +199,9 @@ module.exports = {
   baseArgs,
   buildLaunchCommand,
   buildSelectionPrompt,
+  configExtraArgs,
   detectShellType,
+  findReusableTerminal,
   launchArgs,
   quoteCommand,
   selectionPromptArg,
