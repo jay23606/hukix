@@ -4820,8 +4820,6 @@ class TestV03Features(unittest.TestCase):
         script = (root / "script.js").read_text(encoding="utf-8")
         self.assertIn(r"console.log('Bob\'s \u003cBakery> & \"Sons\""
                       r" loaded');", script)
-        readme = (root / "README.md").read_text(encoding="utf-8")
-        self.assertIn("# Bob's &lt;Bakery&gt; &amp; \"Sons\"", readme)
         for page in root.rglob("*"):
             if page.is_file():
                 self.assertNotIn("{{NAME", page.read_text(
@@ -4849,8 +4847,11 @@ class TestV03Features(unittest.TestCase):
         main_py = (Path(self.tmp) / "esc-fastapi" /
                    "main.py").read_text(encoding="utf-8")
         compile(main_py, "main.py", "exec")
-        self.assertIn('title="Bob\'s \\"Bakery\\" <Bakery>"', main_py)
+        self.assertIn('title="Bob\'s <Bakery> & \\"Sons\\""', main_py)
         self.assertIn("<h1>Bob&#x27;s &lt;Bakery&gt;", main_py)
+        readme = (Path(self.tmp) / "esc-fastapi" /
+                  "README.md").read_text(encoding="utf-8")
+        self.assertIn("# Bob's &lt;Bakery&gt; &amp; \"Sons\"", readme)
 
         # JSX text (nextjs page) gets HTML/brace escaping, while the
         # layout's JS string keeps the apostrophe escaped for JS.
