@@ -21651,6 +21651,23 @@ class TestOfflineMode(unittest.TestCase):
         self.assertTrue(seen["offline"])
         self.assertTrue(seen["no_network"])
 
+    def test_every_config_provider_is_classified_for_offline(self):
+        # Issue #625: fireworks, xai, azure and bedrock were in
+        # CONFIG_PROVIDERS but missing from the hand-listed
+        # HOSTED_PROVIDER_NAMES, so --offline let them through.
+        # Every provider must be exactly one of hosted, local or
+        # OpenAI-compatible, so a new provider cannot drift again.
+        hosted = set(la.HOSTED_PROVIDER_NAMES)
+        local = set(la.LOCAL_PROVIDER_PRESETS)
+        compatible = set(la._OPENAI_COMPAT_PROVIDER_NAMES)
+        self.assertEqual(hosted | local | compatible,
+                         set(la.CONFIG_PROVIDERS))
+        self.assertFalse(hosted & local)
+        self.assertFalse(hosted & compatible)
+        self.assertFalse(local & compatible)
+        for name in ("fireworks", "xai", "azure", "bedrock"):
+            self.assertIn(name, hosted)
+
     def test_offline_refuses_hosted_providers(self):
         for name in sorted(la.HOSTED_PROVIDER_NAMES):
             with self.subTest(provider=name), \
@@ -21743,6 +21760,16 @@ class TestOfflineMode(unittest.TestCase):
                      "fallback_models": ["anthropic:claude-x"]}):
             _w, errors = la.validate_config_data(bad)
             self.assertTrue(errors, bad)
+        # Issue #625: every hosted provider is refused as the offline
+        # provider and as an offline fallback, not just the ones a
+        # stale list happened to name.
+        for name in sorted(la.HOSTED_PROVIDER_NAMES):
+            _w, errors = la.validate_config_data(
+                {"offline": True, "provider": name})
+            self.assertTrue(errors, name)
+            _w, errors = la.validate_config_data(
+                {"offline": True, "fallback_models": [name + ":m"]})
+            self.assertTrue(errors, name)
         _w, errors = la.validate_config_data(
             {"offline": True, "fallback_models": ["ollama:qwen2.5-coder"]})
         self.assertEqual(errors, [])
