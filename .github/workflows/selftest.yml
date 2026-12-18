@@ -24,9 +24,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Oldest supported Python (see requires-python in pyproject.toml)
-        # and the current release, on Linux.
-        python-version: ["3.10", "3.14"]
+        # Every supported Python (see requires-python in
+        # pyproject.toml), on Linux: a version-specific regression
+        # on the primary platform must not ship undetected (#665).
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Set up Python ${{ matrix.python-version }}
