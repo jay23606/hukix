@@ -1,0 +1,1 @@
+- Docs: fix the Loophalt check count in README "The family" (139 → 183), verified against the RULES registry and RULE_CWE in loophalt.py on loophalt main (183 unique rule IDs each); the loophalt README agrees ("183 rules").
