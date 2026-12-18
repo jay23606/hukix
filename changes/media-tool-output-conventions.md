@@ -1,0 +1,1 @@
+- `make_audio`, `transcribe_audio` and `make_video` now follow the file-tool conventions (fixes #645): parent directories are created, overwriting a file that has not been read in the session is refused, the output is checkpointed so /undo restores it, and failures raise `ToolError` like other tools instead of returning `error:` strings. Adds 4 selftests with fake engines.
