@@ -82,7 +82,7 @@ interactive session.
 | `--rewind` | optional checkpoint `ID` | — | List conversation checkpoints in the saved session (`--resume NAME` picks another, default `last`); with an `ID`, restore messages and files to that checkpoint, save the result as a new fork session, and exit. |
 | `--max-steps` | integer | `40` | Max model/tool steps per turn, counting sub-agents spawned during the turn and their descendants. Overrides the `max_steps` config key. |
 | `--max-sub-agent-depth` | integer 0-10 | `2` | How deep sub-agents may nest below the main agent: `2` lets a sub-agent spawn its own sub-agent (a three-level delegation counting the main agent), `1` is the old single level, `0` disables spawning. At the cap, `spawn_agent` returns a clear depth-cap error to the parent instead of recursing. Overrides the `max_sub_agent_depth` config key. |
-| `--max-budget-usd` | number (USD) | none | Hard spending cap for the session: the run stops cleanly with outcome `budget_cap` (exit 3) when estimated spend reaches it. Overrides the `max_budget_usd` config key. |
+| `--max-budget-usd` | number (USD) | none | Hard spending cap for the session: the run stops cleanly with outcome `budget_cap` (exit 3) when estimated spend reaches it. Spend is priced exactly like the session cost estimate (built-in price table, `pricing` overrides and cached-input rates included; a free or local model costs $0), with a conservative fallback rate only for a provider/model with no known price, so unpriced usage still counts against the cap. Overrides the `max_budget_usd` config key. |
 | `--session-token-budget` | positive integer (tokens) | none | Hard cap on cumulative session input+output tokens: the user is warned at the warn threshold (default 80%, shown in the per-turn tokens line) and the run stops cleanly with outcome `token_limit` (exit 3) when usage reaches the budget; the saved session stays resumable. Overrides the `session_token_budget` config key. |
 | `--task-token-budget` | positive integer (tokens) | none | Hard cap on input+output tokens for each single task (one turn, sub-agents included), reset for every new task: warned at the warn threshold (default 80%) and the task stops cleanly with outcome `token_limit` (exit 3) when its usage reaches the budget; the session stays usable for the next task. Overrides the `task_token_budget` config key. |
 | `--task-budget-usd` | number (USD) | none | Hard spending cap for each single task (one turn, sub-agents included), reset for every new task: the task stops cleanly with outcome `budget_cap` (exit 3) when its estimated spend reaches it. Overrides the `task_budget_usd` config key. |
@@ -430,7 +430,7 @@ before any provider startup.
 | `max_steps` | positive integer | `40` | Max model/tool steps per turn, counting sub-agents spawned during the turn and their descendants. The `--max-steps` flag overrides it. |
 | `max_sub_agent_depth` | integer 0-10 | `2` | How deep sub-agents may nest below the main agent (`1` = single level, `0` = no spawning). Depth is shown in sub-agent log lines, and steps/tokens/spend roll up from descendants into the parent's totals and budgets. The `--max-sub-agent-depth` flag overrides it. |
 | `text_tool_calls` | boolean | `false` | Mark the model as having no native function calling; use the text tool-calling protocol (see `--text-tool-calls`). |
-| `max_budget_usd` | positive number (USD) | none | Hard spending cap for the session, priced from the session's token usage. The `--max-budget-usd` flag overrides it. |
+| `max_budget_usd` | positive number (USD) | none | Hard spending cap for the session, priced from the session's token usage through the same price table and `pricing` overrides as the cost estimate (conservative fallback only when a model is unpriced). The `--max-budget-usd` flag overrides it. |
 | `session_token_budget` | positive integer (tokens) | none | Hard cap on cumulative session input+output tokens (restored on resume, so a resumed session keeps counting against it). The `--session-token-budget` flag overrides it. |
 | `task_token_budget` | positive integer (tokens) | none | Hard cap on input+output tokens for each single task, reset for every new task. The `--task-token-budget` flag overrides it. |
 | `task_budget_usd` | positive number (USD) | none | Hard spending cap for each single task, priced from that task's token usage, reset for every new task. The `--task-budget-usd` flag overrides it. |
@@ -746,6 +746,12 @@ transcript header. Local providers (`ollama`, `lmstudio`,
 known price reports `est. cost unknown (some usage unpriced)`
 instead of an invented figure, and a session mixing priced and
 unpriced usage shows the priced part with a `+` and the same note.
+The `--max-budget-usd` / `--task-budget-usd` caps price each call
+through this same table and these same overrides, so the cap and
+the displayed estimate agree; only genuinely unpriced usage is
+charged against a cap at a conservative fallback rate ($3 input /
+$15 output per 1M tokens), so an unknown model cannot slip past a
+spending cap for free.
 
 Override prices in `.hukix.json` with the `pricing` key — one
 entry per model (`"provider/model"`) or per provider (every model

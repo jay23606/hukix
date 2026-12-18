@@ -2025,8 +2025,10 @@ class Context:
         self.total_steps = 0
         self._usage_lock = threading.Lock()
         # Estimated session spend in USD (issue #41): same accumulation
-        # as the token usage above, priced by estimate_cost_usd. The
-        # --max-budget-usd cap is checked against this total.
+        # as the token usage above, priced by estimate_cost_usd — the
+        # same estimate_cost table/overrides as the meter below, with a
+        # conservative fallback for genuinely unpriced usage (issue
+        # #628). The --max-budget-usd cap is checked against this total.
         self.session_cost_usd = 0.0
         # Session cost accounting (issue #35): cached input tokens are
         # a subset of usage_input (every provider reports them inside
@@ -2038,7 +2040,8 @@ class Context:
         # "never priced" (an unknown model) stay distinguishable;
         # usage_unpriced counts replies no price was known for. This
         # is the honest per-model estimate shown to the user; the
-        # budget cap above keeps its own conservative pricing.
+        # budget cap above prices through the same table and only
+        # falls back conservatively where this meter reports unknown.
         self.usage_cost_usd = None
         self.usage_unpriced = 0
         # Price overrides from .hukix.json ("pricing"); sub-agents
@@ -23051,38 +23054,42 @@ def _describe_call(name, args):
     return name
 
 
-# USD per 1M tokens (input, output) for the provider default models
-# (issue #41). Published list prices — an estimate only, never a billing
-# meter: actual spend depends on the provider's current pricing, caching
-# and any discounts. Local runtimes bill nothing, so they cost $0.
-# An unlisted hosted model uses the highest listed rates, so a spending
-# cap errs on the safe side instead of silently under-counting.
-MODEL_PRICES_USD_PER_MILLION = {
-    "claude-sonnet-4-5": (3.0, 15.0),
-    "gpt-4.1": (2.0, 8.0),
-    "gemini-3-flash-preview": (0.5, 3.0),
-}
-MODEL_PRICES_DEFAULT_USD_PER_MILLION = (3.0, 15.0)
+# Conservative USD per 1M tokens (input, output) for budget-cap
+# accounting of a provider/model with no known price (issues #41,
+# #628): a spending cap must never silently under-count, so genuinely
+# unpriced usage is charged at these rates — cached tokens included,
+# since no cached rate is known either. Everything with a known price
+# (the DEFAULT_PRICES table, a .hukix.json "pricing" override, a local
+# runtime, an OpenRouter ":free" model) is priced by estimate_cost
+# below, exactly like the session cost meter; there is deliberately
+# no second price table for the cap to drift away from the first.
+UNPRICED_BUDGET_RATES_USD_PER_MILLION = (3.0, 15.0)
 
 
 def estimate_cost_usd(input_tokens, output_tokens, model=None,
-                      provider_name=None):
-    """Estimated USD spend for a provider call (issue #41).
+                      provider_name=None, pricing=None,
+                      cached_input_tokens=0):
+    """Estimated USD spend for one provider call, for the
+    --max-budget-usd / --task-budget-usd caps (issues #41, #628).
 
-    ``model`` is the provider's model id; ``provider_name`` selects the
-    $0 local runtimes. Unknown models fall back to the highest listed
-    rates. Returns 0.0 when nothing was used.
+    Priced through estimate_cost — the session meter's table and the
+    session's ``pricing`` overrides, cached-input rate included — so
+    the cap and the displayed estimate can never disagree about a
+    priced model: a free model costs $0 against the cap, an expensive
+    one is charged its real rates, and a config override wins. Only a
+    provider/model with no known price falls back to the conservative
+    UNPRICED_BUDGET_RATES_USD_PER_MILLION, so an unknown model still
+    counts against the cap instead of slipping past it. Returns 0.0
+    when nothing was used.
     """
-    if provider_name in LOCAL_PROVIDER_PRESETS:
-        return 0.0
-    rates = MODEL_PRICES_DEFAULT_USD_PER_MILLION
-    if model:
-        for name, price in MODEL_PRICES_USD_PER_MILLION.items():
-            if model == name or model.startswith(name + "-"):
-                rates = price
-                break
-    return ((input_tokens or 0) * rates[0]
-            + (output_tokens or 0) * rates[1]) / 1_000_000
+    usage = {"input": input_tokens, "output": output_tokens,
+             "cached_input": cached_input_tokens}
+    cost = estimate_cost(provider_name, model, usage, pricing)
+    if cost is not None:
+        return cost
+    in_rate, out_rate = UNPRICED_BUDGET_RATES_USD_PER_MILLION
+    return (_usage_int(input_tokens) * in_rate
+            + _usage_int(output_tokens) * out_rate) / 1_000_000
 
 
 def _spaceless_script_charge(ch):
@@ -24388,7 +24395,9 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
             call_cost = estimate_cost_usd(
                 u.get("input", 0), u.get("output", 0),
                 getattr(provider, "model", None),
-                getattr(provider, "name", None))
+                getattr(provider, "name", None),
+                pricing=getattr(ctx, "pricing", None),
+                cached_input_tokens=u.get("cached_input", 0))
             turn_cost_usd += call_cost
             ctx.session_cost_usd = (getattr(ctx, "session_cost_usd", 0.0)
                                     + call_cost)
