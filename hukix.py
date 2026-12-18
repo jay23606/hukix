@@ -1340,14 +1340,23 @@ TOOL_SPECS = [
         "description": ("Read-only git state of the project, without shelling out. "
                         "action 'status' lists the branch (ahead/behind its upstream) and the staged, modified "
                         "(unstaged) and untracked files; action 'log' lists the most "
-                        "recent commits (hash, date, author, subject). Pass path to "
-                        "inspect another workspace root (a sibling repo) instead. "
-                        "Use it instead of run_shell for git status / git log."),
+                        "recent commits (hash, date, author, subject); action 'diff' "
+                        "shows the diff stat and a capped patch against HEAD (or ref), "
+                        "optionally limited to file; action 'branch' lists local "
+                        "branches; action 'blame' annotates file line by line. Pass "
+                        "path to inspect another workspace root (a sibling repo) "
+                        "instead. Use it instead of run_shell for git status / log / "
+                        "diff / branch / blame."),
         "properties": {
-            "action": {"type": "string", "enum": ["status", "log"],
-                       "description": "'status' (default) or 'log'"},
+            "action": {"type": "string",
+                       "enum": ["status", "log", "diff", "branch", "blame"],
+                       "description": "'status' (default), 'log', 'diff', 'branch' or 'blame'"},
             "count": {"type": "integer",
-                      "description": "For 'log': how many commits (default 10, max 50)"},
+                      "description": "For 'log': how many commits (default 10, max 50); for 'blame': how many lines (default 100, max 500)"},
+            "file": {"type": "string",
+                     "description": "For 'diff'/'blame': file inside the repository, relative to path (or the project root)"},
+            "ref": {"type": "string",
+                    "description": "For 'diff': commit-ish to diff the working tree against (default HEAD), e.g. 'HEAD~1' or a branch name"},
             "path": {"type": "string",
                      "description": ("Directory to inspect, relative to the project root "
                                      "(default: the project root); pass another workspace "
@@ -15495,6 +15504,16 @@ def _ship_run_succeeded(name, result):
 
 GIT_INFO_LOG_DEFAULT = 10
 GIT_INFO_LOG_MAX = 50
+GIT_INFO_BLAME_DEFAULT = 100
+GIT_INFO_BLAME_MAX = 500
+GIT_INFO_DIFF_MAX_CHARS = 20000
+GIT_INFO_BRANCH_MAX = 200
+# A ref the model may name for `diff`: a branch/tag name or HEAD with an
+# optional ~N / ^N suffix. Anything else (options, rev ranges, pathspec
+# magic, reflog syntax) is refused before it can reach argv, and the
+# result is still verified with rev-parse before use.
+_GIT_INFO_REF_RE = re.compile(
+    r"^(HEAD|[A-Za-z0-9][A-Za-z0-9._/-]*)([~^]\d*)?$")
 
 
 def _git_info_run(ctx, args, directory=None):
@@ -15518,17 +15537,60 @@ def _git_info_run(ctx, args, directory=None):
     return proc
 
 
-def tool_git_info(ctx, action="status", count=None, path=None):
-    """Read-only git status / log of the project (issue #318).
+def _git_info_file(directory, file):
+    """Validate a model-named file for diff/blame and return the
+    repo-relative POSIX path to hand git after ``--``.
+
+    The file must resolve inside the repository directory being
+    inspected, so ``..`` escapes and symlinks pointing out are refused
+    the same way _resolve refuses them for the file tools.
+    """
+    if not isinstance(file, str) or not file.strip():
+        raise ToolError("file must be a non-empty path inside the repository")
+    target = (directory / file).resolve()
+    try:
+        rel = target.relative_to(directory.resolve())
+    except ValueError:
+        raise ToolError("file escapes the repository: %s" % file)
+    if str(rel) == ".":
+        raise ToolError("file must name a file inside the repository")
+    return rel.as_posix()
+
+
+def _git_info_ref(ctx, directory, ref):
+    """Validate a model-named diff ref and return it unchanged.
+
+    Only a plain branch/tag name or HEAD (with an optional ~N/^N
+    suffix) is accepted, and it must resolve to a commit, so nothing
+    option-like or range-like ever reaches the diff argv.
+    """
+    if not isinstance(ref, str) or not _GIT_INFO_REF_RE.match(ref) \
+            or ".." in ref or ref.endswith(("/", ".")):
+        raise ToolError("ref must be HEAD or a branch/tag name, "
+                        "optionally with a ~N or ^N suffix: %r" % (ref,))
+    proc = _git_info_run(
+        ctx, ["rev-parse", "--verify", "--quiet", ref + "^{commit}"],
+        directory)
+    if proc.returncode != 0:
+        raise ToolError("ref does not resolve to a commit: %s" % ref)
+    return ref
+
+
+def tool_git_info(ctx, action="status", count=None, path=None,
+                  file=None, ref=None):
+    """Read-only git status / log / diff / branch / blame (#318, #669).
 
     ``path`` (issue #387) names another directory inside the
     workspace — typically a sibling repo declared as an extra
     workspace root — whose git state is reported instead of the
     primary root's. The path goes through _resolve like every other
-    file-tool path, so it stays confined to the workspace.
+    file-tool path, so it stays confined to the workspace. ``file``
+    and ``ref`` (issue #669) are validated by _git_info_file /
+    _git_info_ref before either can reach a git argv.
     """
-    if action not in ("status", "log"):
-        raise ToolError("action must be 'status' or 'log'")
+    if action not in ("status", "log", "diff", "branch", "blame"):
+        raise ToolError("action must be 'status', 'log', 'diff', "
+                        "'branch' or 'blame'")
     directory = _resolve(ctx, path) if path else ctx.root
     if not directory.is_dir():
         raise ToolError("not a directory: %s" % path)
@@ -15557,6 +15619,71 @@ def tool_git_info(ctx, action="status", count=None, path=None):
             header = ("git log for %s (last %d commit(s)):"
                       % (_workspace_display_path(ctx, directory), len(lines)))
         return "\n".join([header] + lines)
+    if action == "branch":
+        proc = _git_info_run(ctx, [
+            "branch", "--format=%(HEAD) %(refname:short) "
+            "%(objectname:short) %(subject)"], directory)
+        if proc.returncode != 0:
+            raise ToolError("git branch failed: %s"
+                            % proc.stderr.strip()[:300])
+        lines = [l for l in proc.stdout.splitlines() if l.strip()]
+        if not lines:
+            return "git branch: no branches yet"
+        out = ["git branch (%d):" % len(lines)]
+        out.extend("  " + l for l in lines[:GIT_INFO_BRANCH_MAX])
+        if len(lines) > GIT_INFO_BRANCH_MAX:
+            out.append("  ... and %d more"
+                       % (len(lines) - GIT_INFO_BRANCH_MAX))
+        return "\n".join(out)
+    if action == "diff":
+        base = _git_info_ref(ctx, directory, ref) if ref else "HEAD"
+        if not ref:
+            head = _git_info_run(
+                ctx, ["rev-parse", "--verify", "--quiet", "HEAD"],
+                directory)
+            if head.returncode != 0:
+                return "git diff: no commits yet"
+        pathspec = ["--", _git_info_file(directory, file)] if file else []
+        stat = _git_info_run(ctx, ["diff", "--stat", base] + pathspec,
+                             directory)
+        if stat.returncode != 0:
+            raise ToolError("git diff failed: %s"
+                            % stat.stderr.strip()[:300])
+        if not stat.stdout.strip():
+            return "git diff vs %s: no changes" % base
+        patch = _git_info_run(ctx, ["diff", base] + pathspec, directory)
+        if patch.returncode != 0:
+            raise ToolError("git diff failed: %s"
+                            % patch.stderr.strip()[:300])
+        body = patch.stdout.rstrip("\n")
+        out = ["git diff vs %s:" % base, stat.stdout.rstrip("\n"), "",
+               body[:GIT_INFO_DIFF_MAX_CHARS]]
+        if len(body) > GIT_INFO_DIFF_MAX_CHARS:
+            out.append("... [patch truncated %d chars; narrow it with "
+                       "file]" % (len(body) - GIT_INFO_DIFF_MAX_CHARS))
+        return "\n".join(out)
+    if action == "blame":
+        if not file:
+            raise ToolError("blame needs a file")
+        rel = _git_info_file(directory, file)
+        if count is None:
+            count = GIT_INFO_BLAME_DEFAULT
+        if isinstance(count, bool) or not isinstance(count, int) \
+                or count < 1:
+            raise ToolError("count must be a positive integer")
+        count = min(count, GIT_INFO_BLAME_MAX)
+        proc = _git_info_run(ctx, ["blame", "--date=short", "--", rel],
+                             directory)
+        if proc.returncode != 0:
+            raise ToolError("git blame failed: %s"
+                            % proc.stderr.strip()[:300])
+        lines = proc.stdout.splitlines()
+        out = ["git blame %s (%d line(s)):" % (rel, len(lines))]
+        out.extend(lines[:count])
+        if len(lines) > count:
+            out.append("... and %d more line(s) (raise count, max %d)"
+                       % (len(lines) - count, GIT_INFO_BLAME_MAX))
+        return "\n".join(out)
     proc = _git_info_run(ctx, ["status", "--porcelain=v1", "--branch",
                                "--untracked-files=all"], directory)
     if proc.returncode != 0:
