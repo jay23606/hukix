@@ -8844,6 +8844,81 @@ class TestMediaTools(unittest.TestCase):
         self.assertTrue(blocked.startswith("error: plan mode is ON"))
 
 
+    # Issue #645: media outputs follow the file-tool conventions —
+    # parent directories are created, overwriting an unread file is
+    # refused, and the write is checkpointed for /undo.
+    def _fake_edge_tts(self):
+        self._fake_bin("edge-tts",
+                       "#!/bin/sh\nout=\"\"\nprev=\"\"\n"
+                       "for a in \"$@\"; do "
+                       "if [ \"$prev\" = \"--write-media\" ]; then "
+                       "out=\"$a\"; fi; prev=\"$a\"; done\n"
+                       "printf 'FAKEAUDIO' > \"$out\"\n")
+
+    def test_make_audio_creates_parent_dirs(self):
+        self._fake_edge_tts()
+        out = la.run_tool(self.ctx, "make_audio",
+                          {"text": "hello", "out": "media/voice.mp3"})
+        self.assertIn("audio written: media/voice.mp3", out)
+        self.assertEqual(
+            Path(self.tmp, "media", "voice.mp3").read_bytes(),
+            b"FAKEAUDIO")
+
+    def test_make_audio_refuses_unread_overwrite_and_checkpoints(self):
+        self._fake_edge_tts()
+        target = Path(self.tmp, "n.mp3")
+        target.write_bytes(b"OLD")
+        out = la.run_tool(self.ctx, "make_audio",
+                          {"text": "hello", "out": "n.mp3"})
+        self.assertTrue(out.startswith("error: refusing to edit"), out)
+        self.assertEqual(target.read_bytes(), b"OLD")
+        # After a read the overwrite is allowed and /undo restores.
+        self.ctx.note_read(target)
+        out = la.run_tool(self.ctx, "make_audio",
+                          {"text": "hello", "out": "n.mp3"})
+        self.assertIn("audio written: n.mp3", out)
+        self.assertEqual(target.read_bytes(), b"FAKEAUDIO")
+        self.ctx.undo_last()
+        self.assertEqual(target.read_bytes(), b"OLD")
+
+    def test_transcribe_and_video_create_parent_dirs(self):
+        self._fake_bin("whisper",
+                       "#!/bin/sh\nsrc=\"$1\"\ndir=\"\"\nprev=\"\"\n"
+                       "for a in \"$@\"; do "
+                       "if [ \"$prev\" = \"--output_dir\" ]; then "
+                       "dir=\"$a\"; fi; prev=\"$a\"; done\n"
+                       "stem=\"${src##*/}\"; stem=\"${stem%.*}\"\n"
+                       "printf 'hello from audio' > \"$dir/$stem.txt\"\n")
+        Path(self.tmp, "note.wav").write_bytes(b"RIFF")
+        out = la.run_tool(self.ctx, "transcribe_audio",
+                          {"path": "note.wav", "out": "out/note.txt"})
+        self.assertIn("transcript written: out/note.txt", out)
+        self.assertTrue(Path(self.tmp, "out", "note.txt").is_file())
+        fake = Path(self.tmp) / "reelforge.py"
+        fake.write_text(
+            "import sys\n"
+            "out = sys.argv[sys.argv.index('--out') + 1]\n"
+            "open(out, 'wb').write(b'FAKEVIDEO')\n", encoding="utf-8")
+        os.environ["REELFORGE_PATH"] = str(fake)
+        Path(self.tmp, "script.txt").write_text("scene\n",
+                                                encoding="utf-8")
+        out = la.run_tool(self.ctx, "make_video",
+                          {"script_file": "script.txt",
+                           "out": "media/v.mp4"})
+        self.assertIn("video written: media/v.mp4", out)
+        self.assertTrue(Path(self.tmp, "media", "v.mp4").is_file())
+
+    def test_media_tools_raise_tool_error_directly(self):
+        os.environ["PATH"] = str(self.bindir)  # no engines
+        os.environ.pop("REELFORGE_PATH", None)
+        with self.assertRaises(la.ToolError):
+            la.tool_make_audio(self.ctx, "hi", "n.mp3")
+        with self.assertRaises(la.ToolError):
+            la.tool_transcribe_audio(self.ctx, "note.wav")
+        with self.assertRaises(la.ToolError):
+            la.tool_make_video(self.ctx, "s.txt", "v.mp4")
+
+
 class TestReview(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="hukix-review-")
