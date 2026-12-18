@@ -279,11 +279,16 @@ MAX_CSV_COLUMNS_SHOWN = 20
 MAX_CSV_SAMPLE_ROWS = 10
 MAX_CSV_CELL_CHARS = 40
 READ_FILE_CHUNK_SIZE = 8192
-# view_image (issue #19): images the model can look at. 5 MB is the
-# strictest per-image limit across providers (Anthropic); the long edge
-# is capped at 1568 px (Anthropic's recommended maximum) — larger
-# images are downscaled when Pillow is installed, refused otherwise.
-IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
+# view_image (issues #19, #670): images the model can look at.
+# 5 MB is the strictest per-image limit across providers (Anthropic);
+# the long edge is capped at 1568 px (Anthropic's recommended
+# maximum) — larger images are downscaled when Pillow is installed,
+# refused otherwise. png/jpg/gif/webp go to the provider as-is;
+# svg/bmp/tiff are converted to PNG first (no vision provider
+# accepts them directly), SVG falling back to its markup as text
+# when no rasteriser is available.
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp",
+                    ".svg", ".bmp", ".tif", ".tiff"}
 IMAGE_MEDIA_TYPES = {
     ".png": "image/png",
     ".jpg": "image/jpeg",
@@ -412,7 +417,7 @@ TOOL_SPECS = [
     },
     {
         "name": "view_image",
-        "description": ("Look at a local image file (png, jpg, gif, webp) — a screenshot of the site you just built, a mockup the user provided, or an image asset in the repo — so you can see it instead of guessing from bytes. Use it to visually verify a site after building it. The image is sent to the model in the provider's native image format; images over 5 MB or with a long edge over 1568 px are downscaled when Pillow is installed, otherwise refused with the limit. Providers without vision support report a clear error instead of receiving the image."),
+        "description": ("Look at a local image file (png, jpg, gif, webp, svg, bmp, tiff) — a screenshot of the site you just built, a mockup the user provided, or an image asset in the repo — so you can see it instead of guessing from bytes. Use it to visually verify a site after building it. The image is sent to the model in the provider's native image format; svg is rasterised to png when a converter (cairosvg or rsvg-convert) is available and otherwise returned as markup text, and bmp/tiff are converted to png with Pillow. Images over 5 MB or with a long edge over 1568 px are downscaled when Pillow is installed, otherwise refused with the limit. Providers without vision support report a clear error instead of receiving the image."),
         "properties": {
             "path": {"type": "string", "description": "Path relative to the project root"},
         },
@@ -3032,6 +3037,47 @@ def _image_dimensions(data, ext):
             height = struct.unpack("<H", data[28:30])[0] & 0x3FFF
             return width, height
         return None
+    if ext == ".bmp":
+        if len(data) < 26 or data[:2] != b"BM":
+            raise ToolError("not a valid BMP image")
+        dib_size = struct.unpack("<I", data[14:18])[0]
+        if dib_size == 12:  # OS/2 BITMAPCOREHEADER: uint16 dims
+            width, height = struct.unpack("<HH", data[18:22])
+            return width, height
+        if dib_size >= 40:
+            # A negative height means top-down row order.
+            width, height = struct.unpack("<ii", data[18:26])
+            return abs(width), abs(height)
+        return None
+    if ext in (".tif", ".tiff"):
+        if len(data) < 8 or data[:4] not in (b"II*\x00", b"MM\x00*"):
+            raise ToolError("not a valid TIFF image")
+        endian = "<" if data[:2] == b"II" else ">"
+        ifd = struct.unpack(endian + "I", data[4:8])[0]
+        if ifd + 2 > len(data):
+            return None
+        count = struct.unpack(endian + "H", data[ifd:ifd + 2])[0]
+        width = height = None
+        for i in range(count):
+            entry = data[ifd + 2 + i * 12:ifd + 14 + i * 12]
+            if len(entry) < 12:
+                break
+            tag, kind = struct.unpack(endian + "HH", entry[:4])
+            if tag not in (256, 257):  # ImageWidth / ImageLength
+                continue
+            if kind == 3:  # SHORT, stored in the value field's head
+                value = struct.unpack(endian + "H", entry[8:10])[0]
+            elif kind == 4:  # LONG
+                value = struct.unpack(endian + "I", entry[8:12])[0]
+            else:
+                continue
+            if tag == 256:
+                width = value
+            else:
+                height = value
+        if width and height:
+            return width, height
+        return None
     return None
 
 
@@ -3067,6 +3113,91 @@ def _downscale_image(data, media_type, max_dimension):
         return None
 
 
+def _svg_dimensions(data):
+    """(width, height) from an SVG's width/height attrs or viewBox.
+
+    Returns None when the markup carries neither (the rasteriser then
+    picks its own default size); raises ToolError when the bytes are
+    not SVG markup at all, so a renamed text file is refused.
+    """
+    try:
+        text = data.decode("utf-8", "replace")
+    except Exception:
+        raise ToolError("not a valid SVG image")
+    match = re.search(r"<svg\b[^>]*>", text, re.IGNORECASE)
+    if not match:
+        raise ToolError("not a valid SVG image (no <svg> element)")
+    tag = match.group(0)
+
+    def _attr(name):
+        m = re.search(r'\b%s\s*=\s*["\']([0-9]*\.?[0-9]+)(?:px)?["\']'
+                      % name, tag, re.IGNORECASE)
+        return float(m.group(1)) if m else None
+
+    width, height = _attr("width"), _attr("height")
+    if width and height:
+        return int(round(width)), int(round(height))
+    m = re.search(r'viewBox\s*=\s*["\']\s*[-0-9.]+[ ,]+[-0-9.]+[ ,]+'
+                  r'([0-9.]+)[ ,]+([0-9.]+)\s*["\']', tag, re.IGNORECASE)
+    if m:
+        return int(round(float(m.group(1)))), int(round(float(m.group(2))))
+    return None
+
+
+def _rasterise_svg(data):
+    """Rasterise SVG bytes to PNG bytes, or None when no converter is
+    available (issue #670). Tries cairosvg (optional dependency,
+    like Pillow) then an rsvg-convert binary on PATH. Providers do
+    not accept image/svg+xml, so without a converter the caller
+    falls back to showing the markup as text."""
+    try:
+        import cairosvg
+        return cairosvg.svg2png(bytestring=data)
+    except Exception:
+        pass
+    exe = shutil.which("rsvg-convert")
+    if exe:
+        try:
+            proc = subprocess.run([exe, "--format=png"],
+                                  input=data, capture_output=True,
+                                  timeout=30)
+            if proc.returncode == 0 and proc.stdout[:8] == b"\x89PNG\r\n\x1a\n":
+                return proc.stdout
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return None
+
+
+def _convert_image_to_png(data, ext):
+    """Convert BMP/TIFF bytes to (png_bytes, (width, height)) via
+    Pillow, or None when Pillow is not installed or cannot read the
+    file (issue #670). The vision providers accept png/jpeg/gif/webp
+    only, so BMP/TIFF screenshots are converted rather than sent in a
+    format the provider would reject. Only the first frame/page is
+    used; oversized images are thumbnailed to the long-edge limit
+    here, since the converted PNG is what gets sent."""
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+    try:
+        with Image.open(io.BytesIO(data)) as img:
+            img.load()
+            if getattr(img, "n_frames", 1) > 1:
+                img.seek(0)
+            if img.mode not in ("RGB", "RGBA", "L", "LA"):
+                img = img.convert("RGBA" if "transparency" in img.info
+                                  else "RGB")
+            if max(img.size) > MAX_IMAGE_DIMENSION:
+                img.thumbnail((MAX_IMAGE_DIMENSION, MAX_IMAGE_DIMENSION),
+                              Image.LANCZOS)
+            out = io.BytesIO()
+            img.save(out, "PNG")
+            return out.getvalue(), img.size
+    except Exception:
+        return None
+
+
 def tool_view_image(ctx, path):
     """Load a local image file for the model to look at (issue #19).
 
@@ -3095,8 +3226,8 @@ def tool_view_image(ctx, path):
     ext = p.suffix.lower()
     if ext not in IMAGE_EXTENSIONS:
         raise ToolError(
-            "view_image needs an image file (png, jpg, gif, webp); "
-            "%s is not one" % path)
+            "view_image needs an image file (png, jpg, gif, webp, "
+            "svg, bmp, tiff); %s is not one" % path)
     try:
         size = p.stat().st_size
     except OSError as e:
@@ -3110,6 +3241,53 @@ def tool_view_image(ctx, path):
         data = p.read_bytes()
     except OSError as e:
         raise ToolError("cannot read %s: %s" % (path, e))
+    converted_from = None
+    if ext == ".svg":
+        # Issue #670: no vision provider accepts image/svg+xml.
+        # Rasterise when a converter exists; otherwise hand the
+        # model the markup itself — for a logo/icon that is usually
+        # enough to reason about shapes, colours and text, and it
+        # beats refusing the file outright.
+        svg_dims = _svg_dimensions(data)
+        raster = _rasterise_svg(data)
+        if raster is None:
+            markup = data.decode("utf-8", "replace")
+            cap = 20000
+            note = ("no SVG rasteriser is available (install cairosvg "
+                    "or rsvg-convert to view it as an image), so here "
+                    "is the markup of %s%s as text — reason from the "
+                    "shapes, colours and text in it:"
+                    % (path, " (%dx%d)" % svg_dims if svg_dims else ""))
+            if len(markup) > cap:
+                markup = (markup[:cap]
+                          + "\n... [markup truncated at %d chars]" % cap)
+            return note + "\n" + markup
+        data, ext, converted_from = raster, ".png", "svg"
+    elif ext in (".bmp", ".tif", ".tiff"):
+        # Issue #670: providers accept png/jpeg/gif/webp only, so a
+        # BMP/TIFF screenshot is converted to PNG (Pillow) instead of
+        # being sent in a format the provider would reject.
+        dims = _image_dimensions(data, ext)
+        if dims is None:
+            raise ToolError(
+                "%s could not be read as a %s image (header unreadable)"
+                % (path, ext.lstrip(".")))
+        converted = _convert_image_to_png(data, ext)
+        if converted is None:
+            raise ToolError(
+                "%s is a %s image (%dx%d); vision providers do not "
+                "accept %s directly and this install cannot convert "
+                "it (Pillow is not installed, or could not read the "
+                "file). Install Pillow or convert it to png first."
+                % (path, ext.lstrip("."), dims[0], dims[1],
+                   ext.lstrip(".")))
+        data, dims = converted
+        ext, converted_from = ".png", ext.lstrip(".")
+        if len(data) > MAX_IMAGE_BYTES:
+            raise ToolError(
+                "%s is still too large after converting to png "
+                "(%d bytes; limit %d bytes). Crop it first."
+                % (path, len(data), MAX_IMAGE_BYTES))
     media_type = IMAGE_MEDIA_TYPES[ext]
     dims = _image_dimensions(data, ext)
     if dims is None:
@@ -3138,12 +3316,15 @@ def tool_view_image(ctx, path):
         "width": dims[0],
         "height": dims[1],
     }
+    notes = ""
+    if converted_from:
+        notes += ", converted from %s to png" % converted_from
+    if downscaled:
+        notes += ", downscaled to fit the %d px limit" % MAX_IMAGE_DIMENSION
     return ("Viewed image %s (%s, %dx%d, %d bytes%s). Describe what "
             "you see in it — layout, text, colours, anything broken "
             "or off — and use that, not a guess, for what you do next."
-            % (path, media_type, dims[0], dims[1], len(data),
-               " (downscaled to fit the %d px limit)"
-               % MAX_IMAGE_DIMENSION if downscaled else ""))
+            % (path, media_type, dims[0], dims[1], len(data), notes))
 
 
 class _PdfError(Exception):

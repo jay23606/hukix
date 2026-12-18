@@ -3700,7 +3700,7 @@ class TestViewImage(unittest.TestCase):
         (self.root / "notes.txt").write_text("hello", encoding="utf-8")
         result = la.run_tool(self.ctx, "view_image", {"path": "notes.txt"})
         self.assertTrue(result.startswith("error:"))
-        self.assertIn("png, jpg, gif, webp", result)
+        self.assertIn("png, jpg, gif, webp, svg, bmp, tiff", result)
 
     def test_path_escape_is_error(self):
         outside = Path(self.tmp.name).parent / "outside.png"
@@ -3752,6 +3752,81 @@ class TestViewImage(unittest.TestCase):
         webp = (b"RIFF\x1e\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x00\x00\x00\x00"
                 + bytes([6, 0, 0, 4, 0, 0]))
         self.assertEqual(la._image_dimensions(webp, ".webp"), (7, 5))
+
+    def test_bmp_and_tiff_dimensions_parsed(self):
+        # Issue #670: BMP/TIFF headers parse with the stdlib only.
+        bmp = (b"BM" + struct.pack("<IHHI", 54, 0, 0, 54)
+               + struct.pack("<Iii", 40, 7, -5) + b"\x00" * 24)
+        self.assertEqual(la._image_dimensions(bmp, ".bmp"), (7, 5))
+        # Minimal little-endian TIFF: width LONG 7, height SHORT 5.
+        tiff = (b"II*\x00" + struct.pack("<I", 8)
+                + struct.pack("<H", 2)
+                + struct.pack("<HHII", 256, 4, 1, 7)
+                + struct.pack("<HHIHH", 257, 3, 1, 5, 0)
+                + struct.pack("<I", 0))
+        self.assertEqual(la._image_dimensions(tiff, ".tiff"), (7, 5))
+        self.assertEqual(la._image_dimensions(tiff, ".tif"), (7, 5))
+        with self.assertRaises(la.ToolError):
+            la._image_dimensions(b"not a bmp at all", ".bmp")
+        with self.assertRaises(la.ToolError):
+            la._image_dimensions(b"not a tiff at all", ".tiff")
+
+    def test_bmp_converted_to_png_for_provider(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow not installed")
+        Image.new("RGB", (6, 4), "red").save(self.root / "shot.bmp")
+        result = la.run_tool(self.ctx, "view_image", {"path": "shot.bmp"})
+        self.assertIn("converted from bmp to png", result)
+        self.assertEqual(self.ctx._pending_image["media_type"], "image/png")
+        self.assertEqual((self.ctx._pending_image["width"],
+                          self.ctx._pending_image["height"]), (6, 4))
+        self.assertTrue(base64.b64decode(
+            self.ctx._pending_image["data"]).startswith(b"\x89PNG"))
+
+    def test_bmp_without_pillow_is_a_clear_error(self):
+        bmp = (b"BM" + struct.pack("<IHHI", 54, 0, 0, 54)
+               + struct.pack("<Iii", 40, 7, 5) + b"\x00" * 24)
+        (self.root / "shot.bmp").write_bytes(bmp)
+        with patch.object(la, "_convert_image_to_png", return_value=None):
+            result = la.run_tool(self.ctx, "view_image",
+                                 {"path": "shot.bmp"})
+        self.assertTrue(result.startswith("error:"))
+        self.assertIn("do not accept bmp", result)
+        self.assertIn("Pillow", result)
+
+    def test_svg_markup_fallback_without_converter(self):
+        svg = ('<svg xmlns="http://www.w3.org/2000/svg" width="120" '
+               'height="80"><rect width="120" height="80" '
+               'fill="#f00"/></svg>')
+        (self.root / "logo.svg").write_text(svg, encoding="utf-8")
+        with patch.object(la, "_rasterise_svg", return_value=None):
+            result = la.run_tool(self.ctx, "view_image",
+                                 {"path": "logo.svg"})
+        self.assertIn("no SVG rasteriser", result)
+        self.assertIn("120x80", result)
+        self.assertIn("<rect", result)
+        self.assertIsNone(self.ctx._pending_image)
+
+    def test_svg_rasterised_when_converter_exists(self):
+        svg = ('<svg xmlns="http://www.w3.org/2000/svg" '
+               'viewBox="0 0 4 3"><rect width="4" height="3"/></svg>')
+        (self.root / "logo.svg").write_text(svg, encoding="utf-8")
+        with patch.object(la, "_rasterise_svg",
+                          return_value=_tiny_png_bytes(4, 3)):
+            result = la.run_tool(self.ctx, "view_image",
+                                 {"path": "logo.svg"})
+        self.assertIn("converted from svg to png", result)
+        self.assertEqual(self.ctx._pending_image["media_type"], "image/png")
+        self.assertEqual((self.ctx._pending_image["width"],
+                          self.ctx._pending_image["height"]), (4, 3))
+
+    def test_invalid_svg_rejected(self):
+        (self.root / "logo.svg").write_text("just text", encoding="utf-8")
+        result = la.run_tool(self.ctx, "view_image", {"path": "logo.svg"})
+        self.assertTrue(result.startswith("error:"))
+        self.assertIn("not a valid SVG", result)
 
     def test_oversized_dimensions_downscaled(self):
         try:
