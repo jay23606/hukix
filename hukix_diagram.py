@@ -15,6 +15,13 @@ from pathlib import Path
 
 DEFAULT_MAX_COMPONENTS = 34
 
+# Per-file read cap (issue #644), matching the other scanners in
+# hukix.py (blast radius, bug prophecy, code doctor all cap at
+# 1 MiB): a multi-MB generated/minified source file is listed as a
+# component but its imports are not scanned, and the skip is
+# reported instead of loading the whole file into memory.
+MAX_SOURCE_FILE_BYTES = 1024 * 1024
+
 _SOURCE_SUFFIXES = {".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}
 _SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv",
               "dist", "build", ".next", ".idea", ".hukix"}
@@ -171,7 +178,9 @@ def build_import_graph(root, subdir="."):
 
     Returns {"components": {key: {"path":, "files": [...]}},
     "edges": [[src, dst], ...] (sorted, component-level, deduplicated),
-    "omitted": <components dropped by the cap>, "total": <all found>}.
+    "omitted": <components dropped by the cap>, "total": <all found>,
+    "skipped_large": [project-relative files over the size cap whose
+    imports were not scanned]}.
     Every component path is checked against the tree before it is kept.
     """
     root = Path(root)
@@ -183,11 +192,20 @@ def build_import_graph(root, subdir="."):
         name, path = _component_of(rel)
         comp = components.setdefault(name, {"path": path, "files": []})
         comp["files"].append(rel)
+    skipped_large = []
     for rel in files:
         try:
-            text = (root / rel).read_text(encoding="utf-8", errors="replace")
+            # Read at most cap+1 bytes so an oversized (or growing)
+            # file never lands in memory whole; one byte over the
+            # cap is enough to know it must be skipped (#644).
+            with open(root / rel, "rb") as f:
+                raw = f.read(MAX_SOURCE_FILE_BYTES + 1)
         except OSError:
             continue
+        if len(raw) > MAX_SOURCE_FILE_BYTES:
+            skipped_large.append(rel)
+            continue
+        text = raw.decode("utf-8", errors="replace")
         if rel.endswith(".py"):
             targets = _python_imports(rel, text, mapping)
         else:
@@ -205,7 +223,8 @@ def build_import_graph(root, subdir="."):
     edges = sorted(e for e in edges if e[0] in components and e[1] in components)
     total = len(components)
     return {"components": components, "edges": edges,
-            "omitted": 0, "total": total}
+            "omitted": 0, "total": total,
+            "skipped_large": sorted(skipped_large)}
 
 
 def apply_cap(graph, max_components):
@@ -223,7 +242,8 @@ def apply_cap(graph, max_components):
              "edges": [e for e in graph["edges"]
                        if e[0] in keep and e[1] in keep],
              "omitted": len(components) - len(keep),
-             "total": graph["total"]}
+             "total": graph["total"],
+             "skipped_large": graph.get("skipped_large", [])}
     return graph
 
 
