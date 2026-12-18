@@ -17619,6 +17619,34 @@ class TestWebSearch(unittest.TestCase):
             ("Encoded", "https://example.com/a%20b%2Fc?q=x%26y", "snippet"),
         ])
 
+    def test_yep_failure_falls_back_to_ddg_lite(self):
+        class FakeResp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return self._HTML.encode()
+            _HTML = self._DDG_LITE_HTML
+
+        calls = []
+        orig_open = la.urllib.request.urlopen
+        orig_key = os.environ.get("YEP_API_KEY")
+        os.environ["YEP_API_KEY"] = "test-key"
+        def fake_open(req, timeout=0):
+            if req.full_url.startswith("https://platform.yep.com"):
+                calls.append("Yep")
+                raise la.urllib.error.URLError("Yep offline")
+            calls.append("DDG")
+            return FakeResp()
+        la.urllib.request.urlopen = fake_open
+        try:
+            out = la.tool_web_search(None, "anything", limit=1)
+        finally:
+            la.urllib.request.urlopen = orig_open
+            if orig_key is None: os.environ.pop("YEP_API_KEY", None)
+            else: os.environ["YEP_API_KEY"] = orig_key
+        self.assertEqual(calls, ["Yep", "DDG"])
+        self.assertIn("1. One", out)
+        self.assertIn("Yep search failed: Yep offline", out)
+
     def test_no_key_falls_back_to_ddg_lite(self):
         # Issue #217: with no YEP_API_KEY and no connected Yep account,
         # web_search falls back to DuckDuckGo Lite instead of erroring,
