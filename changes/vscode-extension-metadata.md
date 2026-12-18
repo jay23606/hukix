@@ -1,0 +1,1 @@
+- VS Code extension `package.json` now carries `repository`, `homepage`, `bugs` and `keywords` metadata, and its README documents the real from-source `.vsix` install path with source/support links (fixes #651). Adds 1 extension package test; no selftests added.
