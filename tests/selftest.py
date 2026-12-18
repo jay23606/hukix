@@ -13712,6 +13712,30 @@ class TestSiteInfo(unittest.TestCase):
         self.assertIn("page truncated at %d bytes"
                       % la.FETCH_RAW_LIMIT, text)
 
+    def test_fetch_url_text_honors_charset_and_gzip(self):
+        import gzip
+        body = gzip.compress("café".encode("latin-1"))
+        fake_infos = [(socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                       ("93.184.216.34", 443))]
+
+        class _FakeOpener:
+            def open(self, req, timeout=30):
+                self.encoding = req.get_header("Accept-encoding")
+                response = _SiteFakeResponse(body, req.full_url,
+                                             "text/plain; charset=iso-8859-1")
+                response.headers["Content-Encoding"] = "gzip"
+                return response
+
+        opener = _FakeOpener()
+        with patch.object(la.urllib.request, "build_opener",
+                          lambda *handlers: opener), \
+                patch.object(la.socket, "getaddrinfo",
+                             return_value=fake_infos):
+            _title, text, _links, _final = la.fetch_url_text(
+                "https://example.com/charset")
+        self.assertEqual(text, "café")
+        self.assertEqual(opener.encoding, "gzip")
+
     def test_meta_map_reversed_attributes(self):
         # The _meta_map reversed-attribute bug (#130) shipped unnoticed
         # because the helper had no direct coverage; pin it here.
