@@ -1,0 +1,1 @@
+- Shell completions now offer every dispatched subcommand (dream, map, wiki, knowledge-debt, release-notes were missing) and every sessions action (search, delete, rename), all derived from one shared `CLI_SUBCOMMANDS`/`SESSION_ACTIONS` constant (fixes #632). Adds 1 selftest comparing the generated bash/zsh/fish scripts against the dispatch literals parsed from `main()`.

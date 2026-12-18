@@ -22632,9 +22632,7 @@ class TestShellCompletions(unittest.TestCase):
     def test_bash_completes_subcommands_providers_and_sessions(self):
         self.assertEqual(
             self._bash_complete(["hukix", ""], 1),
-            ["completions", "config", "diary", "doctor", "health",
-             "import", "mcp", "plugins", "run", "runs", "sessions",
-             "skills", "trust"])
+            list(la.CLI_SUBCOMMANDS))
         self.assertEqual(
             self._bash_complete(["hukix", "diary", ""], 2),
             ["list", "add", "weekly"])
@@ -22657,7 +22655,8 @@ class TestShellCompletions(unittest.TestCase):
             self._bash_complete(["hukix", "config", ""], 2),
             ["validate", "show"])
         self.assertEqual(
-            self._bash_complete(["hukix", "sessions", ""], 2), ["export"])
+            self._bash_complete(["hukix", "sessions", ""], 2),
+            list(la.SESSION_ACTIONS))
         self.assertEqual(
             self._bash_complete(["hukix", "sessions", "export", ""], 3),
             ["alpha", "beta"])
@@ -22666,10 +22665,39 @@ class TestShellCompletions(unittest.TestCase):
             ["install", "list", "update", "remove"])
         self.assertEqual(
             self._bash_complete(["hukix", "completions", ""], 2),
-            ["bash", "zsh"])
+            ["bash", "zsh", "fish"])
         flags = self._bash_complete(["hukix", "--"], 1)
         self.assertIn("--provider", flags)
         self.assertIn("--resume", flags)
+
+    def test_completions_match_dispatch_table(self):
+        # Issue #632: the completion lists drifted from main()'s
+        # dispatch (dream/map/wiki/knowledge-debt/release-notes and
+        # sessions search/delete/rename never completed). Parse the
+        # dispatch literals out of hukix.py and require the shared
+        # constants -- and every generated script -- to match them.
+        source = (REPO_ROOT / "hukix.py").read_text(encoding="utf-8")
+        dispatched = set(re.findall(
+            r'args\[:1\] == \["([^"]+)"\]', source))
+        pairs = re.findall(
+            r'args\[:2\] == \["([^"]+)", "([^"]+)"\]', source)
+        dispatched.update(first for first, _second in pairs)
+        dispatched.discard("_detached-run")  # internal worker entry
+        self.assertEqual(dispatched, set(la.CLI_SUBCOMMANDS))
+        self.assertEqual(
+            [second for first, second in pairs if first == "sessions"],
+            list(la.SESSION_ACTIONS))
+        bash = la._bash_completions_script()
+        fish = la._fish_completions_script()
+        zsh = la._zsh_completions_script()
+        for name in la.CLI_SUBCOMMANDS:
+            self.assertIn(name, bash, name)
+            self.assertIn(name, fish, name)
+            self.assertIn("'%s:" % name, zsh, name)
+        for action in la.SESSION_ACTIONS:
+            self.assertIn(action, bash, action)
+            self.assertIn(action, fish, action)
+            self.assertIn("'%s:" % action, zsh, action)
 
     def test_completions_subcommand(self):
         for shell, marker in (("bash", "_hukix_complete"),
