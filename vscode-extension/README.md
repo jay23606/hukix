@@ -28,15 +28,29 @@ REPL already work exactly as designed.
   auto-detect from API keys).
 - `hukix.model` — model override (empty = provider default).
 
-## Install (from source)
+## Install
 
-Copy this folder into your VS Code extensions directory
-(`~/.vscode/extensions/loophalt.hukix-0.1.0/`) and reload the window,
-or package it with `vsce package` and install the `.vsix`. The packaged
-`.vsix` ships only the runtime files (`extension.js`, `helpers.js`,
-`package.json`, this README, `icon.png` and `CHANGELOG.md`); tests and
-other dev files are excluded by `.vscodeignore`. It is not published on
-the Marketplace — that is a maintainer step.
+The extension is not on the VS Code Marketplace yet, and there is no
+prebuilt `.vsix` release asset, so install it from source:
+[github.com/loophalt/hukix](https://github.com/loophalt/hukix).
+
+```console
+$ git clone https://github.com/loophalt/hukix.git
+$ cd hukix/vscode-extension
+$ npx @vscode/vsce package
+$ code --install-extension hukix-0.1.0.vsix
+```
+
+Alternatively, copy this folder into your VS Code extensions directory
+(`~/.vscode/extensions/loophalt.hukix-0.1.0/`) and reload the window.
+The packaged `.vsix` ships only the runtime files (`extension.js`,
+`helpers.js`, `package.json`, this README, `icon.png` and
+`CHANGELOG.md`); tests and other dev files are excluded by
+`.vscodeignore`.
+
+Source: <https://github.com/loophalt/hukix> ·
+Homepage: <https://hukix.dev> ·
+Issues: <https://github.com/loophalt/hukix/issues>
 
 ## Tests
 
