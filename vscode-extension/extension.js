@@ -12,12 +12,25 @@ const {
   buildSelectionPrompt,
   detectShellType,
   findReusableTerminal,
+  pickWorkspaceFolder,
   shellQuote,
 } = require("./helpers");
 
 function workspaceCwd() {
-  const folders = vscode.workspace.workspaceFolders;
-  return folders && folders.length ? folders[0].uri.fsPath : undefined;
+  // Multi-root workspaces (issue #648): root the agent at the folder
+  // containing the active editor, not unconditionally at the first
+  // folder, so Ask About Selection in a second root does not send a
+  // path the agent's confinement then refuses.
+  const editor = vscode.window.activeTextEditor;
+  const activeFolder =
+    editor && editor.document && editor.document.uri
+      ? vscode.workspace.getWorkspaceFolder(editor.document.uri)
+      : undefined;
+  const folder = pickWorkspaceFolder(
+    vscode.workspace.workspaceFolders,
+    activeFolder
+  );
+  return folder ? folder.uri.fsPath : undefined;
 }
 
 // The terminal we create runs the user's default profile, which on
@@ -42,12 +55,13 @@ function launch(extraArgs, name) {
   // Reuse the named terminal while it is still alive (issue #650) so
   // a day of commands does not litter the panel with Hukix terminals;
   // hukix.reuseTerminal=false restores a fresh terminal per launch.
+  const cwd = workspaceCwd();
   const terminal =
     (cfg.get("reuseTerminal") !== false &&
-      findReusableTerminal(vscode.window.terminals, terminalName)) ||
+      findReusableTerminal(vscode.window.terminals, terminalName, cwd)) ||
     vscode.window.createTerminal({
       name: terminalName,
-      cwd: workspaceCwd(),
+      cwd,
     });
   terminal.sendText(
     buildLaunchCommand(

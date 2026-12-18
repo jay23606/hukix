@@ -12,6 +12,7 @@ const {
   detectShellType,
   findReusableTerminal,
   launchArgs,
+  pickWorkspaceFolder,
   quoteCommand,
   selectionPromptArg,
   shellQuote,
@@ -318,6 +319,43 @@ test("offline/plan toggles and extraArgs reach the launch command, quoted", () =
   // Toggles off and a malformed extraArgs setting add nothing.
   assert.deepEqual(baseArgs(config({ offline: false, plan: false, extraArgs: "--yes" })), []);
   assert.deepEqual(configExtraArgs(config({ extraArgs: ["--yes", "", 42, null] })), ["--yes"]);
+});
+
+test("pickWorkspaceFolder roots at the active editor's folder in multi-root workspaces", () => {
+  const first = { uri: { fsPath: "/work/first" } };
+  const second = { uri: { fsPath: "/work/second" } };
+  // Editing in the second root wins over folders[0] (issue #648), even
+  // when getWorkspaceFolder hands back a distinct folder object.
+  assert.equal(
+    pickWorkspaceFolder([first, second], { uri: { fsPath: "/work/second" } }),
+    second
+  );
+  assert.equal(pickWorkspaceFolder([first, second], first), first);
+  // No active editor / file outside every root: first folder fallback.
+  assert.equal(pickWorkspaceFolder([first, second], undefined), first);
+  assert.equal(
+    pickWorkspaceFolder([first, second], { uri: { fsPath: "/elsewhere" } }),
+    first
+  );
+  assert.equal(pickWorkspaceFolder([first, second], {}), first);
+  // Single-root and no-folder workspaces keep the old behaviour.
+  assert.equal(pickWorkspaceFolder([first], undefined), first);
+  assert.equal(pickWorkspaceFolder([], first), undefined);
+  assert.equal(pickWorkspaceFolder(undefined, first), undefined);
+});
+
+test("findReusableTerminal does not reuse a terminal rooted in another folder", () => {
+  const inFirst = { name: "Hukix", creationOptions: { cwd: "/work/first" } };
+  const inSecond = { name: "Hukix", creationOptions: { cwd: "/work/second" } };
+  const unknown = { name: "Hukix" };
+  assert.equal(
+    findReusableTerminal([inFirst, inSecond], "Hukix", "/work/second"),
+    inSecond
+  );
+  assert.equal(findReusableTerminal([inFirst], "Hukix", "/work/second"), undefined);
+  // Unknown creation cwd and no-cwd calls keep the old reuse behaviour.
+  assert.equal(findReusableTerminal([unknown], "Hukix", "/work/second"), unknown);
+  assert.equal(findReusableTerminal([inFirst], "Hukix"), inFirst);
 });
 
 test("findReusableTerminal returns only a live terminal with the name", () => {

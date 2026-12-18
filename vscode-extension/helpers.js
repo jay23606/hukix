@@ -126,13 +126,45 @@ function baseArgs(config) {
   return args;
 }
 
+// Which workspace folder should the agent root at (issue #648)? In a
+// multi-root workspace the folder containing the active editor wins —
+// rooting at folders[0] while the user edits in another root makes the
+// agent's confinement refuse the very file being asked about. The
+// active folder only counts when it is one of the workspace folders
+// (matched by path, so a stale or foreign folder object cannot win);
+// otherwise fall back to the first folder, then to no folder at all.
+function pickWorkspaceFolder(folders, activeFolder) {
+  const list = folders || [];
+  if (!list.length) return undefined;
+  const activePath =
+    activeFolder && activeFolder.uri && activeFolder.uri.fsPath;
+  if (activePath) {
+    const match = list.find(
+      (folder) => folder && folder.uri && folder.uri.fsPath === activePath
+    );
+    if (match) return match;
+  }
+  return list[0];
+}
+
 // The still-alive terminal with this name, if any (issue #650): a
 // terminal whose shell has exited carries an exitStatus, and sending
-// text to it would go nowhere, so it never counts as reusable.
-function findReusableTerminal(terminals, name) {
-  return (terminals || []).find(
-    (terminal) => terminal && terminal.name === name && terminal.exitStatus === undefined
-  );
+// text to it would go nowhere, so it never counts as reusable. When a
+// cwd is given (issue #648), a terminal created in a different
+// workspace folder is not reusable either — its shell still sits in
+// the old root. A terminal whose creation cwd is unknown stays
+// reusable, preserving the pre-multi-root behaviour.
+function findReusableTerminal(terminals, name, cwd) {
+  return (terminals || []).find((terminal) => {
+    if (!terminal || terminal.name !== name) return false;
+    if (terminal.exitStatus !== undefined) return false;
+    if (cwd) {
+      const createdCwd =
+        terminal.creationOptions && terminal.creationOptions.cwd;
+      if (createdCwd && createdCwd !== cwd) return false;
+    }
+    return true;
+  });
 }
 
 function launchArgs(command, config, extraArgs = []) {
@@ -203,6 +235,7 @@ module.exports = {
   detectShellType,
   findReusableTerminal,
   launchArgs,
+  pickWorkspaceFolder,
   quoteCommand,
   selectionPromptArg,
   shellQuote,
