@@ -59,6 +59,7 @@ import ast
 import base64
 import builtins
 import codecs
+import gzip
 import copy
 import csv
 import difflib
@@ -12491,13 +12492,19 @@ def _fetch_raw(url, limit=FETCH_RAW_LIMIT):
     req = urllib.request.Request(url, headers={
         "User-Agent": "Mozilla/5.0 (compatible; Hukix/%s; +https://github.com/loophalt/hukix)" % VERSION,
         "Accept": "text/html,application/json,text/plain,*/*",
+        "Accept-Encoding": "gzip",
     })
     try:
         opener = urllib.request.build_opener(_SSRFRedirectHandler())
         with opener.open(req, timeout=30) as resp:
-            raw = resp.read(limit + 1)
+            headers = dict(resp.headers)
+            if headers.get("Content-Encoding", "").lower() == "gzip":
+                with gzip.GzipFile(fileobj=io.BytesIO(resp.read())) as stream:
+                    raw = stream.read(limit + 1)
+            else:
+                raw = resp.read(limit + 1)
             return (raw[:limit], resp.headers.get_content_type(),
-                    dict(resp.headers), resp.geturl(),
+                    headers, resp.geturl(),
                     len(raw) > limit)
     except urllib.error.HTTPError as e:
         raise ToolError("HTTP %d reading %s" % (e.code, url))
@@ -12507,9 +12514,22 @@ def _fetch_raw(url, limit=FETCH_RAW_LIMIT):
 
 def fetch_url_text(url, max_chars=12000):
     """Fetch a URL and return (title, readable_text, links, final_url)."""
-    raw, ctype, _headers, final_url, truncated = _fetch_raw(url)
+    raw, ctype, headers, final_url, truncated = _fetch_raw(url)
+    charset = None
+    content_type = headers.get("Content-Type", "")
+    match = re.search(r"charset\s*=\s*[\"']?([^;\"'\s]+)", content_type, re.I)
+    if match:
+        charset = match.group(1)
+    if not charset:
+        match = re.search(br"<meta[^>]+charset\s*=\s*[\"']?([^\s\"'/>;]+)", raw[:4096], re.I)
+        if match:
+            charset = match.group(1).decode("ascii", errors="ignore")
+    try:
+        decoded = raw.decode(charset or "utf-8", errors="replace")
+    except LookupError:
+        decoded = raw.decode("utf-8", errors="replace")
     if ctype in ("text/html", "application/xhtml+xml"):
-        title, text, links = _TextExtractor().extract(raw.decode("utf-8", errors="replace"))
+        title, text, links = _TextExtractor().extract(decoded)
         out = text[:max_chars]
         if len(text) > max_chars:
             out += "\n[page text truncated at %d chars]" % max_chars
@@ -12518,7 +12538,7 @@ def fetch_url_text(url, max_chars=12000):
                     "past that point are missing]" % FETCH_RAW_LIMIT)
         return title, out, links, final_url
     if ctype in ("application/json", "text/plain", "text/markdown"):
-        text = raw.decode("utf-8", errors="replace")
+        text = decoded
         out = text[:max_chars]
         if len(text) > max_chars:
             out += "\n[page text truncated at %d chars]" % max_chars
