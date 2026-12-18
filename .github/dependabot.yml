@@ -1,0 +1,8 @@
+# Keep SHA-pinned actions fresh (fixes #663): Dependabot
+# proposes the new pin when an action releases.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"

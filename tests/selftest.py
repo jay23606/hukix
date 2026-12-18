@@ -16804,6 +16804,15 @@ class TestCiWorkflow(unittest.TestCase):
         self.assertEqual(
             workflow.count("python3 -m unittest tests.selftest"), 3)
         self.assertIn("cancel-in-progress: true", workflow)
+        # Least-privilege token and SHA-pinned actions, kept
+        # fresh by Dependabot (fixes #663).
+        self.assertIn("permissions:\n  contents: read", workflow)
+        for used in re.findall(r"uses:\s*(\S+)", workflow):
+            self.assertRegex(used, r"@[0-9a-f]{40}$", used)
+        dependabot = (REPO_ROOT / ".github"
+                      / "dependabot.yml").read_text(encoding="utf-8")
+        self.assertIn('package-ecosystem: "github-actions"',
+                      dependabot)
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         ci = readme[readme.index("### Continuous integration"):]
         for needle in ("macOS", "Windows", "`selftest (3.10)`",
