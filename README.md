@@ -563,8 +563,12 @@ spec in `.hukix/automations/<name>.json`:
  "enabled": true, "created_at": "2026-12-04T09:00:00", "last_run": null}
 ```
 
-A schedule is an **interval** (`15m`, `1h`, `2h`, `1d`) or a **daily
-local time** (`09:30`) — a deliberately tiny language, not cron syntax.
+A schedule is an **interval** (`15m`, `1h`, `2h`, `1d`), a **daily
+local time** (`09:30`) or a **weekly local time** (`mon 09:30`,
+`mon,thu 09:30`, `weekdays 09:30`, `weekends 09:30`) — a deliberately
+tiny language, not cron syntax. Weekly times are wall-clock local
+times, so they do not drift across DST or downtime the way a relative
+interval does.
 Names are slug-safe (`pr-watch`, `seo-crawl`).
 
 Hukix does not daemonise. Point cron, Task Scheduler or a systemd

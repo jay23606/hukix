@@ -1569,13 +1569,14 @@ TOOL_SPECS = [
         "name": "make_automation",
         "description": ("Create a scheduled automation for this project: a job spec saved to "
                         ".hukix/automations/<name>.json. The schedule is an interval like "
-                        "'15m', '1h', '2h', '1d' or a daily local time like '09:30'. Due jobs "
+                        "'15m', '1h', '2h', '1d', a daily local time like '09:30', or a "
+                        "weekly local time like 'mon 09:30' / 'weekdays 09:30'. Due jobs "
                         "run when `hukix --run-automations` is invoked (e.g. from cron). Use "
                         "it when the user asks for recurring work — a watch, a periodic check, "
                         "a scheduled report."),
         "properties": {
             "name": {"type": "string", "description": "Slug-safe job name, e.g. 'pr-watch'"},
-            "schedule": {"type": "string", "description": "Interval ('15m', '1h', '1d') or daily local time ('09:30')"},
+            "schedule": {"type": "string", "description": "Interval ('15m', '1h', '1d'), daily local time ('09:30'), or weekly local time ('mon 09:30', 'weekdays 09:30')"},
             "task": {"type": "string", "description": "The complete instruction the agent executes on each run"},
             "enabled": {"type": "boolean", "description": "Whether the job runs (default true)"},
         },
@@ -17390,8 +17391,11 @@ def tool_use_skill(ctx, name):
 #
 # A job is a JSON spec in .hukix/automations/<name>.json inside the
 # project root: {name, schedule, task, enabled, created_at, last_run}.
-# A schedule is an interval ("15m", "1h", "2h", "1d") or a daily local
-# time ("09:30") — deliberately a tiny language, not cron syntax.
+# A schedule is an interval ("15m", "1h", "2h", "1d"), a daily local
+# time ("09:30") or a weekly local time ("mon 09:30", "mon,thu 09:30",
+# "weekdays 09:30", "weekends 09:30") — deliberately a tiny language,
+# not cron syntax. Weekly times are wall-clock local times, so they do
+# not drift across DST the way a relative interval does.
 # Hukix does not daemonise: an external scheduler (cron, Task
 # Scheduler, a systemd timer) runs `hukix --run-automations`, which
 # executes every due job once through the normal agent loop, appends a
@@ -17401,17 +17405,26 @@ def tool_use_skill(ctx, name):
 _AUTOMATION_NAME_RX = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _INTERVAL_RX = re.compile(r"^(\d+)\s*([mhd])$")
 _DAILY_RX = re.compile(r"^([01][0-9]|2[0-3]):([0-5][0-9])$")
+_WEEKLY_RX = re.compile(r"^([a-z,]+)\s+([01][0-9]|2[0-3]):([0-5][0-9])$")
+_WEEKDAYS = {"mon": 0, "monday": 0, "tue": 1, "tuesday": 1, "wed": 2,
+             "wednesday": 2, "thu": 3, "thursday": 3, "fri": 4,
+             "friday": 4, "sat": 5, "saturday": 5, "sun": 6, "sunday": 6,
+             "weekday": (0, 1, 2, 3, 4), "weekdays": (0, 1, 2, 3, 4),
+             "weekend": (5, 6), "weekends": (5, 6)}
+_DAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
 
 def _parse_schedule(schedule):
     """Validate a schedule string.
 
-    Returns ("interval", minutes) or ("daily", (hour, minute)).
-    Raises ToolError for anything else.
+    Returns ("interval", minutes), ("daily", (hour, minute)) or
+    ("weekly", (days, hour, minute)) where days is a sorted tuple of
+    weekday numbers (Monday=0). Raises ToolError for anything else.
     """
     if not isinstance(schedule, str) or not schedule.strip():
-        raise ToolError("a schedule is required: an interval like '15m' / '1h' / '2h' / '1d' "
-                        "or a daily time like '09:30'")
+        raise ToolError("a schedule is required: an interval like '15m' / '1h' / '2h' / '1d', "
+                        "a daily time like '09:30', or a weekly time like 'mon 09:30' / "
+                        "'weekdays 09:30'")
     s = schedule.strip().lower()
     m = _INTERVAL_RX.match(s)
     if m:
@@ -17422,15 +17435,38 @@ def _parse_schedule(schedule):
     m = _DAILY_RX.match(s)
     if m:
         return "daily", (int(m.group(1)), int(m.group(2)))
-    raise ToolError("unrecognised schedule %r — use an interval like '15m', '1h', '2h', '1d' "
-                    "or a daily time like '09:30'" % schedule)
+    m = _WEEKLY_RX.match(s)
+    if m:
+        days = set()
+        for token in m.group(1).split(","):
+            day = _WEEKDAYS.get(token)
+            if day is None:
+                break
+            days.update(day if isinstance(day, tuple) else (day,))
+        else:
+            if days:
+                return "weekly", (tuple(sorted(days)),
+                                  int(m.group(2)), int(m.group(3)))
+    raise ToolError("unrecognised schedule %r — use an interval like '15m', '1h', '2h', '1d', "
+                    "a daily time like '09:30', or a weekly time like 'mon 09:30' / "
+                    "'weekdays 09:30'" % schedule)
 
 
 def _schedule_label(schedule):
-    """Canonical stored form of a schedule: '15m' / '2h' / '1d' / 'HH:MM'."""
+    """Canonical stored form of a schedule: '15m' / '2h' / '1d' / 'HH:MM'
+    / 'mon HH:MM' / 'mon,thu HH:MM' / 'weekdays HH:MM'."""
     kind, value = _parse_schedule(schedule)
     if kind == "daily":
         return "%02d:%02d" % value
+    if kind == "weekly":
+        days, hour, minute = value
+        if days == (0, 1, 2, 3, 4):
+            name = "weekdays"
+        elif days == (5, 6):
+            name = "weekends"
+        else:
+            name = ",".join(_DAY_NAMES[d] for d in days)
+        return "%s %02d:%02d" % (name, hour, minute)
     if value % 1440 == 0:
         return "%dd" % (value // 1440)
     if value % 60 == 0:
@@ -17495,8 +17531,13 @@ def automation_next_due(spec, now=None):
 
     Interval jobs: last_run + interval; never run means due now.
     Daily jobs: today's scheduled time if the job has not run since it,
-    else tomorrow's. A disabled job still reports a time — callers
-    check `enabled` themselves (automation_is_due does).
+    else tomorrow's. Weekly jobs follow the same catch-up rule on
+    their scheduled weekdays: due now if the latest scheduled time has
+    passed without a run since, else the next scheduled weekday.
+    Scheduled times are built from the local calendar date, so the
+    wall-clock time holds across DST transitions. A disabled job still
+    reports a time — callers check `enabled` themselves
+    (automation_is_due does).
     """
     now = now or datetime.now()
     kind, value = _parse_schedule(spec.get("schedule", ""))
@@ -17505,12 +17546,30 @@ def automation_next_due(spec, now=None):
         if last is None:
             return now
         return last + timedelta(minutes=value)
-    today = now.replace(hour=value[0], minute=value[1], second=0, microsecond=0)
-    if last is not None and last >= today:
-        return today + timedelta(days=1)
-    if now >= today:
+    if kind == "daily":
+        today = now.replace(hour=value[0], minute=value[1], second=0, microsecond=0)
+        if last is not None and last >= today:
+            return today + timedelta(days=1)
+        if now >= today:
+            return now
+        return today
+    days, hour, minute = value
+
+    def occurrence(offset):
+        day = now.date() + timedelta(days=offset)
+        return datetime(day.year, day.month, day.day, hour, minute,
+                        tzinfo=now.tzinfo)
+
+    latest = max((occurrence(-n) for n in range(8)
+                  if (now.weekday() - n) % 7 in days
+                  and occurrence(-n) <= now), default=None)
+    # A job never fires for a scheduled time before it existed: the
+    # floor is the last run, or creation for a never-run job.
+    floor = last if last is not None else _parse_stamp(spec.get("created_at"))
+    if latest is not None and (floor is None or floor < latest):
         return now
-    return today
+    return min(occurrence(n) for n in range(8)
+               if (now.weekday() + n) % 7 in days and occurrence(n) > now)
 
 
 def automation_is_due(spec, now=None):
