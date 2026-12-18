@@ -2,3 +2,15 @@ __pycache__/
 *.pyc
 *.egg-info/
 .hukix.local.json
+
+# Local worktree / scratch directories (issue #659)
+prwatch-*/
+wt-*/
+.worktrees/
+worktrees/
+
+# Local secrets and build output
+.env
+node_modules/
+dist/
+*.vsix
