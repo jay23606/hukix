@@ -10153,6 +10153,19 @@ class TestSkills(unittest.TestCase):
         self.assertTrue(shipped)
         for name in shipped:
             self.assertIn(f"`{name}`", text, name)
+        # No shipped skill may instruct the model to run a
+        # non-existent `la` CLI: Hukix tools are called
+        # directly by name (fixes #655).
+        for name in shipped:
+            skill_text = (skills_dir / name / "SKILL.md").read_text(
+                encoding="utf-8")
+            self.assertNotRegex(skill_text, r"`la\s", name)
+        detail = (skills_dir / "detail-data" / "SKILL.md").read_text(
+            encoding="utf-8")
+        for needle in ("list_files", "repo_digest", "repo_wiki",
+                       "search_code", "When NOT to use",
+                       "Worked example", "Proof check"):
+            self.assertIn(needle, detail, needle)
 
 
 class TestReverseEngineeringSkill(unittest.TestCase):
