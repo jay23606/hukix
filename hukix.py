@@ -17395,14 +17395,33 @@ def tool_debate(ctx, question, draft=None, rounds=1, max_steps=10,
     return _truncate("\n\n".join(blocks), 16000)
 
 
+def _prepare_media_output(ctx, out):
+    """Resolve a media tool's output path like write_file does (#645).
+
+    Refuses to silently overwrite a file that has not been read in
+    this session (prior-read rule), checkpoints the current state so
+    /undo can restore it, and creates the parent directory so a
+    nested output path does not fail inside the external engine.
+    """
+    target = _resolve(ctx, out)
+    if target.is_dir():
+        raise ToolError("cannot write %s: it is a directory" % out)
+    ctx.check_prior_read(target, out)
+    ctx.checkpoint(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    return target
+
+
 def tool_make_audio(ctx, text, out, voice=None):
     _require_network(ctx, "make_audio")  # edge-tts is a cloud service
     engine = shutil.which("edge-tts")
     if not engine:
-        return ("error: no TTS engine available — looked for `edge-tts` on PATH. "
-                "Install it (pip install edge-tts) or build the video with make_video, "
-                "whose engine (ReelForge) has its own voice chain.")
-    target = _resolve(ctx, out)
+        raise ToolError(
+            "no TTS engine available — looked for `edge-tts` on PATH. "
+            "Install it (pip install edge-tts) or build the video with "
+            "make_video, whose engine (ReelForge) has its own voice "
+            "chain.")
+    target = _prepare_media_output(ctx, out)
     cmd = [engine, "--text", text, "--write-media", str(target)]
     if voice:
         cmd += ["--voice", voice]
@@ -17410,7 +17429,9 @@ def tool_make_audio(ctx, text, out, voice=None):
                           env=_child_env(ctx),
                           timeout=max(ctx.shell_timeout, 120))
     if proc.returncode != 0 or not target.is_file():
-        return "error: TTS failed: %s" % (proc.stderr.strip()[:400] or "no output file")
+        raise ToolError("TTS failed: %s"
+                        % (proc.stderr.strip()[:400] or "no output file"))
+    ctx.note_read(target)
     return "audio written: %s (%d bytes)" % (out, target.stat().st_size)
 
 
@@ -17419,13 +17440,14 @@ def tool_transcribe_audio(ctx, path, out=None, language=None):
     (openai-whisper CLI) on PATH. Nothing is faked when none is found."""
     engine = shutil.which("whisper")
     if not engine:
-        return ("error: no transcription engine available — looked for `whisper` on PATH. "
-                "Install openai-whisper (pip install -U openai-whisper; it also needs ffmpeg) "
-                "and try again.")
+        raise ToolError(
+            "no transcription engine available — looked for `whisper` "
+            "on PATH. Install openai-whisper (pip install -U "
+            "openai-whisper; it also needs ffmpeg) and try again.")
     source = _resolve(ctx, path)
     if not source.is_file():
-        return "error: audio file not found: %s" % path
-    target = _resolve(ctx, out) if out else None
+        raise ToolError("audio file not found: %s" % path)
+    target = _prepare_media_output(ctx, out) if out else None
     with tempfile.TemporaryDirectory(prefix="hukix-transcribe-") as tmpdir:
         cmd = [engine, str(source), "--output_format", "txt",
                "--output_dir", tmpdir, "--verbose", "False"]
@@ -17436,12 +17458,13 @@ def tool_transcribe_audio(ctx, path, out=None, language=None):
                               timeout=max(ctx.shell_timeout, 1800))
         produced = Path(tmpdir, source.stem + ".txt")
         if proc.returncode != 0 or not produced.is_file():
-            return "error: transcription failed: %s" % (
-                proc.stderr.strip()[:400] or "no transcript produced")
+            raise ToolError("transcription failed: %s" % (
+                proc.stderr.strip()[:400] or "no transcript produced"))
         text = produced.read_text(encoding="utf-8").strip()
     if target is None:
         return _truncate(text)
     target.write_text(text + "\n", encoding="utf-8")
+    ctx.note_read(target)
     return _truncate("transcript written: %s (%d bytes)\n\n%s"
                      % (out, target.stat().st_size, text))
 
@@ -17464,19 +17487,22 @@ def _find_reelforge(ctx):
 def tool_make_video(ctx, script_file, out):
     cmd_prefix = _find_reelforge(ctx)
     if not cmd_prefix:
-        return ("error: ReelForge not found — set REELFORGE_PATH to reelforge.py, "
-                "place a reelforge checkout next to the project, or install reelforge on PATH.")
+        raise ToolError(
+            "ReelForge not found — set REELFORGE_PATH to reelforge.py, "
+            "place a reelforge checkout next to the project, or "
+            "install reelforge on PATH.")
     script = _resolve(ctx, script_file)
     if not script.is_file():
-        return "error: script file not found: %s" % script_file
-    target = _resolve(ctx, out)
+        raise ToolError("script file not found: %s" % script_file)
+    target = _prepare_media_output(ctx, out)
     cmd = cmd_prefix + ["build", "--script", str(script), "--out", str(target)]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800,
                           env=_child_env(ctx))
     tail = (proc.stdout.strip().splitlines() or [""])[-3:]
     if proc.returncode != 0 or not target.is_file():
-        return "error: video build failed: %s" % (
-            (proc.stderr.strip() or "\n".join(tail))[:500])
+        raise ToolError("video build failed: %s" % (
+            (proc.stderr.strip() or "\n".join(tail))[:500]))
+    ctx.note_read(target)
     return "video written: %s (%d bytes)\n%s" % (
         out, target.stat().st_size, "\n".join(tail))
 
