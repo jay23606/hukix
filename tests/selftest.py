@@ -25931,6 +25931,67 @@ class TestCostAccounting(unittest.TestCase):
                 provider, "whatever-is-loaded",
                 {"input": 1_000_000, "output": 1_000_000}), 0.0)
 
+    def test_every_hosted_default_model_is_priced(self):
+        # Issue #629: eight providers' default models had no price
+        # row, so /cost always reported unknown for them. The
+        # defaults live in PROVIDER_DEFAULT_MODELS (which
+        # _make_provider reads), so this covers every hosted
+        # provider plus openai, and a new provider/default cannot
+        # land unpriced without failing here.
+        self.assertEqual(
+            set(la.PROVIDER_DEFAULT_MODELS),
+            set(la.HOSTED_PROVIDER_NAMES) | {"openai"})
+        for provider, model in la.PROVIDER_DEFAULT_MODELS.items():
+            with self.subTest(provider=provider, model=model):
+                self.assertIsNotNone(la._price_for(provider, model))
+                self.assertIsInstance(
+                    la.estimate_cost(
+                        provider, model,
+                        {"input": 1000, "output": 1000,
+                         "cached_input": 500}),
+                    float)
+        for provider, preset in la.LOCAL_PROVIDER_PRESETS.items():
+            self.assertEqual(
+                la.estimate_cost(
+                    provider, preset["default_model"],
+                    {"input": 1000, "output": 1000}), 0.0)
+
+    def test_new_default_price_rows_arithmetic(self):
+        # Spot-check the #629 rows (USD per 1M in/out, cached in):
+        # 1M in (500k cached) + 1M out each.
+        cases = [
+            # deepseek-chat peak $0.30/$1.20, cached $0.006
+            ("deepseek", "deepseek-chat", 0.5 * 0.30 + 0.5 * 0.006 + 1.20),
+            # cerebras gpt-oss-120b $0.35/$0.75, cached full price
+            ("cerebras", "gpt-oss-120b", 0.35 + 0.75),
+            # fireworks gpt-oss-120b $0.15/$0.60, cached $0.015
+            ("fireworks", "accounts/fireworks/models/gpt-oss-120b",
+             0.5 * 0.15 + 0.5 * 0.015 + 0.60),
+            # xai grok-4.7 $2/$6, cached $0.50 (under 200K prompt)
+            ("xai", "grok-4.7", 0.5 * 2.0 + 0.5 * 0.50 + 6.0),
+            # azure gpt-4.1 Global Standard $2/$8, cached $0.50
+            ("azure", "gpt-4.1", 0.5 * 2.0 + 0.5 * 0.50 + 8.0),
+            # bedrock US profile: 10% over the global $3/$15/$0.30
+            ("bedrock", la.BEDROCK_DEFAULT_MODEL,
+             0.5 * 3.30 + 0.5 * 0.33 + 16.50),
+            # iteracompute deepseek-v4.1-flash $0.14/$0.55, cached $0.006
+            ("iteracompute", "deepseek/deepseek-v4.1-flash",
+             0.5 * 0.14 + 0.5 * 0.006 + 0.55),
+        ]
+        for provider, model, expected in cases:
+            with self.subTest(provider=provider):
+                self.assertAlmostEqual(
+                    la.estimate_cost(
+                        provider, model,
+                        {"input": 1_000_000, "output": 1_000_000,
+                         "cached_input": 500_000}),
+                    expected)
+        self.assertEqual(
+            la.estimate_cost(
+                "openrouter",
+                la.PROVIDER_DEFAULT_MODELS["openrouter"],
+                {"input": 1_000_000, "output": 1_000_000}), 0.0)
+
     def test_unknown_model_cost_is_none(self):
         self.assertIsNone(la.estimate_cost(
             "anthropic", "claude-not-a-model",
