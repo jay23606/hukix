@@ -6941,6 +6941,70 @@ class TestInitCommand(unittest.TestCase):
 
 
 
+class TestHukixStateGitignore(unittest.TestCase):
+    # Issue #660: Hukix state under .hukix/ (semantic index with
+    # embedded source chunks, runs, automations, memory, diary)
+    # must be gitignored before a routine `git add .` publishes it,
+    # while shareable skills/commands/agents/plugins stay trackable.
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="hukix-gitignore-")
+        self.root = Path(self.tmp)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_ensure_creates_gitignore_with_state_entries(self):
+        added = la.ensure_hukix_state_gitignored(self.root)
+        self.assertEqual(added,
+                         list(la.HUKIX_STATE_GITIGNORE_ENTRIES))
+        text = (self.root / ".gitignore").read_text(encoding="utf-8")
+        for entry in la.HUKIX_STATE_GITIGNORE_ENTRIES:
+            self.assertIn(entry, text)
+        for shareable in (".hukix/skills", ".hukix/commands",
+                          ".hukix/agents", ".hukix/plugins"):
+            self.assertNotIn(shareable + "/", text.replace(
+                "# plugins stay trackable.", ""))
+        # Idempotent: a second call adds nothing and changes nothing.
+        self.assertEqual(la.ensure_hukix_state_gitignored(self.root),
+                         [])
+        self.assertEqual(
+            (self.root / ".gitignore").read_text(encoding="utf-8"),
+            text)
+
+    def test_ensure_preserves_existing_and_fills_only_missing(self):
+        (self.root / ".gitignore").write_text(
+            "node_modules/\n.hukix/runs/\n", encoding="utf-8")
+        added = la.ensure_hukix_state_gitignored(self.root)
+        self.assertNotIn(".hukix/runs/", added)
+        self.assertIn(".hukix/semantic-index.json", added)
+        text = (self.root / ".gitignore").read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("node_modules/\n"))
+        self.assertEqual(text.count(".hukix/runs/"), 1)
+
+    def test_blanket_hukix_ignore_is_respected(self):
+        (self.root / ".gitignore").write_text(".hukix/\n",
+                                              encoding="utf-8")
+        self.assertEqual(la.ensure_hukix_state_gitignored(self.root),
+                         [])
+        self.assertEqual(
+            (self.root / ".gitignore").read_text(encoding="utf-8"),
+            ".hukix/\n")
+
+    def test_state_paths_are_ignored_shareable_paths_are_not(self):
+        la.ensure_hukix_state_gitignored(self.root)
+        rules = la._gitignore_rules(self.root)
+        for rel in (".hukix/semantic-index.json",
+                    ".hukix/runs/abc/run.json",
+                    ".hukix/automations/nightly.json",
+                    ".hukix/memory.md", ".hukix/error-diary.md"):
+            self.assertTrue(la._is_ignored(rel, False, rules), rel)
+        for rel in (".hukix/skills/mine/SKILL.md",
+                    ".hukix/commands/go.md",
+                    ".hukix/agents/reviewer.md",
+                    ".hukix/plugins/pack/plugin.json"):
+            self.assertFalse(la._is_ignored(rel, False, rules), rel)
+
+
 class TestAtomicStateWrites(unittest.TestCase):
     # Issue #636: state JSON must never be truncated in place; a
     # failed save leaves the previous file intact, sessions keep one
