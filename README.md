@@ -175,7 +175,16 @@ session names (for `--resume` and `sessions export`):
 ```bash
 eval "$(hukix completions bash)"   # bash: add to ~/.bashrc to keep it
 eval "$(hukix completions zsh)"    # zsh: add to ~/.zshrc, after compinit
+hukix completions fish | source    # fish
 ```
+
+On Windows, PowerShell gets the same completions:
+
+```powershell
+hukix completions powershell | Out-String | Invoke-Expression
+```
+
+Add that line to your `$PROFILE` to keep it.
 
 The scripts complete both `hukix` and `nexvora`. For zsh you can also
 save the output as `_hukix` in a directory on `$fpath` and run
