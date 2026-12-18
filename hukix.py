@@ -32817,12 +32817,27 @@ def handle_repl_command(line, session, input_fn=None):
     return False
 
 
+def _new_fork_name(checkpoint_id):
+    """Fork session name for --rewind (issue #637).
+
+    The timestamp alone has one-second resolution, so two rewinds to
+    the same checkpoint within one second produced the same name and
+    the second save silently overwrote the first fork. The short
+    random suffix is the same fix detached runs already use
+    (_new_run_id).
+    """
+    return "fork-%d-%s-%s" % (
+        checkpoint_id, datetime.now().strftime("%Y%m%d%H%M%S"),
+        os.urandom(2).hex())
+
+
 def run_rewind(ctx, session_name, checkpoint_arg, input_fn=None,
                print_fn=None):
     """--rewind flow (fixes #10): list checkpoints, restore both sides.
 
     Restoring writes the rewound state to a NEW session file
-    (fork-<id>-<timestamp>) and leaves the original session untouched,
+    (fork-<id>-<timestamp>-<suffix>) and leaves the original session
+    untouched,
     so forking is: rewind, then continue with --resume <fork name>.
     File changes made after the checkpoint are undone on disk.
     Returns a process exit code.
@@ -32867,8 +32882,7 @@ def run_rewind(ctx, session_name, checkpoint_arg, input_fn=None,
         return 2
     for note in result["undone"]:
         print_fn(note)
-    fork_name = "fork-%d-%s" % (
-        checkpoint_id, datetime.now().strftime("%Y%m%d%H%M%S"))
+    fork_name = _new_fork_name(checkpoint_id)
     path = save_session(fork_name, messages, root=ctx.root,
                         checkpoints=ctx.conversation_checkpoints,
                         file_checkpoints=ctx.checkpoints,
