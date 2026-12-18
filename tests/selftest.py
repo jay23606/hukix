@@ -19831,6 +19831,35 @@ class TestConversationCheckpoints(unittest.TestCase):
         # The original session file is untouched by the fork.
         self.assertEqual(len(la.load_session("last")), 2)
 
+    def test_run_rewind_twice_keeps_both_forks(self):
+        # Issue #637: the fork name had one-second resolution, so a
+        # second rewind to the same checkpoint in the same second
+        # silently overwrote the first fork's transcript.
+        messages = [{"role": "user", "content": "hello"}]
+        checkpoint = self.ctx.snapshot_conversation(messages, "change a")
+        messages.append({"role": "user", "content": "change a"})
+        la.save_session("last", messages, root=self.root,
+                        checkpoints=self.ctx.conversation_checkpoints,
+                        file_checkpoints=self.ctx.checkpoints)
+        names = []
+        for _ in range(2):
+            out = []
+            ctx = la.Context(self.root, auto_yes=True,
+                             print_fn=lambda s: None)
+            rc = la.run_rewind(ctx, "last", str(checkpoint["id"]),
+                               print_fn=out.append)
+            self.assertEqual(rc, 0)
+            names.append([line.rsplit("--resume ", 1)[1].split(" ")[0]
+                          for line in out if "--resume fork-" in line][0])
+        self.assertNotEqual(names[0], names[1])
+        for name in names:
+            self.assertRegex(
+                name, r"^fork-%d-\d{14}-[0-9a-f]{4}$" % checkpoint["id"])
+            self.assertEqual(la.load_session(name),
+                             [{"role": "user", "content": "hello"}])
+        forks = list((self.root / ".hukix" / "sessions").glob("fork-*.json"))
+        self.assertEqual(len(forks), 2)
+
     def test_repl_rewind_lists_and_restores(self):
         provider = ScriptedProvider([])
         provider.model = "mock-model"

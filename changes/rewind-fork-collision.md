@@ -1,0 +1,1 @@
+- `--rewind` fork session names now carry a short random suffix (`fork-<id>-<timestamp>-<suffix>`, same fix detached run ids already use), so two rewinds to the same checkpoint within one second no longer overwrite the first fork (fixes #637). Adds 1 selftest rewinding twice and asserting both forks survive.
