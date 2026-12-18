@@ -16805,8 +16805,18 @@ class TestCiWorkflow(unittest.TestCase):
         workflow = (REPO_ROOT / ".github" / "workflows"
                     / "selftest.yml").read_text(encoding="utf-8")
         self.assertIn("runs-on: ubuntu-latest", workflow)
-        self.assertIn('"3.10"', workflow)
-        self.assertIn('"3.14"', workflow)
+        # Every supported Python runs on Linux, not just the oldest
+        # and newest (issue #665).
+        for version in ("3.10", "3.11", "3.12", "3.13", "3.14"):
+            self.assertIn('"%s"' % version, workflow, version)
+        # pyproject promises exactly the range CI tests.
+        pyproject = (REPO_ROOT / "pyproject.toml").read_text(
+            encoding="utf-8")
+        self.assertIn('requires-python = ">=3.10,<3.15"', pyproject)
+        for version in ("3.10", "3.11", "3.12", "3.13", "3.14"):
+            self.assertIn(
+                '"Programming Language :: Python :: %s"' % version,
+                pyproject, version)
         self.assertIn("selftest-macos:", workflow)
         self.assertIn("runs-on: macos-latest", workflow)
         self.assertIn("selftest-windows:", workflow)
@@ -16829,8 +16839,10 @@ class TestCiWorkflow(unittest.TestCase):
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         ci = readme[readme.index("### Continuous integration"):]
         for needle in ("macOS", "Windows", "`selftest (3.10)`",
-                       "`selftest (3.14)`", "`selftest-macos`",
-                       "`selftest-windows`"):
+                       "`selftest (3.11)`", "`selftest (3.12)`",
+                       "`selftest (3.13)`", "`selftest (3.14)`",
+                       "`selftest-macos`", "`selftest-windows`",
+                       "3.10–3.14"):
             self.assertIn(needle, ci, needle)
 
 

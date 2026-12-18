@@ -728,8 +728,8 @@ lines like those made every merge conflict with every other open PR.
 ### Continuous integration
 
 `.github/workflows/selftest.yml` runs the full selftest on every push
-to `main` and on every pull request, on Python 3.10 (oldest supported)
-and 3.14 (current) on Linux, plus Python 3.12 on macOS
+to `main` and on every pull request, on every supported Python —
+3.10, 3.11, 3.12, 3.13 and 3.14 — on Linux, plus Python 3.12 on macOS
 (`macos-latest`) and Python 3.14 on Windows (`windows-latest`) so
 platform-sensitive paths — shell sessions, process groups/signals,
 path handling, `serve_site` port binding, and the PowerShell
@@ -738,8 +738,12 @@ needs no network, API key, or third-party packages, so the workflow installs not
 nothing; a run takes about a minute. To make failures block merge, a
 maintainer enables the checks as required status checks: repo
 Settings → Branches → branch protection for `main` → Require status
-checks → `selftest (3.10)`, `selftest (3.14)`, `selftest-macos` and
-`selftest-windows`.
+checks → `selftest (3.10)`, `selftest (3.11)`, `selftest (3.12)`,
+`selftest (3.13)`, `selftest (3.14)`, `selftest-macos` and
+`selftest-windows`. The supported Python range is 3.10–3.14
+(`requires-python = ">=3.10,<3.15"` in `pyproject.toml`): the ceiling
+moves only once a new Python release joins the Linux matrix, so an
+untested interpreter is never silently promised.
 
 ## Roadmap
 
