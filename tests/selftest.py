@@ -15521,9 +15521,56 @@ class TestGitInfo(unittest.TestCase):
             out = la.run_tool(ctx, "git_info", {"action": "status"})
         self.assertIn("is not inside a git repository", out)
 
+    def test_diff_shows_stat_and_patch(self):
+        (self.root / "a.py").write_text("a = 2\n", encoding="utf-8")
+        out = la.run_tool(self.ctx, "git_info", {"action": "diff"})
+        self.assertIn("git diff vs HEAD:", out)
+        self.assertIn("a.py", out)
+        self.assertIn("-a = 1", out)
+        self.assertIn("+a = 2", out)
+        # file limits the diff; a clean file reports no changes
+        out = la.run_tool(self.ctx, "git_info",
+                          {"action": "diff", "file": "b.py"})
+        self.assertIn("no changes", out)
+        # ref diffs the working tree against an older commit
+        out = la.run_tool(self.ctx, "git_info",
+                          {"action": "diff", "ref": "HEAD~1",
+                           "file": "b.py"})
+        self.assertIn("-b = 1", out)
+        self.assertIn("+b = 2", out)
+
+    def test_diff_clean_tree(self):
+        out = la.run_tool(self.ctx, "git_info", {"action": "diff"})
+        self.assertIn("git diff vs HEAD: no changes", out)
+
+    def test_branch_lists_local_branches(self):
+        self.git("branch", "feature-x")
+        out = la.run_tool(self.ctx, "git_info", {"action": "branch"})
+        self.assertIn("git branch (2):", out)
+        self.assertIn("feature-x", out)
+        self.assertIn("* ", out)  # current branch marker
+
+    def test_blame_annotates_file(self):
+        out = la.run_tool(self.ctx, "git_info",
+                          {"action": "blame", "file": "b.py"})
+        self.assertIn("git blame b.py (1 line(s)):", out)
+        self.assertIn("b = 2", out)
+        out = la.run_tool(self.ctx, "git_info", {"action": "blame"})
+        self.assertIn("blame needs a file", out)
+
+    def test_diff_blame_reject_escapes_and_bad_refs(self):
+        for args in ({"action": "diff", "file": "../outside.py"},
+                     {"action": "blame", "file": "../outside.py"},
+                     {"action": "diff", "ref": "--output=/tmp/x"},
+                     {"action": "diff", "ref": "HEAD..HEAD~1"},
+                     {"action": "diff", "ref": "no-such-branch"}):
+            out = la.run_tool(self.ctx, "git_info", args)
+            self.assertTrue(out.startswith("error"), (args, out))
+
     def test_cannot_run_other_subcommands(self):
         out = la.run_tool(self.ctx, "git_info", {"action": "push"})
-        self.assertIn("action must be 'status' or 'log'", out)
+        self.assertIn("action must be 'status', 'log', 'diff', "
+                      "'branch' or 'blame'", out)
         out = la.run_tool(self.ctx, "git_info",
                           {"action": "log", "count": "1 --output=/tmp/x"})
         self.assertIn("count must be a positive integer", out)
