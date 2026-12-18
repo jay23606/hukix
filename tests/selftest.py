@@ -18967,21 +18967,120 @@ class TestMaxBudgetUsd(unittest.TestCase):
         return rc, out.getvalue(), err.getvalue()
 
     def test_estimate_cost_usd(self):
+        # Priced through the session meter's table (issue #628):
+        # provider-scoped rates, not the old three-model cap table.
         self.assertAlmostEqual(
-            la.estimate_cost_usd(1_000_000, 0, "claude-sonnet-4-5"), 3.0)
+            la.estimate_cost_usd(1_000_000, 0, "claude-sonnet-4-5",
+                                 "anthropic"), 3.0)
         self.assertAlmostEqual(
-            la.estimate_cost_usd(0, 1_000_000, "gpt-4.1"), 8.0)
+            la.estimate_cost_usd(0, 1_000_000, "gpt-4.1", "openai"), 8.0)
         self.assertAlmostEqual(
             la.estimate_cost_usd(1_000_000, 1_000_000,
-                                 "gemini-3-flash-preview"), 3.5)
-        # An unlisted hosted model uses the highest listed rates.
+                                 "gemini-3-flash-preview", "gemini"), 3.5)
+        # A cheap hosted model is charged its own rates, not Sonnet's.
         self.assertAlmostEqual(
-            la.estimate_cost_usd(1000, 1000, "some-future-model"), 0.018)
+            la.estimate_cost_usd(1_000_000, 1_000_000,
+                                 "openai/gpt-oss-120b", "groq"), 0.90)
+        # A dated model id prices as its undated form, like the meter.
+        self.assertAlmostEqual(
+            la.estimate_cost_usd(1_000_000, 0,
+                                 "claude-sonnet-4-5-20250929",
+                                 "anthropic"), 3.0)
+        # Cached input tokens bill at the cached rate.
+        self.assertAlmostEqual(
+            la.estimate_cost_usd(1_000_000, 0, "claude-sonnet-4-5",
+                                 "anthropic",
+                                 cached_input_tokens=1_000_000), 0.30)
         # Local runtimes bill nothing.
         self.assertEqual(
             la.estimate_cost_usd(10_000_000, 10_000_000,
                                  "qwen2.5-coder", "ollama"), 0.0)
-        self.assertEqual(la.estimate_cost_usd(0, 0, "claude-sonnet-4-5"), 0.0)
+        self.assertEqual(
+            la.estimate_cost_usd(0, 0, "claude-sonnet-4-5",
+                                 "anthropic"), 0.0)
+
+    def test_estimate_cost_usd_free_opus_and_override(self):
+        # Issue #628: the cap must agree with the session meter.
+        # A free OpenRouter model costs $0 against the cap, however
+        # much it is used — it used to be capped at Sonnet rates.
+        self.assertEqual(
+            la.estimate_cost_usd(
+                10_000_000, 10_000_000,
+                "nvidia/nemotron-3-ultra-550b-a55b:free",
+                "openrouter"), 0.0)
+        # An opus model is charged its real (higher) rates — it used
+        # to be under-counted at the $3/$15 fallback.
+        self.assertAlmostEqual(
+            la.estimate_cost_usd(1_000_000, 1_000_000,
+                                 "claude-opus-4-1", "anthropic"), 90.0)
+        self.assertAlmostEqual(
+            la.estimate_cost_usd(1_000_000, 1_000_000,
+                                 "claude-opus-4-5", "anthropic",
+                                 cached_input_tokens=500_000),
+            0.5 * 5.0 + 0.5 * 0.50 + 25.0)
+        # A config pricing override wins over the built-in table...
+        pricing = {"anthropic/claude-sonnet-4-5":
+                   {"input": 10.0, "output": 20.0, "cached_input": 1.0}}
+        self.assertAlmostEqual(
+            la.estimate_cost_usd(1_000_000, 1_000_000,
+                                 "claude-sonnet-4-5", "anthropic",
+                                 pricing=pricing,
+                                 cached_input_tokens=500_000),
+            0.5 * 10.0 + 0.5 * 1.0 + 20.0)
+        # ...and can price a model the table does not know, so it no
+        # longer falls back to the conservative rates.
+        pricing = {"mock/mock-1": {"input": 1.0, "output": 2.0}}
+        self.assertAlmostEqual(
+            la.estimate_cost_usd(1_000_000, 1_000_000, "mock-1",
+                                 "mock", pricing=pricing), 3.0)
+
+    def test_estimate_cost_usd_unpriced_fallback(self):
+        # Genuinely unpriced usage still counts against the cap at
+        # the conservative fallback rates, cached tokens included
+        # (no cached rate is known for it either).
+        self.assertAlmostEqual(
+            la.estimate_cost_usd(1000, 1000, "some-future-model",
+                                 "anthropic"), 0.018)
+        self.assertAlmostEqual(
+            la.estimate_cost_usd(1_000_000, 0, "some-future-model",
+                                 "anthropic",
+                                 cached_input_tokens=1_000_000), 3.0)
+        # The duplicate cap table is gone: one pricing system only.
+        self.assertFalse(hasattr(la, "MODEL_PRICES_USD_PER_MILLION"))
+
+    def test_budget_cap_free_model_never_trips(self):
+        # Issue #628 end to end: heavy use of a free model leaves
+        # the cap untouched and the turn completes.
+        provider = ScriptedProvider([
+            {"text": "Writing.", "tool_calls": [
+                call("1", "write_file", {"path": "app.py",
+                                         "content": "x = 1\n"})],
+             "usage": {"input": 10_000_000, "output": 10_000_000}},
+            {"text": "done", "tool_calls": [],
+             "usage": {"input": 10_000_000, "output": 10_000_000}},
+        ])
+        provider.name = "openrouter"
+        provider.model = "nvidia/nemotron-3-ultra-550b-a55b:free"
+        final = la.agent_turn(provider, self.ctx, [], "go",
+                              max_budget_usd=0.01)
+        self.assertEqual(final, "done")
+        self.assertEqual(self.ctx.last_turn_outcome, "completed")
+        self.assertEqual(provider.calls, 2)
+        self.assertEqual(self.ctx.session_cost_usd, 0.0)
+
+    def test_budget_cap_uses_pricing_override(self):
+        # Issue #628 end to end: the session's pricing override is
+        # what the cap charges. At the fallback rates this call is
+        # $1.05 (under the $1.50 cap); at the override rates it is
+        # $2.00, so the cap must trip.
+        ctx = la.Context(
+            self.root, auto_yes=True, print_fn=self.printed.append,
+            pricing={"mock/mock-1": {"input": 10.0, "output": 20.0}})
+        provider = _ExpensiveProvider()
+        la.agent_turn(provider, ctx, [], "go", max_budget_usd=1.50)
+        self.assertEqual(ctx.last_turn_outcome, "budget_cap")
+        self.assertEqual(provider.calls, 1)
+        self.assertAlmostEqual(ctx.session_cost_usd, 2.0)
 
     def test_budget_cap_stops_turn_mid_turn(self):
         provider = _ExpensiveProvider()
