@@ -4799,6 +4799,73 @@ class TestV03Features(unittest.TestCase):
         self.assertTrue(idx.is_file())
         self.assertIn("My Bakery", idx.read_text(encoding="utf-8"))
 
+    def test_scaffold_escapes_name_per_file_type(self):
+        # Issue #633: the project name is escaped for the context it
+        # lands in — an apostrophe must not break generated JS, and
+        # markup in the name must not inject into generated pages.
+        name = "Bob's <Bakery> & \"Sons\""
+        out = la.run_tool(self.ctx, "scaffold_project",
+                          {"template": "html", "name": name,
+                           "directory": "esc-html"})
+        self.assertIn("Scaffolded", out)
+        root = Path(self.tmp) / "esc-html"
+        index = (root / "index.html").read_text(encoding="utf-8")
+        self.assertIn("Bob&#x27;s &lt;Bakery&gt; &amp; &quot;Sons&quot;",
+                      index)
+        self.assertNotIn("<Bakery>", index)
+        # The JSON-LD name stays a valid JSON string value.
+        ld = index.split('type="application/ld+json">')[1].split(
+            "</script>")[0]
+        self.assertEqual(json.loads(ld)["name"], name)
+        script = (root / "script.js").read_text(encoding="utf-8")
+        self.assertIn(r"console.log('Bob\'s \u003cBakery> & \"Sons\""
+                      r" loaded');", script)
+        readme = (root / "README.md").read_text(encoding="utf-8")
+        self.assertIn("# Bob's &lt;Bakery&gt; &amp; \"Sons\"", readme)
+        for page in root.rglob("*"):
+            if page.is_file():
+                self.assertNotIn("{{NAME", page.read_text(
+                    encoding="utf-8"), str(page))
+
+        # Backticks and ${} cannot break out of the express
+        # template literal.
+        out = la.run_tool(self.ctx, "scaffold_project",
+                          {"template": "express",
+                           "name": "A `tick` ${evil}",
+                           "directory": "esc-express"})
+        self.assertIn("Scaffolded", out)
+        server = (Path(self.tmp) / "esc-express" /
+                  "server.js").read_text(encoding="utf-8")
+        self.assertIn(r"console.log(`A \`tick\` \${evil} listening",
+                      server)
+
+        # A quoted Python occurrence keeps the exact name once
+        # parsed, while markup inside a Python string is escaped;
+        # the generated module still compiles.
+        out = la.run_tool(self.ctx, "scaffold_project",
+                          {"template": "fastapi", "name": name,
+                           "directory": "esc-fastapi"})
+        self.assertIn("Scaffolded", out)
+        main_py = (Path(self.tmp) / "esc-fastapi" /
+                   "main.py").read_text(encoding="utf-8")
+        compile(main_py, "main.py", "exec")
+        self.assertIn('title="Bob\'s \\"Bakery\\" <Bakery>"', main_py)
+        self.assertIn("<h1>Bob&#x27;s &lt;Bakery&gt;", main_py)
+
+        # JSX text (nextjs page) gets HTML/brace escaping, while the
+        # layout's JS string keeps the apostrophe escaped for JS.
+        out = la.run_tool(self.ctx, "scaffold_project",
+                          {"template": "nextjs",
+                           "name": "Bob's {Bakery}",
+                           "directory": "esc-nextjs"})
+        self.assertIn("Scaffolded", out)
+        page = (Path(self.tmp) / "esc-nextjs" / "app" /
+                "page.js").read_text(encoding="utf-8")
+        self.assertIn("<h1>Bob&#x27;s &#123;Bakery&#125;</h1>", page)
+        layout = (Path(self.tmp) / "esc-nextjs" / "app" /
+                  "layout.js").read_text(encoding="utf-8")
+        self.assertIn(r'title: "Bob\'s {Bakery}"', layout)
+
     def test_scaffold_django(self):
         # Issue #313: django template writes the full runnable set,
         # substitutes the name and leaves no placeholders behind.

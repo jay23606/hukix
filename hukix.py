@@ -12279,6 +12279,90 @@ def _slugify(name):
     return slug or "app"
 
 
+def _escape_html_text(value, braces=False):
+    """Escape a project name for HTML text/attribute contexts
+    (issue #633). ``braces`` also neutralises ``{``/``}`` for JSX,
+    Svelte and Astro templates, where a bare brace starts an
+    expression instead of rendering as text."""
+    out = (value.replace("&", "&amp;").replace("<", "&lt;")
+           .replace(">", "&gt;").replace('"', "&quot;")
+           .replace("'", "&#x27;"))
+    if braces:
+        out = out.replace("{", "&#123;").replace("}", "&#125;")
+    return out
+
+
+def _escape_json_string(value):
+    """Escape a project name for a JSON (or JSON-LD) string literal,
+    without the surrounding quotes. ``<`` is unicode-escaped so a
+    name can never close an enclosing <script> block."""
+    return json.dumps(value, ensure_ascii=False)[1:-1].replace(
+        "<", "\\u003c")
+
+
+def _escape_js_string(value):
+    """Escape a project name for a JavaScript string or template
+    literal, without the surrounding quotes: quotes, backticks and
+    ``${`` interpolation are neutralised on top of the JSON escapes,
+    so ``Bob's Bakery`` stays valid JS (issue #633)."""
+    return (_escape_json_string(value).replace("'", "\\'")
+            .replace("`", "\\`").replace("${", "\\${"))
+
+
+def _scaffold_render(content, name, rel):
+    """Substitute {{NAME}}/{{NAME_SLUG}} in one scaffold file,
+    escaping the name for the context it lands in (issue #633): a
+    raw replace let a quote break generated JS/Python string
+    literals and let markup in the name inject into generated
+    pages. Plain names pass through unchanged, so the scaffold
+    golden hashes do not move."""
+    # Slug first: its charset is safe everywhere, and replacing it
+    # before the name keeps a name containing the literal text
+    # {{NAME_SLUG}} from being substituted a second time.
+    text = content.replace("{{NAME_SLUG}}", _slugify(name))
+    ext = os.path.splitext(rel)[1].lower()
+    if ext in (".html", ".htm", ".svelte", ".astro", ".jsx", ".tsx",
+               ".xml", ".svg"):
+        # The JSON-LD "name" value is a JSON string inside the page,
+        # not HTML: JSON-escape that one occurrence, HTML-escape
+        # the rest (titles, attributes, headings).
+        text = text.replace('"name": "{{NAME}}"',
+                            '"name": "%s"' % _escape_json_string(name))
+        text = text.replace("{{NAME}}", _escape_html_text(
+            name, braces=ext in (".svelte", ".astro", ".jsx", ".tsx")))
+    elif ext in (".js", ".mjs", ".cjs", ".ts"):
+        # Quoted occurrences are JS string/template literals; a bare
+        # occurrence is JSX text (nextjs app/page.js) and gets the
+        # HTML treatment instead.
+        text = re.sub(r"(['\"`])\{\{NAME\}\}",
+                      lambda m: m.group(1) + _escape_js_string(name),
+                      text)
+        text = text.replace("{{NAME}}",
+                            _escape_html_text(name, braces=True))
+    elif ext == ".py":
+        # An exactly-quoted occurrence is a Python string value
+        # (FastAPI title, template context) and keeps the name
+        # verbatim once parsed; any other occurrence is markup
+        # inside a Python string (the FastAPI <h1>), so it is
+        # HTML-escaped first and string-escaped second.
+        text = text.replace('"{{NAME}}"', '"%s"'
+                            % json.dumps(name, ensure_ascii=False)[1:-1])
+        text = text.replace("{{NAME}}", json.dumps(
+            _escape_html_text(name), ensure_ascii=False)[1:-1])
+    elif ext == ".json":
+        text = text.replace("{{NAME}}", _escape_json_string(name))
+    elif ext == ".md":
+        # Markdown renders raw HTML, so angle brackets are escaped;
+        # quotes/apostrophes stay readable in the README heading,
+        # and a newline cannot start a new heading.
+        text = text.replace("{{NAME}}", name.replace("&", "&amp;")
+                            .replace("<", "&lt;").replace(">", "&gt;")
+                            .replace("\r", " ").replace("\n", " "))
+    else:
+        text = text.replace("{{NAME}}", name)
+    return text
+
+
 def _scaffold_run_fence(is_windows=None):
     """Fence language for the scaffold README's run block (issue #98):
     the commands are the same on both platforms, but labelling the
@@ -12318,7 +12402,7 @@ def tool_scaffold_project(ctx, template, name, directory=None):
                 parent = parent.parent
             dest.parent.mkdir(parents=True, exist_ok=True)
             created_dirs.extend(missing)
-            text = content.replace("{{NAME}}", name).replace("{{NAME_SLUG}}", _slugify(name))
+            text = _scaffold_render(content, name, rel)
             if rel == "README.md" and fence != "bash":
                 text = text.replace("```bash", "```" + fence)
             # Checkpointed like every other file write, so /undo, /diff
