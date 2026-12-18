@@ -4868,6 +4868,30 @@ class TestV03Features(unittest.TestCase):
         out = la.run_tool(self.ctx, "scaffold_project", {"template": "flask", "name": "App One"})
         self.assertIn("refusing to overwrite", out)
 
+    def test_scaffold_rolls_back_on_mid_write_failure(self):
+        # Issue #634: a write failing midway must not leave a partial
+        # tree behind — the non-empty target would refuse every retry.
+        real_write_text = Path.write_text
+        calls = {"n": 0}
+
+        def flaky_write_text(self, *args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise OSError("disk full (injected)")
+            return real_write_text(self, *args, **kwargs)
+
+        with patch.object(Path, "write_text", flaky_write_text):
+            out = la.run_tool(self.ctx, "scaffold_project",
+                              {"template": "flask", "name": "Rollback App"})
+        self.assertIn("rolled back", out)
+        target = Path(self.tmp) / "rollback-app"
+        self.assertFalse(target.exists() and any(target.iterdir()),
+                         "partial scaffold left behind: %s" % out)
+        # The retry the issue says was refused now succeeds.
+        out = la.run_tool(self.ctx, "scaffold_project",
+                          {"template": "flask", "name": "Rollback App"})
+        self.assertIn("Scaffolded", out)
+
     def test_scaffold_unknown_template(self):
         out = la.run_tool(self.ctx, "scaffold_project", {"template": "rails", "name": "X"})
         self.assertIn("unknown template", out)
