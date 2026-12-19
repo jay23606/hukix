@@ -1,0 +1,1 @@
+- Daily automations no longer fire immediately when created after today's scheduled time: a job made at 16:00 for 09:30 used to be due at once for an occurrence before it existed, while the weekly path already waited for the next occurrence. Daily now applies the same creation floor (legacy specs without `created_at` keep catch-up). Adds 1 selftest.
