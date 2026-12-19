@@ -29,6 +29,14 @@ def main():
         print("README pins a selftest count; remove the number "
               "(see CONTRIBUTING.md)")
         return 1
+    with open(os.path.join(ROOT, ".github",
+                           "pull_request_template.md"),
+              encoding="utf-8") as fh:
+        template = fh.read()
+    if re.search(r"\b\d[\d,]* tests\b", template):
+        print("PR template pins a selftest count; use a "
+              "placeholder instead (see CONTRIBUTING.md)")
+        return 1
     print("selftest count (generated, pinned nowhere): %d tests" % count)
     return 0
 
