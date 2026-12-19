@@ -27720,15 +27720,21 @@ def _parse_skill(text):
     top (name, description). No YAML dependency — two keys are all we use.
     """
     meta = {}
-    body = text
-    if text.startswith("---"):
-        end = text.find("\n---", 3)
-        if end != -1:
-            for line in text[3:end].splitlines():
-                if ":" in line:
-                    k, v = line.split(":", 1)
-                    meta[k.strip().lower()] = _unquote_frontmatter_value(v.strip())
-            body = text[end + 4:].lstrip("\n")
+    # A UTF-8 BOM (Windows editors) must not hide the opening ---,
+    # the delimiters must be whole lines (---foo is body text, not
+    # frontmatter), and CRLF endings parse the same as LF — the
+    # config loader already tolerates BOM/CRLF for the same reason.
+    body = text[1:] if text.startswith("\ufeff") else text
+    match = re.match(
+        r"---[ \t]*(?:\r\n|\r|\n)(?:(.*?)(?:\r\n|\r|\n))?"
+        r"---[ \t]*(?:\r\n|\r|\n|\Z)",
+        body, re.DOTALL)
+    if match:
+        for line in (match.group(1) or "").splitlines():
+            if ":" in line:
+                k, v = line.split(":", 1)
+                meta[k.strip().lower()] = _unquote_frontmatter_value(v.strip())
+        body = body[match.end():].lstrip("\r\n")
     return meta, body
 
 
