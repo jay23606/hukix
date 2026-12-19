@@ -17930,6 +17930,13 @@ def automation_next_due(spec, now=None):
         if last is not None and last >= today:
             return today + timedelta(days=1)
         if now >= today:
+            # Same floor as weekly below: a job created after today's
+            # scheduled time does not fire for an occurrence before it
+            # existed — its first run is tomorrow's. A legacy spec with
+            # no created_at keeps the catch-up behaviour.
+            created = _parse_stamp(spec.get("created_at"))
+            if last is None and created is not None and created > today:
+                return today + timedelta(days=1)
             return now
         return today
     days, hour, minute = value
