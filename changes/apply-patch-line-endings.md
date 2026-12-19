@@ -1,0 +1,1 @@
+- `apply_patch` updates preserve the file's own line endings and final-newline presence: patching one line of a CRLF file no longer rewrites every line ending to LF (a whole-file diff), and a file with no final newline no longer gains one. Adds 1 selftest.

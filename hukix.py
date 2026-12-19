@@ -6027,7 +6027,13 @@ def _apply_hunks(path, text, hunks):
     Each hunk's context+removed lines must match exactly once at or
     after the previous hunk; a mismatch or an ambiguous match raises
     ToolError naming the file and hunk, before anything is written.
+    The file's own line-ending style and final-newline presence are
+    preserved: patching one line of a CRLF file must not rewrite every
+    line ending to LF (a whole-file diff), and a file with no final
+    newline keeps it that way.
     """
+    newline = "\r\n" if text.count("\r\n") > text.count("\n") - text.count("\r\n") else "\n"
+    final_newline = text.endswith(("\n", "\r"))
     lines = text.splitlines()
     cursor = 0
     for number, hunk in enumerate(hunks, 1):
@@ -6053,7 +6059,9 @@ def _apply_hunks(path, text, hunks):
         start = matches[0]
         lines[start:start + len(old)] = new
         cursor = start + len(new)
-    return "\n".join(lines) + ("\n" if lines else "")
+    if not lines:
+        return ""
+    return newline.join(lines) + (newline if final_newline else "")
 
 
 def tool_apply_patch(ctx, patch):
