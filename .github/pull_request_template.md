@@ -12,7 +12,9 @@ Fixes #
 python3 -m unittest tests.selftest
 ```
 
-<!-- Paste the result, e.g. `OK (795 tests)`. -->
+<!-- Paste the result, e.g. `Ran <N> tests in <T>s — OK`. Do not
+     copy a concrete count from an older PR: the suite size moves
+     with every test added (issue #311). -->
 
 ## Docs updated
 

@@ -17216,6 +17216,17 @@ class TestReadmeSelftestCount(unittest.TestCase):
             re.search(r"# \d+ tests", block),
             "README pins a selftest count again; remove the number "
             "instead of updating it (see CONTRIBUTING.md)")
+        # The PR template is the other place a stale concrete count
+        # survived (issue #311: its example still showed an old
+        # suite size long after the README pin was removed). Its
+        # example must stay a placeholder, not a number to copy.
+        template = (REPO_ROOT / ".github"
+                    / "pull_request_template.md").read_text(
+                        encoding="utf-8")
+        self.assertIsNone(
+            re.search(r"\b\d[\d,]* tests\b", template),
+            "PR template pins a selftest count; use a placeholder "
+            "instead of a concrete number (see CONTRIBUTING.md)")
 
 
 class TestCiWorkflow(unittest.TestCase):
