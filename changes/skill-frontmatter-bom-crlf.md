@@ -1,0 +1,1 @@
+- Skill/agent frontmatter now tolerates a UTF-8 BOM and CRLF line endings (Windows editors), and `---foo` is no longer mistaken for a frontmatter delimiter; covered by a new selftest in `TestSkills`.
