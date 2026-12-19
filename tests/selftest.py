@@ -4477,6 +4477,25 @@ class TestApplyPatch(unittest.TestCase):
                 "*** Begin Patch\n*** Add File: ../escape.py\n+x\n"
                 "*** End Patch")
 
+    def test_update_preserves_crlf_and_final_newline(self):
+        # Patching one line of a CRLF file must not rewrite every line
+        # ending to LF, and a missing final newline stays missing.
+        (self.root / "win.py").write_bytes(b"one\r\ntwo\r\nthree\r\n")
+        la.tool_read_file(self.ctx, "win.py")
+        la.tool_apply_patch(
+            self.ctx,
+            "*** Begin Patch\n*** Update File: win.py\n@@\n one\n-two\n+TWO\n three\n"
+            "*** End Patch")
+        self.assertEqual((self.root / "win.py").read_bytes(),
+                         b"one\r\nTWO\r\nthree\r\n")
+        (self.root / "bare.py").write_bytes(b"one\ntwo")
+        la.tool_read_file(self.ctx, "bare.py")
+        la.tool_apply_patch(
+            self.ctx,
+            "*** Begin Patch\n*** Update File: bare.py\n@@\n one\n-two\n+TWO\n"
+            "*** End Patch")
+        self.assertEqual((self.root / "bare.py").read_bytes(), b"one\nTWO")
+
     def test_apply_patch_is_a_write_tool(self):
         self.assertIn("apply_patch", la.WRITE_TOOLS)
         self.ctx.plan_mode = True
