@@ -15195,6 +15195,23 @@ class TestAutomations(unittest.TestCase):
                          datetime(2026, 12, 5, 9, 30))
         self.assertTrue(la.automation_is_due(spec, datetime(2026, 12, 5, 9, 45)))
 
+    def test_daily_created_after_slot_waits_for_tomorrow(self):
+        # A daily job created after today's scheduled time must not fire
+        # at once for an occurrence before it existed — the weekly path
+        # already guards this; daily must match.
+        fresh = {"name": "fresh", "schedule": "09:30", "enabled": True,
+                 "created_at": "2026-12-04T16:00:00", "last_run": None}
+        self.assertFalse(la.automation_is_due(fresh, datetime(2026, 12, 4, 17, 0)))
+        self.assertEqual(la.automation_next_due(fresh, datetime(2026, 12, 4, 17, 0)),
+                         datetime(2026, 12, 5, 9, 30))
+        self.assertTrue(la.automation_is_due(fresh, datetime(2026, 12, 5, 9, 45)))
+        # Created before today's slot: the missed slot still catches up.
+        early = dict(fresh, created_at="2026-12-04T08:00:00")
+        self.assertTrue(la.automation_is_due(early, datetime(2026, 12, 4, 10, 0)))
+        # Created yesterday, never run: today's missed slot catches up.
+        older = dict(fresh, created_at="2026-12-03T16:00:00")
+        self.assertTrue(la.automation_is_due(older, datetime(2026, 12, 4, 10, 0)))
+
     def test_weekly_schedule_label_normalises(self):
         self.assertIn("saved", self._create(name="monday-report",
                                             schedule="Monday 09:30"))
