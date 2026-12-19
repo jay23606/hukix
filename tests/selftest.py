@@ -9569,6 +9569,31 @@ class TestSkills(unittest.TestCase):
         self.assertIn("pr-review", skills)
         self.assertEqual(skills["pr-review"]["description"], "Use when: a PR needs review")
 
+    def test_frontmatter_tolerates_bom_and_crlf(self):
+        # A skill/agent file saved by a Windows editor (UTF-8 BOM,
+        # CRLF) must keep its name/description instead of silently
+        # registering under the filename with no description, and
+        # the body must not start with a stray carriage return.
+        for text in (
+                "\ufeff---\nname: seo-audit\ndescription: Audit\n"
+                "---\nBody\n",
+                "---\r\nname: seo-audit\r\ndescription: Audit\r\n"
+                "---\r\nBody\r\n",
+                "\ufeff---\r\nname: seo-audit\r\ndescription: Audit\r\n"
+                "---\r\nBody\r\n"):
+            meta, body = la._parse_skill(text)
+            self.assertEqual(meta, {"name": "seo-audit",
+                                    "description": "Audit"})
+            self.assertTrue(body.startswith("Body"), repr(body))
+        # ---foo is not a delimiter line, so this is plain body text
+        # with no frontmatter, not a name with a mangled body.
+        meta, body = la._parse_skill("---foo\nname: x\n---bar\nBody\n")
+        self.assertEqual(meta, {})
+        self.assertEqual(body, "---foo\nname: x\n---bar\nBody\n")
+        # Empty frontmatter still parses (regression guard).
+        meta, body = la._parse_skill("---\n---\nBody\n")
+        self.assertEqual((meta, body), ({}, "Body\n"))
+
     def test_frontmatter_value_keeps_unmatched_or_inner_quotes(self):
         meta, _ = la._parse_skill(
             "---\nname: it's\ndescription: \"half\nmodel: a \"b\" c\n---\nbody")
