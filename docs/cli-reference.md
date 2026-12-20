@@ -557,9 +557,9 @@ command and connects to no imported MCP server.
 
 ## Environment variables
 
-The code reads `HUKIX_*` names (the agent's internal name), not
-`HUKIX_*` — there are no `HUKIX_*` variables. Provider API keys are
-also listed per provider in docs/providers.md.
+The code reads `HUKIX_*` names; a few legacy `NEXVORA_*` names and
+the `LOOPHALT_AGENT_*` fallbacks below are still honoured. Provider
+API keys are also listed per provider in docs/providers.md.
 
 | Variable | Default | Effect |
 |----------|---------|--------|
@@ -571,6 +571,7 @@ also listed per provider in docs/providers.md.
 | `HUKIX_SMALL_MODEL` | the main model | Cheap model for compaction summaries and sub-agent turns when neither `--small-model` nor the `small_model` config key is set. |
 | `LOOPHALT_AGENT_SMALL_MODEL` | — | Fallback small-model name, used when `HUKIX_SMALL_MODEL` is unset. |
 | `HUKIX_TEXT_TOOL_CALLS` | unset | Set to `1` to use the text tool-calling protocol for models without native function calling (see `--text-tool-calls`). |
+| `NEXVORA_TEXT_TOOL_CALLS` | — | Legacy name for `HUKIX_TEXT_TOOL_CALLS`, still honoured. |
 | `HUKIX_CONTEXT_BUDGET` | `150000` (or the provider's own budget) | Token budget the context guard enforces; a positive integer overrides the default. |
 | `HUKIX_CREDENTIALS_FILE` | `~/.hukix/credentials.json` | Where MCP OAuth tokens are stored (see `hukix mcp login`). |
 | `HUKIX_TRUST_FILE` | `~/.hukix/trusted-folders.json` | Where folder trust is stored (see Folder trust below). |
@@ -613,14 +614,14 @@ also listed per provider in docs/providers.md.
 | `AZURE_OPENAI_API_KEY` | — | API key for the `azure` provider (sent as the `api-key` header). |
 | `AZURE_OPENAI_ENDPOINT` | — | Azure OpenAI resource endpoint for the `azure` provider, e.g. `https://<resource>.openai.azure.com`. |
 | `AZURE_OPENAI_BASE_URL` | — | Alias for `AZURE_OPENAI_ENDPOINT`. |
-| `AZURE_OPENAI_DEPLOYMENT` | `gpt-4.1` | Deployment name for the `azure` provider when neither `--model` nor `NEXVORA_MODEL` is set. |
+| `AZURE_OPENAI_DEPLOYMENT` | `gpt-4.1` | Deployment name for the `azure` provider when neither `--model` nor `HUKIX_MODEL` is set. |
 | `AZURE_OPENAI_API_VERSION` | `2024-10-21` | `api-version` parameter for Azure OpenAI requests. |
 | `AWS_ACCESS_KEY_ID` | — | AWS access key id for the `bedrock` provider (SigV4 signing). |
 | `AWS_SECRET_ACCESS_KEY` | — | AWS secret access key for the `bedrock` provider. |
 | `AWS_SESSION_TOKEN` | — | Session token for temporary AWS credentials (`bedrock` provider). |
 | `AWS_REGION` | `us-east-1` | AWS region for the `bedrock` provider. |
 | `AWS_DEFAULT_REGION` | — | Fallback region when `AWS_REGION` is unset (`bedrock` provider). |
-| `BEDROCK_MODEL_ID` | `us.anthropic.claude-sonnet-4-5-20250929-v1:0` | Bedrock model / inference-profile id when neither `--model` nor `NEXVORA_MODEL` is set. |
+| `BEDROCK_MODEL_ID` | `us.anthropic.claude-sonnet-4-5-20250929-v1:0` | Bedrock model / inference-profile id when neither `--model` nor `HUKIX_MODEL` is set. |
 | `HUKIX_EMBEDDING_BASE_URL` | `OPENAI_BASE_URL`, else OpenAI when `OPENAI_API_KEY` is set | OpenAI-compatible `/embeddings` endpoint for `build_index` / `semantic_search`; a local model server works and needs no key. |
 | `HUKIX_EMBEDDING_MODEL` | `text-embedding-3-small` | Embedding model for the semantic index; changing it re-embeds every file on the next `build_index`. |
 | `HUKIX_EMBEDDING_API_KEY` | `OPENAI_API_KEY` | Key for the embedding endpoint when it differs from the chat provider's. |
