@@ -88,15 +88,23 @@ function isSafeCommand(value) {
 // whole value turns it into one (nonexistent) program name instead of
 // letting the shell execute the injected part. A safe multi-word
 // command line the user wrote on purpose ("python hukix.py") is left
-// alone: quoting it whole would break it the same way.
+// alone: quoting it whole would break it the same way. The slash
+// marking a spaced path must be in the first token ("/opt/my
+// tools/hukix", "C:\Program Files\..."): a slash only in a later
+// token is in an argument, as in "python3 /home/user/hukix/hukix.py"
+// or "python ./hukix.py", and quoting those whole made the shell
+// look for a program named after the entire line. A trailing
+// executable extension still marks a spaced path whose first
+// component carries no slash ("Program Files\Hukix\hukix.exe").
 function quoteCommand(command, platform = process.platform, shellType) {
   const shell = shellType || detectShellType("", platform);
   const value = String(command == null ? "" : command).trim() || "hukix";
   if (isSafeCommand(value)) {
     if (!/\s/.test(value)) return value;
+    const firstToken = value.split(/\s+/)[0];
     const looksLikePath =
-      value.includes("/") ||
-      value.includes("\\") ||
+      firstToken.includes("/") ||
+      firstToken.includes("\\") ||
       /\.(exe|bat|cmd|ps1)$/i.test(value);
     if (!looksLikePath) return value;
   }
