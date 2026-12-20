@@ -162,6 +162,45 @@ test("quoteCommand quotes an executable path with spaces per shell", () => {
   assert.equal(quoteCommand("", "win32", "cmd"), "hukix");
 });
 
+test("quoteCommand leaves a command line whose path is an argument unquoted", () => {
+  // The form package.json suggests for hukix.command (a full path to
+  // hukix.py run with python3): the slash is in the argument, not in
+  // a spaced executable path, so the line must reach the shell as a
+  // command plus argument on every shell, not as one program name.
+  for (const [platform, shell] of [
+    ["linux", "posix"],
+    ["win32", "powershell"],
+    ["win32", "cmd"],
+  ]) {
+    assert.equal(
+      quoteCommand("python3 /home/user/hukix/hukix.py", platform, shell),
+      "python3 /home/user/hukix/hukix.py"
+    );
+    assert.equal(quoteCommand("python ./hukix.py", platform, shell), "python ./hukix.py");
+    assert.equal(
+      quoteCommand("python scripts/hukix.py", platform, shell),
+      "python scripts/hukix.py"
+    );
+  }
+  assert.equal(
+    buildLaunchCommand(
+      "python3 /home/user/hukix/hukix.py",
+      config(),
+      ["--review"],
+      "linux",
+      "posix"
+    ),
+    "python3 /home/user/hukix/hukix.py --review"
+  );
+  // A spaced executable path is still quoted whole: its slash is in
+  // the first token, or it ends in an executable extension.
+  assert.equal(quoteCommand("/opt/my tools/hukix", "linux", "posix"), "'/opt/my tools/hukix'");
+  assert.equal(
+    quoteCommand("Program Files\\Hukix\\hukix.exe", "win32", "cmd"),
+    '"Program Files\\Hukix\\hukix.exe"'
+  );
+});
+
 test("buildLaunchCommand quotes command, config values and prompt for cmd.exe", () => {
   const line = buildLaunchCommand(
     "C:\\Program Files\\Hukix\\hukix.exe",
