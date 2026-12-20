@@ -2606,6 +2606,8 @@ def _read_file_lines(p, encoding, start_line, end_line, prefix="", hasher=None):
     line_number = 1
     line_started = False
     previous_cr = False
+    saw_any = False
+    ended_with_break = False
 
     def emit(text):
         nonlocal output_size, total_size
@@ -2644,11 +2646,13 @@ def _read_file_lines(p, encoding, start_line, end_line, prefix="", hasher=None):
                             index += 1
                             continue
                     char = chunk[index]
+                    saw_any = True
                     if char in line_breaks:
                         if start <= line_number <= last_line:
                             begin_line()
                         line_number += 1
                         line_started = False
+                        ended_with_break = True
                         previous_cr = char == "\r"
                         index += 1
                         if line_number > last_line:
@@ -2657,6 +2661,7 @@ def _read_file_lines(p, encoding, start_line, end_line, prefix="", hasher=None):
                     end = index + 1
                     while end < len(chunk) and chunk[end] not in line_breaks:
                         end += 1
+                    ended_with_break = False
                     if start <= line_number <= last_line:
                         begin_line()
                         emit(chunk[index:end])
@@ -2670,7 +2675,17 @@ def _read_file_lines(p, encoding, start_line, end_line, prefix="", hasher=None):
         raise ToolError("cannot read %s: %s" % (p, e))
 
     if not output_lines:
-        emit("(empty file)")
+        # "(empty file)" is only true when the file really is empty;
+        # a range starting past the last line must say so (and how
+        # many lines there are), not claim the file is empty.
+        total_lines = 0 if not saw_any else (
+            line_number - 1 if ended_with_break else line_number)
+        if total_lines == 0:
+            emit("(empty file)")
+        else:
+            emit("(no lines in range: the file has %d line%s, "
+                 "requested from line %d)"
+                 % (total_lines, "" if total_lines == 1 else "s", start))
     if total_size > MAX_TOOL_RESULT:
         output.append("\n... [truncated %d chars]" % (total_size - MAX_TOOL_RESULT))
     return "".join(output)
@@ -2857,6 +2872,17 @@ def _render_csv_table(p, encoding="utf-8"):
 
 
 def tool_read_file(ctx, path, start_line=None, end_line=None):
+    for name, value in (("start_line", start_line),
+                        ("end_line", end_line)):
+        if value is not None and (not isinstance(value, int)
+                                  or isinstance(value, bool)
+                                  or value < 1):
+            raise ToolError("%s must be a positive integer, got %r"
+                            % (name, value))
+    if start_line is not None and end_line is not None \
+            and end_line < start_line:
+        raise ToolError("end_line (%d) is before start_line (%d)"
+                        % (end_line, start_line))
     p = _resolve(ctx, path)
     if not p.is_file():
         if not p.exists():
@@ -2965,8 +2991,10 @@ def tool_read_many_files(ctx, files):
         path = entry["path"]
         start_line = entry.get("start_line")
         end_line = entry.get("end_line")
-        if (start_line is not None and not isinstance(start_line, int)) or \
-                (end_line is not None and not isinstance(end_line, int)):
+        if (start_line is not None and (not isinstance(start_line, int)
+                                        or isinstance(start_line, bool))) or \
+                (end_line is not None and (not isinstance(end_line, int)
+                                           or isinstance(end_line, bool))):
             sections.append("=== %s ===\n"
                             "error: start_line/end_line must be integers" % path)
             continue
