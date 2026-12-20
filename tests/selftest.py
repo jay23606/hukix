@@ -811,6 +811,20 @@ class ToolTest(unittest.TestCase):
         out = la.run_tool(self.ctx, "grep", {"pattern": "(a+)+$"})
         self.assertIn("nested quantifier", out)
 
+    def test_search_code_rejects_nested_quantifier(self):
+        # search_code's pure-Python fallback uses plain re like grep,
+        # so it needs the same #169 guard; without it (a+)+$ against
+        # 40 a's + b hangs the fallback scan.
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "m.py", "content": "a" * 40 + "b\n"})
+        out = la.run_tool(self.ctx, "search_code",
+                          {"pattern": "(a+)+$"})
+        self.assertIn("nested quantifier", out)
+        # A quantified group with no quantifier inside still works.
+        out = la.run_tool(self.ctx, "search_code",
+                          {"pattern": "(ab|cd)+"})
+        self.assertNotIn("nested quantifier", out)
+
     def test_grep_grouped_alternation_still_works(self):
         # A quantified group with no quantifier inside is fine.
         la.run_tool(self.ctx, "write_file",
