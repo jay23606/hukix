@@ -13927,6 +13927,41 @@ class TestSiteInfo(unittest.TestCase):
         self.assertNotIn("sitemap-posts.xml", pages)
         self.assertNotIn("sitemap-pages.xml", pages)
 
+    def test_sitemap_locs_decode_entities_whitespace_and_cdata(self):
+        # Sitemaps are XML: query-string URLs arrive escaped
+        # (&amp;), generators pretty-print loc values on their own
+        # line, and some wrap them in CDATA. The raw regex kept
+        # "&amp;" literal, kept the padding (so a padded child
+        # sitemap failed the .xml check and was never followed),
+        # and dropped CDATA locs entirely.
+        raw = (
+            '<?xml version="1.0"?><urlset>'
+            "<url><loc>https://example.com/search?a=1&amp;b=2</loc></url>"
+            "<url><loc>\n  https://example.com/about\n</loc></url>"
+            "<url><loc><![CDATA[https://example.com/cdata?x=1&y=2]]>"
+            "</loc></url>"
+            "<url><loc>   </loc></url>"
+            "<url><loc>https://example.com/plain</loc></url>"
+            "</urlset>").encode("utf-8")
+        self.assertEqual(
+            la._sitemap_locs(raw),
+            ["https://example.com/search?a=1&b=2",
+             "https://example.com/about",
+             "https://example.com/cdata?x=1&y=2",
+             "https://example.com/plain"])
+        # A whitespace-padded index child must still look like a
+        # child sitemap, or _site_pages never fetches it.
+        index = (b"<sitemapindex><sitemap><loc>\n"
+                 b"  https://example.com/sitemap-posts.xml\n"
+                 b"</loc></sitemap></sitemapindex>")
+        self.assertEqual(la._sitemap_locs(index),
+                         ["https://example.com/sitemap-posts.xml"])
+        # End to end: the profile lists the decoded URL, not &amp;.
+        out = self._oversized_profile(self.HOMEPAGE, raw.decode("utf-8"))
+        self.assertIn("sitemap URLs: 4", out)
+        self.assertIn("https://example.com/search?a=1&b=2", out)
+        self.assertNotIn("&amp;", out)
+
     def test_robots_present(self):
         self.assertIn("robots.txt: yes", self._profile(robots_ok=True))
 

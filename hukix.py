@@ -13136,9 +13136,29 @@ _SITEMAP_INDEX_CHILD_CAP = 5
 
 
 def _sitemap_locs(raw):
-    """All <loc> values in a sitemap document."""
-    return re.findall(r"<loc>([^<]+)</loc>",
-                      raw.decode("utf-8", errors="replace"))
+    """All <loc> values in a sitemap document, as usable URLs.
+
+    Sitemaps are XML, so a query-string URL must arrive escaped
+    (``?a=1&amp;b=2``) and generators commonly pretty-print the
+    value on its own line or wrap it in CDATA. Decode entities,
+    unwrap CDATA (whose contents are literal, never unescaped)
+    and strip surrounding whitespace — a raw ``&amp;`` is not a
+    fetchable URL, and a whitespace-padded child-sitemap loc
+    fails the ``.xml`` check that follows a sitemap index.
+    Empty locs are skipped.
+    """
+    from html import unescape as _html_unescape
+
+    text = raw.decode("utf-8", errors="replace")
+    locs = []
+    for cdata, plain in re.findall(
+            r"<loc(?:\s[^>]*)?>\s*"
+            r"(?:<!\[CDATA\[(.*?)\]\]>|([^<]*?))"
+            r"\s*</loc>", text, re.S):
+        url = (cdata if cdata else _html_unescape(plain)).strip()
+        if url:
+            locs.append(url)
+    return locs
 
 
 SITEMAP_FETCH_LIMIT = 512 * 1024  # bytes per sitemap document
@@ -13165,7 +13185,7 @@ def _site_pages(base_url):
     except ToolError:
         return 0, [], False
     text = raw.decode("utf-8", errors="replace")
-    locs = re.findall(r"<loc>([^<]+)</loc>", text)
+    locs = _sitemap_locs(raw)
     if "<sitemapindex" in text:
         pages = []
         seen = set()
