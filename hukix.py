@@ -10576,6 +10576,11 @@ def tool_search_code(ctx, pattern, glob=None, path="."):
         rx = re.compile(pattern)
     except re.error as e:
         raise ToolError("bad regex: %s" % e)
+    # Same catastrophic-backtracking guard as grep (#169): ripgrep is
+    # linear-time, but the pure-Python fallback (no rg, another
+    # workspace root, rg vanishing mid-run) uses plain re, where
+    # (a+)+$ against a long non-matching line never returns.
+    _check_grep_pattern(pattern)
     base = _resolve(ctx, path)
     pattern_rx = None
     if glob is not None:
