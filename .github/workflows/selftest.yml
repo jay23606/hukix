@@ -4,6 +4,11 @@
 # minute. See the "Continuous integration" note in the README.
 name: selftest
 
+# Least privilege: jobs only read the repo
+# (fixes #663).
+permissions:
+  contents: read
+
 on:
   push:
     branches: [main]
@@ -19,14 +24,83 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Oldest supported Python (see requires-python in pyproject.toml)
-        # and the current release, on Linux.
-        python-version: ["3.9", "3.14"]
+        # Every supported Python (see requires-python in
+        # pyproject.toml), on Linux: a version-specific regression
+        # on the primary platform must not ship undetected (#665).
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
+      - name: Validate changelog fragments and counts
+        if: matrix.python-version == '3.10'
+        run: |
+          python3 scripts/collect_changelog.py --check
+          python3 scripts/check_counts.py
+
       - name: Run selftest
         run: python3 -m unittest tests.selftest
+
+  selftest-macos:
+    # macOS coverage (issue #320): platform-sensitive paths (shell
+    # sessions, process groups/signals, path handling, serve_site
+    # port binding) that Linux CI cannot catch. One Python version —
+    # the Linux matrix above stays the version-coverage axis. No blanket
+    # error-swallowing: a macOS failure must be fixed or the test
+    # explicitly skipped with a stated reason.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Run selftest
+        run: python3 -m unittest tests.selftest
+
+  selftest-windows:
+    # Windows coverage (issue #98): run_shell executes through
+    # PowerShell there and path handling differs (backslashes, drive
+    # letters), so the whole suite runs on windows-latest too. One
+    # Python version — the Linux matrix above stays the
+    # version-coverage axis. No blanket error-swallowing: a Windows
+    # failure must be fixed or the test explicitly skipped with a
+    # stated reason.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Python 3.14
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Run selftest
+        run: python3 -m unittest tests.selftest
+
+  vscode-extension:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - name: Test VS Code extension helpers
+        working-directory: vscode-extension
+        run: npm test
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install lint tools
+        run: python3 -m pip install --no-cache-dir ruff mypy
+      - name: Run ruff
+        run: ruff check
+      - name: Run mypy
+        run: mypy

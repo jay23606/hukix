@@ -1,0 +1,1 @@
+- Docs: add xAI, Azure OpenAI and Bedrock to the provider summary lists in `docs/providers.md` (tool-calling and vision footnotes, and the never-auto-detected list) — all three are in the at-a-glance table and have their own sections, but were missing from those lists. Docs only, no selftests added.

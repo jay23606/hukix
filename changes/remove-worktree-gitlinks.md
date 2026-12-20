@@ -1,0 +1,1 @@
+- Removed the stray `prwatch-0123pkt-1217/` worktree gitlinks (`wt-562`, `wt-594`, `wt-620`, `wt-621`) from the tree and extended the root `.gitignore` with worktree/scratch patterns (`prwatch-*/`, `wt-*/`, `.worktrees/`, `worktrees/`), `.env`, `node_modules/`, `dist/` and `*.vsix` (fixes #659). Adds 1 selftest pinning the new `.gitignore` patterns.

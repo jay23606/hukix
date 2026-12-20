@@ -1,0 +1,1 @@
+- Add a worked SEO basics skill for public pages and verify that Hukix loads it (fixes #534; 1 selftest).

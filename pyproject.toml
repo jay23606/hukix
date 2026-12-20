@@ -3,12 +3,14 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "nexvora"
+name = "hukix"
 version = "0.10.7"
-description = "Nexvora — a terminal coding agent that builds websites and apps from one prompt, with the Loophalt security scanner built in"
+description = "Hukix — a terminal coding agent that builds websites and apps from one prompt, with the Loophalt security scanner built in"
 readme = "README.md"
 license = { text = "MIT" }
-requires-python = ">=3.9"
+# Supported range is exactly what CI tests on Linux (#665); widen
+# the ceiling only once the new Python is in the matrix.
+requires-python = ">=3.10,<3.15"
 authors = [{ name = "Loophalt contributors" }]
 keywords = ["ai-agent", "coding-assistant", "cli", "security", "loophalt", "app-builder"]
 classifiers = [
@@ -16,16 +18,33 @@ classifiers = [
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Software Development",
     "Topic :: Security",
 ]
 
 [project.urls]
-Homepage = "https://github.com/loophalt/nexvora"
+Homepage = "https://github.com/loophalt/hukix"
 Scanner = "https://github.com/loophalt/loophalt"
 
 [project.scripts]
-nexvora = "nexvora:main"
+hukix = "hukix:main"
+nexvora = "hukix:main"
 
 [tool.setuptools]
-py-modules = ["nexvora"]
+py-modules = ["hukix", "hukix_diagram"]
+
+[tool.ruff]
+target-version = "py310"
+include = ["hukix.py", "hukix_diagram.py", "scripts/*.py"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
+
+[tool.mypy]
+python_version = "3.10"
+files = ["hukix_diagram.py"]
