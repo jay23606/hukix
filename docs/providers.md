@@ -40,8 +40,8 @@ starting a session (see "Verify your setup" below).
 Two columns need a footnote:
 
 - **Tool calling.** Hukix always sends its tool definitions. The
-  native Anthropic, OpenAI and Gemini providers speak each API's own
-  tool format; Moonshot, Groq, OpenRouter, Mistral, DeepSeek, Cerebras, Fireworks, IteraCompute, the local presets
+  native Anthropic, OpenAI, Gemini and Bedrock providers speak each
+  API's own tool format; Moonshot, Groq, OpenRouter, Mistral, DeepSeek, Cerebras, Fireworks, IteraCompute, xAI, Azure OpenAI, the local presets
   and generic
   OpenAI-compatible endpoints all go through the OpenAI function-calling
   format. Whether calls actually come back depends on the model you
@@ -50,10 +50,11 @@ Two columns need a footnote:
 - **Vision.** `view_image` sends a local image (png, jpg, gif, webp)
   to the model in the provider's native image format, so the model can
   look at a screenshot, a mockup, or an image asset — use it to
-  visually verify a site after building it. Anthropic, OpenAI and
-  Gemini receive the image natively; OpenAI-compatible endpoints and
-  Moonshot, Groq, OpenRouter, Mistral, DeepSeek, Cerebras, Fireworks and IteraCompute depend on the model you pick
-  (choose one that advertises vision). The local presets report no
+  visually verify a site after building it. Anthropic, OpenAI,
+  Gemini and Bedrock receive the image natively; OpenAI-compatible
+  endpoints and Moonshot, Groq, OpenRouter, Mistral, DeepSeek,
+  Cerebras, Fireworks, IteraCompute, xAI and Azure OpenAI depend on
+  the model you pick (choose one that advertises vision). The local presets report no
   vision: their default models are text-only, so `view_image` refuses
   with a clear error instead of sending an image the runtime would
   reject. Images over 5 MB, or with a long edge over 1568 px, are
@@ -78,7 +79,8 @@ Precedence: `--provider` beats the config file, which beats
 works). With none of those set, Hukix auto-detects from whichever key
 is present, in this order: `ANTHROPIC_API_KEY`, then `OPENAI_API_KEY`,
 then `GEMINI_API_KEY` / `GOOGLE_API_KEY`. **Moonshot, Groq, OpenRouter,
-Mistral, DeepSeek, Cerebras, Fireworks, IteraCompute and the local presets are never auto-detected** — setting only
+Mistral, DeepSeek, Cerebras, Fireworks, IteraCompute, xAI, Azure
+OpenAI, Bedrock and the local presets are never auto-detected** — setting only
 `GROQ_API_KEY` and running plain `hukix` still ends with "no provider
 available", so select those explicitly.
 
