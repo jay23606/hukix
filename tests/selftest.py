@@ -481,6 +481,27 @@ class ToolTest(unittest.TestCase):
         (self.root / "empty.txt").write_bytes(b"")
         self.assertEqual(la.run_tool(self.ctx, "read_file", {"path": "empty.txt"}), "(empty file)")
 
+    def test_read_file_rejects_invalid_line_range(self):
+        (self.root / "text.txt").write_text("one\ntwo\nthree\n",
+                                            encoding="utf-8")
+        for args in ({"start_line": 5, "end_line": 2},
+                     {"start_line": 0},
+                     {"start_line": -3, "end_line": -1},
+                     {"end_line": 0},
+                     {"start_line": True},
+                     {"start_line": 2.5}):
+            out = la.run_tool(self.ctx, "read_file",
+                              dict(path="text.txt", **args))
+            self.assertIn("error", out.lower(), args)
+            self.assertNotIn("(empty file)", out, args)
+        # A range past the last line is not an empty file either: it
+        # names the real line count so the caller can re-range.
+        out = la.run_tool(self.ctx, "read_file",
+                          {"path": "text.txt", "start_line": 99})
+        self.assertIn("no lines in range", out)
+        self.assertIn("3 lines", out)
+        self.assertNotIn("(empty file)", out)
+
     def test_read_file_size_limit_and_ranged_large_file(self):
         with patch.object(la, "MAX_READ_FILE_BYTES", 16, create=True):
             (self.root / "limit.txt").write_bytes(b"x" * 16)
