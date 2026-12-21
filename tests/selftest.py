@@ -1026,6 +1026,38 @@ class ToolTest(unittest.TestCase):
         self.assertIn('click c0 href "foo.py"', out)
         self.assertIn('click c1 href "foo"', out)
 
+    def test_repo_diagram_typescript_emitted_extension_specifiers(self):
+        # TypeScript NodeNext style: specifiers carry the emitted
+        # JavaScript extension ("../lib/util.js") while the file on
+        # disk is the TypeScript source ("lib/util.ts"). Every such
+        # import used to drop its edge, and .mts/.cts sources were
+        # not collected as components at all.
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "web/index.ts",
+                     "content": "import {x} from '../lib/util.js';\n"
+                                "import '../ui/view.jsx';\n"
+                                "import '../esm/mod.mjs';\n"
+                                "import '../common/mod.cjs';\n"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "lib/util.ts", "content": "export const x = 1;\n"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "ui/view.tsx", "content": "export const v = 1;\n"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "esm/mod.mts", "content": "export const m = 1;\n"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "common/mod.cts",
+                     "content": "export const c = 1;\n"})
+        out = la.run_tool(self.ctx, "repo_diagram", {})
+        self.assertIn("5 components, 4 import edges", out)
+        self.assertIn("- esm (1 file)", out)     # .mts collected
+        self.assertIn("- common (1 file)", out)  # .cts collected
+        # Sorted component keys: common/=c0, esm/=c1, lib/=c2,
+        # ui/=c3, web/=c4.
+        self.assertIn("c4 --> c2", out)  # web -> lib (util.js -> util.ts)
+        self.assertIn("c4 --> c3", out)  # web -> ui (view.jsx -> view.tsx)
+        self.assertIn("c4 --> c1", out)  # web -> esm (mod.mjs -> mod.mts)
+        self.assertIn("c4 --> c0", out)  # web -> common (mod.cjs -> mod.cts)
+
     def test_repo_digest_remote_public_url_is_https_github_only(self):
         # A model-supplied file:// (or http, ssh, ext::, lookalike
         # host) URL must never digest a repo outside the project
@@ -4497,6 +4529,24 @@ class TestApplyPatch(unittest.TestCase):
                 self.ctx,
                 "*** Begin Patch\n*** Delete File: missing.py\n"
                 "*** End Patch")
+
+    def test_duplicate_file_alias_refused(self):
+        # The same file under two spellings (a.txt vs ./a.txt) used to
+        # pass validation against the pre-patch state, so the second
+        # entry silently overwrote the first and the summary claimed
+        # both were applied.
+        for patch in (
+                "*** Begin Patch\n*** Add File: new.py\n+first\n"
+                "*** Add File: ./new.py\n+second\n*** End Patch",
+                "*** Begin Patch\n*** Update File: a.py\n@@\n-one\n+ONE\n"
+                "*** Delete File: sub/../a.py\n*** End Patch"):
+            with self.assertRaises(la.ToolError, msg=patch) as caught:
+                la.tool_apply_patch(self.ctx, patch)
+            self.assertIn("same file", str(caught.exception), patch)
+        self.assertFalse((self.root / "new.py").exists())
+        self.assertEqual((self.root / "a.py").read_text(encoding="utf-8"),
+                         "one\ntwo\nthree\n")
+        self.assertEqual(self.ctx.checkpoints, [])
 
     def test_prior_read_and_path_escape(self):
         (self.root / "unread.py").write_text("x\n", encoding="utf-8")
@@ -13774,6 +13824,8 @@ class _SiteFakeResponse:
     def __init__(self, body, url, ctype="text/html"):
         self._body = body if isinstance(body, bytes) else body.encode()
         self._url = url
+        self._pos = 0
+        self.read_sizes = []
         headers = Message()
         headers["Content-Type"] = ctype
         self.headers = headers
@@ -13785,7 +13837,15 @@ class _SiteFakeResponse:
         return False
 
     def read(self, limit=-1):
-        return self._body if limit is None or limit < 0 else self._body[:limit]
+        # Like a real HTTPResponse: each read advances through the body.
+        self.read_sizes.append(limit)
+        if limit is None or limit < 0:
+            chunk = self._body[self._pos:]
+            self._pos = len(self._body)
+            return chunk
+        chunk = self._body[self._pos:self._pos + limit]
+        self._pos += len(chunk)
+        return chunk
 
     def geturl(self):
         return self._url
@@ -14135,6 +14195,41 @@ class TestSiteInfo(unittest.TestCase):
                 "https://example.com/charset")
         self.assertEqual(text, "café")
         self.assertEqual(opener.encoding, "gzip")
+
+    def test_fetch_raw_gzip_is_bounded_and_corrupt_gzip_errors(self):
+        # The gzip branch used to resp.read() the whole compressed body
+        # before applying the limit, so a huge gzip response used
+        # unbounded memory; and a body that was not really gzip raised
+        # a raw BadGzipFile instead of a ToolError.
+        import gzip
+        fake_infos = [(socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                       ("93.184.216.34", 443))]
+        responses = []
+
+        def fetch(body, limit=10):
+            class _FakeOpener:
+                def open(self, req, timeout=30):
+                    response = _SiteFakeResponse(body, req.full_url,
+                                                 ctype="text/plain")
+                    response.headers["Content-Encoding"] = "gzip"
+                    responses.append(response)
+                    return response
+
+            with patch.object(la.urllib.request, "build_opener",
+                              lambda *handlers: _FakeOpener()), \
+                    patch.object(la.socket, "getaddrinfo",
+                                 return_value=fake_infos):
+                return la._fetch_raw("https://example.com/gz", limit=limit)
+
+        raw, _ct, _h, _f, truncated = fetch(gzip.compress(b"x" * 100))
+        self.assertEqual((raw, truncated), (b"x" * 10, True))
+        # Never an unbounded read of the compressed body.
+        self.assertTrue(responses[-1].read_sizes)
+        self.assertTrue(all(size is not None and size >= 0
+                            for size in responses[-1].read_sizes))
+        with self.assertRaises(la.ToolError) as caught:
+            fetch(b"this is not gzip at all")
+        self.assertIn("does not decompress", str(caught.exception))
 
     def test_meta_map_reversed_attributes(self):
         # The _meta_map reversed-attribute bug (#130) shipped unnoticed
@@ -17627,6 +17722,11 @@ class TestRetryBackoff(unittest.TestCase):
         self.assertEqual(la._parse_retry_after("-3"), 0.0)
         self.assertIsNone(la._parse_retry_after("junk"))
         self.assertIsNone(la._parse_retry_after(None))
+        # float() spellings of non-finite values are not durations:
+        # "inf" used to reach the usage-limit watchdog and crash its
+        # resume-time arithmetic, "nan" became an immediate retry.
+        for value in ("inf", "-inf", "nan", "1e999"):
+            self.assertIsNone(la._parse_retry_after(value), value)
 
     def test_parse_retry_after_http_date(self):
         now = datetime.now(timezone.utc)

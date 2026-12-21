@@ -63,7 +63,8 @@ A one-shot run plans, picks a scaffold, writes files, runs the build,
 fixes its own errors, then scans the result. The transcript prints each
 step as it happens. The exit code says how the run ended: `0` completed,
 `1` provider error, `2` usage or config error, `3` a cap was reached,
-`130` interrupted.
+`4` a hard provider usage limit outlasted the watchdog waits, `130`
+interrupted.
 
 ## 5. Read the plan before the files
 

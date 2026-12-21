@@ -6098,9 +6098,21 @@ def tool_apply_patch(ctx, patch):
     # Validate everything and compute the new state first: a patch
     # that fails anywhere writes nothing.
     plan = []  # (entry, resolved path, new text or None for delete)
+    seen_resolved = {}
     for entry in entries:
         path = entry["path"]
         p = _resolve(ctx, path)
+        # _parse_patch rejects the same spelling twice, but aliases of
+        # one file (a.txt vs ./a.txt, sub/../a.txt, a symlinked dir)
+        # resolve to the same path: both entries passed validation
+        # against the pre-patch state and the second write silently
+        # overwrote the first. Refuse the duplicate here, where the
+        # resolved path is known.
+        if p in seen_resolved:
+            raise ToolError(
+                "malformed patch: %s and %s are the same file; combine "
+                "its changes into one entry" % (seen_resolved[p], path))
+        seen_resolved[p] = path
         if p == ctx.root or p.is_dir():
             raise ToolError("apply_patch: %s is a directory" % path)
         if entry["action"] == "add":
@@ -12872,9 +12884,19 @@ def _fetch_raw(url, limit=FETCH_RAW_LIMIT):
         opener = urllib.request.build_opener(_SSRFRedirectHandler())
         with opener.open(req, timeout=30) as resp:
             headers = dict(resp.headers)
-            if headers.get("Content-Encoding", "").lower() == "gzip":
-                with gzip.GzipFile(fileobj=io.BytesIO(resp.read())) as stream:
-                    raw = stream.read(limit + 1)
+            if headers.get("Content-Encoding", "").strip().lower() == "gzip":
+                # Stream the decompression from the response instead of
+                # reading the whole compressed body first: resp.read()
+                # with no bound let a huge (or zip-bomb) gzip body use
+                # unbounded memory despite the limit, which only capped
+                # the decompressed prefix afterwards.
+                try:
+                    with gzip.GzipFile(fileobj=resp) as stream:
+                        raw = stream.read(limit + 1)
+                except (OSError, EOFError, zlib.error) as e:
+                    raise ToolError(
+                        "cannot read %s: the response claims gzip "
+                        "encoding but does not decompress (%s)" % (url, e))
             else:
                 raw = resp.read(limit + 1)
             return (raw[:limit], resp.headers.get_content_type(),
@@ -21031,9 +21053,15 @@ def _parse_retry_after(value, now=None):
     if not text:
         return None
     try:
-        return max(0.0, float(text))
+        seconds = float(text)
     except ValueError:
         pass
+    else:
+        # float() also accepts "inf"/"nan" (and "1e999" overflows to
+        # inf): a non-finite wait is unusable, not a duration — inf
+        # crashed the usage-limit watchdog's resume-time arithmetic
+        # and nan silently became an immediate retry.
+        return max(0.0, seconds) if math.isfinite(seconds) else None
     try:
         when = parsedate_to_datetime(text)
     except (TypeError, ValueError):

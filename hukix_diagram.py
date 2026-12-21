@@ -22,14 +22,24 @@ DEFAULT_MAX_COMPONENTS = 34
 # reported instead of loading the whole file into memory.
 MAX_SOURCE_FILE_BYTES = 1024 * 1024
 
-_SOURCE_SUFFIXES = {".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}
+_SOURCE_SUFFIXES = {".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs",
+                    ".mts", ".cts"}
 _SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv",
               "dist", "build", ".next", ".idea", ".hukix"}
 
 # import x from "y" | import "y" | require("y") | import("y")
 _JS_IMPORT_RE = re.compile(
     r"(?:from\s+|import\s*\(\s*|require\(\s*|import\s+)['\"]([^'\"]+)['\"]")
-_JS_EXTS = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs")
+_JS_EXTS = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts")
+# TypeScript's NodeNext convention: a relative specifier is written
+# with the emitted JavaScript extension ("./util.js") while the file
+# on disk is the TypeScript source ("util.ts"), so resolving only the
+# literal name drops every such import edge. Map each emitted
+# extension to the source extensions TypeScript substitutes for it.
+_TS_SUBSTITUTIONS = {".js": (".ts", ".tsx", ".d.ts"),
+                     ".jsx": (".tsx",),
+                     ".mjs": (".mts",),
+                     ".cjs": (".cts",)}
 
 
 def _collect_source_files(root, subdir="."):
@@ -129,7 +139,17 @@ def _resolve_js_specifier(spec, importer_dir, root):
     if not spec.startswith("."):
         return None  # bare specifier: an external package, not in the tree
     target = (importer_dir / spec).as_posix()
+    # The literal file wins (a real util.js is what "./util.js"
+    # names); only then try the TypeScript source it may stand for.
     candidates = [target]
+    # Exact suffix, not endswith: ".mjs" also ends with ".js", and
+    # substituting that would look for "util.m.ts" instead of the
+    # "util.mts" the specifier stands for.
+    emitted = Path(target).suffix
+    sources = _TS_SUBSTITUTIONS.get(emitted)
+    if sources:
+        stem = target[:-len(emitted)]
+        candidates.extend(stem + ext for ext in sources)
     candidates.extend(target + ext for ext in _JS_EXTS)
     candidates.extend(target + "/index" + ext for ext in _JS_EXTS)
     for cand in candidates:
