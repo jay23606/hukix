@@ -6,8 +6,8 @@ Hukix is a terminal coding agent shipped as one large Python module
 `vscode-extension/` that opens the same CLI in an integrated terminal.
 There are no third-party runtime dependencies: the packaging metadata
 in `pyproject.toml` lists exactly those two modules
-(`py-modules = ["hukix", "hukix_diagram"]`), requires Python 3.10 or
-newer, and wires the `hukix` console script to `hukix:main`.
+(`py-modules = ["hukix", "hukix_diagram"]`), requires Python 3.10–3.14
+(`requires-python = ">=3.10,<3.15"`), and wires the `hukix` console script to `hukix:main`.
 
 This page is the map, not the manual. For flags, REPL commands,
 config keys and environment variables see
