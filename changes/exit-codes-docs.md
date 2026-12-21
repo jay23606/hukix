@@ -1,0 +1,1 @@
+- Docs: fix the exit-code descriptions — remove an orphaned sentence fragment left after the exit-code table in `docs/cli-reference.md`, and add the missing exit code `4` (`usage_limit`, a hard provider usage limit that outlasted the watchdog waits) to the list in `docs/getting-started.md`. Docs only, no selftests added.

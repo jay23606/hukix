@@ -1266,8 +1266,6 @@ apply to one-shot runs (a prompt given on the command line). `hukix
 doctor` exits 1 when any of its checks fails (warnings allowed), so it
 can gate scripts.
 
-(`completed`, `provider_error`, `step_cap`, `usage_limit`, `interrupted`); `exit_code`
-
 ## Usage-limit watchdog
 
 A hard provider usage/quota limit (a 429 whose body says the quota is
