@@ -21031,9 +21031,15 @@ def _parse_retry_after(value, now=None):
     if not text:
         return None
     try:
-        return max(0.0, float(text))
+        seconds = float(text)
     except ValueError:
         pass
+    else:
+        # float() also accepts "inf"/"nan" (and "1e999" overflows to
+        # inf): a non-finite wait is unusable, not a duration — inf
+        # crashed the usage-limit watchdog's resume-time arithmetic
+        # and nan silently became an immediate retry.
+        return max(0.0, seconds) if math.isfinite(seconds) else None
     try:
         when = parsedate_to_datetime(text)
     except (TypeError, ValueError):

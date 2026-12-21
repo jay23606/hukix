@@ -1,0 +1,1 @@
+- A non-finite `Retry-After` header (`inf`, `nan`, or an overflowing value like `1e999`) is now treated as unusable instead of a wait duration, so it can no longer crash the usage-limit watchdog's resume-time arithmetic or silently become an immediate retry. Selftest coverage added in `TestRetryBackoff`.
