@@ -133,7 +133,7 @@ flowchart TD
 | `.hukix/` | This repo's own dogfood extensions: the `reviewer` sub-agent definition under `.hukix/agents/` and the `release-notes` and `test-writing` skills under `.hukix/skills/`. At runtime a project's `.hukix/` also holds automations, the wiki cache and auto-memory. |
 | `training/` | Datasets and fine-tuning notebooks for the house-model workstream (`train-part*.jsonl`, `validation.jsonl`, `train_colab.ipynb`, `train_kaggle.ipynb`); not used by the agent at runtime. |
 | `pyproject.toml` | Packaging metadata: the two `py-modules` (`hukix`, `hukix_diagram`), the `hukix` console script (`hukix:main`), and the Python version floor. |
-| `.github/workflows/selftest.yml` | CI: runs the full selftest on Linux (oldest and current Python) and macOS on every push to `main` and every pull request. |
+| `.github/workflows/selftest.yml` | CI: runs the full selftest on Linux (Python 3.10–3.14), macOS (3.12) and Windows (3.14) on every push to `main` and every pull request. |
 
 ## Boundaries worth knowing
 
