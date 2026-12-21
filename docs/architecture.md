@@ -6,8 +6,8 @@ Hukix is a terminal coding agent shipped as one large Python module
 `vscode-extension/` that opens the same CLI in an integrated terminal.
 There are no third-party runtime dependencies: the packaging metadata
 in `pyproject.toml` lists exactly those two modules
-(`py-modules = ["hukix", "hukix_diagram"]`), requires Python 3.10 or
-newer, and wires the `hukix` console script to `hukix:main`.
+(`py-modules = ["hukix", "hukix_diagram"]`), requires Python 3.10–3.14
+(`requires-python = ">=3.10,<3.15"`), and wires the `hukix` console script to `hukix:main`.
 
 This page is the map, not the manual. For flags, REPL commands,
 config keys and environment variables see
@@ -29,7 +29,7 @@ flowchart TD
     system["build_system_prompt()<br/>base prompt + hierarchical memory<br/>+ skills catalogue + sub-agents catalogue"]
     turn["agent_turn()<br/>model/tool loop, context guard,<br/>compaction, structured stop reasons"]
     makeprov["make_provider()<br/>selects a provider class"]
-    providers["AnthropicProvider<br/>OpenAIProvider (incl. local presets)<br/>GeminiProvider"]
+    providers["AnthropicProvider<br/>OpenAIProvider (incl. local presets)<br/>AzureOpenAIProvider<br/>BedrockProvider<br/>GeminiProvider"]
     models["Model APIs<br/>HTTPS / SSE, bring your own key<br/>or a local OpenAI-compatible runtime"]
     dispatch["run_tool() dispatcher<br/>tool policy, permission rules,<br/>plan mode, sub-agent restrictions, hooks"]
     builtin["Built-in tools<br/>TOOL_FUNCS / tool_* functions"]
@@ -120,7 +120,7 @@ flowchart TD
 
 | Path | What lives there |
 |---|---|
-| `hukix.py` | The whole agent in one module: CLI and REPL (`main()`, `ReplSession`), the loop (`agent_turn()`), the shared state object (`Context`), providers (`AnthropicProvider`, `OpenAIProvider`, `GeminiProvider`, `FakeProvider`), the dispatcher (`run_tool()`) and every built-in tool (`tool_*` functions registered in `TOOL_FUNCS`/`TOOL_SPECS`), MCP clients (`McpServer`, `McpHttpServer`), config/trust/doctor checks, sessions, automations and detached runs. |
+| `hukix.py` | The whole agent in one module: CLI and REPL (`main()`, `ReplSession`), the loop (`agent_turn()`), the shared state object (`Context`), providers (`AnthropicProvider`, `OpenAIProvider`, `AzureOpenAIProvider`, `BedrockProvider`, `GeminiProvider`, `FakeProvider`), the dispatcher (`run_tool()`) and every built-in tool (`tool_*` functions registered in `TOOL_FUNCS`/`TOOL_SPECS`), MCP clients (`McpServer`, `McpHttpServer`), config/trust/doctor checks, sessions, automations and detached runs. |
 | `hukix_diagram.py` | Deterministic Mermaid diagrams from a repo's real import graph for the `repo_diagram` tool: `build_import_graph()`, `apply_cap()`, `render_mermaid()`, `diagram()`. Imported optionally by `hukix.py` as a sibling module; if it is missing, `repo_diagram` fails with a clear error instead of inventing a diagram. Kept separate so the compiler stays independently testable. |
 | `tests/selftest.py` | The selftest suite (`python3 -m unittest tests.selftest`): a scripted mock provider drives the real loop and tools end to end, with no network or API key. Sync tests here pin user-facing docs to the code (README tools table, CLI reference, provider guides, this page). |
 | `tests/fake_mcp_server.py` | Fake stdio MCP server used by the selftest's MCP tests. |
@@ -133,7 +133,7 @@ flowchart TD
 | `.hukix/` | This repo's own dogfood extensions: the `reviewer` sub-agent definition under `.hukix/agents/` and the `release-notes` and `test-writing` skills under `.hukix/skills/`. At runtime a project's `.hukix/` also holds automations, the wiki cache and auto-memory. |
 | `training/` | Datasets and fine-tuning notebooks for the house-model workstream (`train-part*.jsonl`, `validation.jsonl`, `train_colab.ipynb`, `train_kaggle.ipynb`); not used by the agent at runtime. |
 | `pyproject.toml` | Packaging metadata: the two `py-modules` (`hukix`, `hukix_diagram`), the `hukix` console script (`hukix:main`), and the Python version floor. |
-| `.github/workflows/selftest.yml` | CI: runs the full selftest on Linux (oldest and current Python) and macOS on every push to `main` and every pull request. |
+| `.github/workflows/selftest.yml` | CI: runs the full selftest on Linux (Python 3.10–3.14), macOS (3.12) and Windows (3.14) on every push to `main` and every pull request. |
 
 ## Boundaries worth knowing
 
