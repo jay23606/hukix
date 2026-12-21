@@ -12872,9 +12872,19 @@ def _fetch_raw(url, limit=FETCH_RAW_LIMIT):
         opener = urllib.request.build_opener(_SSRFRedirectHandler())
         with opener.open(req, timeout=30) as resp:
             headers = dict(resp.headers)
-            if headers.get("Content-Encoding", "").lower() == "gzip":
-                with gzip.GzipFile(fileobj=io.BytesIO(resp.read())) as stream:
-                    raw = stream.read(limit + 1)
+            if headers.get("Content-Encoding", "").strip().lower() == "gzip":
+                # Stream the decompression from the response instead of
+                # reading the whole compressed body first: resp.read()
+                # with no bound let a huge (or zip-bomb) gzip body use
+                # unbounded memory despite the limit, which only capped
+                # the decompressed prefix afterwards.
+                try:
+                    with gzip.GzipFile(fileobj=resp) as stream:
+                        raw = stream.read(limit + 1)
+                except (OSError, EOFError, zlib.error) as e:
+                    raise ToolError(
+                        "cannot read %s: the response claims gzip "
+                        "encoding but does not decompress (%s)" % (url, e))
             else:
                 raw = resp.read(limit + 1)
             return (raw[:limit], resp.headers.get_content_type(),
