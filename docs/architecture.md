@@ -29,7 +29,7 @@ flowchart TD
     system["build_system_prompt()<br/>base prompt + hierarchical memory<br/>+ skills catalogue + sub-agents catalogue"]
     turn["agent_turn()<br/>model/tool loop, context guard,<br/>compaction, structured stop reasons"]
     makeprov["make_provider()<br/>selects a provider class"]
-    providers["AnthropicProvider<br/>OpenAIProvider (incl. local presets)<br/>GeminiProvider"]
+    providers["AnthropicProvider<br/>OpenAIProvider (incl. local presets)<br/>AzureOpenAIProvider<br/>BedrockProvider<br/>GeminiProvider"]
     models["Model APIs<br/>HTTPS / SSE, bring your own key<br/>or a local OpenAI-compatible runtime"]
     dispatch["run_tool() dispatcher<br/>tool policy, permission rules,<br/>plan mode, sub-agent restrictions, hooks"]
     builtin["Built-in tools<br/>TOOL_FUNCS / tool_* functions"]
