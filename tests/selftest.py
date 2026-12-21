@@ -17623,6 +17623,11 @@ class TestRetryBackoff(unittest.TestCase):
         self.assertEqual(la._parse_retry_after("-3"), 0.0)
         self.assertIsNone(la._parse_retry_after("junk"))
         self.assertIsNone(la._parse_retry_after(None))
+        # float() spellings of non-finite values are not durations:
+        # "inf" used to reach the usage-limit watchdog and crash its
+        # resume-time arithmetic, "nan" became an immediate retry.
+        for value in ("inf", "-inf", "nan", "1e999"):
+            self.assertIsNone(la._parse_retry_after(value), value)
 
     def test_parse_retry_after_http_date(self):
         now = datetime.now(timezone.utc)
