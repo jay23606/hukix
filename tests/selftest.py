@@ -4530,6 +4530,24 @@ class TestApplyPatch(unittest.TestCase):
                 "*** Begin Patch\n*** Delete File: missing.py\n"
                 "*** End Patch")
 
+    def test_duplicate_file_alias_refused(self):
+        # The same file under two spellings (a.txt vs ./a.txt) used to
+        # pass validation against the pre-patch state, so the second
+        # entry silently overwrote the first and the summary claimed
+        # both were applied.
+        for patch in (
+                "*** Begin Patch\n*** Add File: new.py\n+first\n"
+                "*** Add File: ./new.py\n+second\n*** End Patch",
+                "*** Begin Patch\n*** Update File: a.py\n@@\n-one\n+ONE\n"
+                "*** Delete File: sub/../a.py\n*** End Patch"):
+            with self.assertRaises(la.ToolError, msg=patch) as caught:
+                la.tool_apply_patch(self.ctx, patch)
+            self.assertIn("same file", str(caught.exception), patch)
+        self.assertFalse((self.root / "new.py").exists())
+        self.assertEqual((self.root / "a.py").read_text(encoding="utf-8"),
+                         "one\ntwo\nthree\n")
+        self.assertEqual(self.ctx.checkpoints, [])
+
     def test_prior_read_and_path_escape(self):
         (self.root / "unread.py").write_text("x\n", encoding="utf-8")
         with self.assertRaises(la.ToolError) as caught:
