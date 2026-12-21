@@ -1026,6 +1026,38 @@ class ToolTest(unittest.TestCase):
         self.assertIn('click c0 href "foo.py"', out)
         self.assertIn('click c1 href "foo"', out)
 
+    def test_repo_diagram_typescript_emitted_extension_specifiers(self):
+        # TypeScript NodeNext style: specifiers carry the emitted
+        # JavaScript extension ("../lib/util.js") while the file on
+        # disk is the TypeScript source ("lib/util.ts"). Every such
+        # import used to drop its edge, and .mts/.cts sources were
+        # not collected as components at all.
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "web/index.ts",
+                     "content": "import {x} from '../lib/util.js';\n"
+                                "import '../ui/view.jsx';\n"
+                                "import '../esm/mod.mjs';\n"
+                                "import '../common/mod.cjs';\n"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "lib/util.ts", "content": "export const x = 1;\n"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "ui/view.tsx", "content": "export const v = 1;\n"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "esm/mod.mts", "content": "export const m = 1;\n"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "common/mod.cts",
+                     "content": "export const c = 1;\n"})
+        out = la.run_tool(self.ctx, "repo_diagram", {})
+        self.assertIn("5 components, 4 import edges", out)
+        self.assertIn("- esm (1 file)", out)     # .mts collected
+        self.assertIn("- common (1 file)", out)  # .cts collected
+        # Sorted component keys: common/=c0, esm/=c1, lib/=c2,
+        # ui/=c3, web/=c4.
+        self.assertIn("c4 --> c2", out)  # web -> lib (util.js -> util.ts)
+        self.assertIn("c4 --> c3", out)  # web -> ui (view.jsx -> view.tsx)
+        self.assertIn("c4 --> c1", out)  # web -> esm (mod.mjs -> mod.mts)
+        self.assertIn("c4 --> c0", out)  # web -> common (mod.cjs -> mod.cts)
+
     def test_repo_digest_remote_public_url_is_https_github_only(self):
         # A model-supplied file:// (or http, ssh, ext::, lookalike
         # host) URL must never digest a repo outside the project
