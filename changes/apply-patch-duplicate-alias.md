@@ -1,0 +1,1 @@
+- `apply_patch`: the same file under two spellings (`a.txt` and `./a.txt`, `sub/../a.txt`, a symlinked directory) is now refused as a duplicate entry instead of both entries passing validation against the pre-patch state and the second write silently overwriting the first. Adds one selftest.
