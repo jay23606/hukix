@@ -13802,6 +13802,8 @@ class _SiteFakeResponse:
     def __init__(self, body, url, ctype="text/html"):
         self._body = body if isinstance(body, bytes) else body.encode()
         self._url = url
+        self._pos = 0
+        self.read_sizes = []
         headers = Message()
         headers["Content-Type"] = ctype
         self.headers = headers
@@ -13813,7 +13815,15 @@ class _SiteFakeResponse:
         return False
 
     def read(self, limit=-1):
-        return self._body if limit is None or limit < 0 else self._body[:limit]
+        # Like a real HTTPResponse: each read advances through the body.
+        self.read_sizes.append(limit)
+        if limit is None or limit < 0:
+            chunk = self._body[self._pos:]
+            self._pos = len(self._body)
+            return chunk
+        chunk = self._body[self._pos:self._pos + limit]
+        self._pos += len(chunk)
+        return chunk
 
     def geturl(self):
         return self._url
@@ -14163,6 +14173,41 @@ class TestSiteInfo(unittest.TestCase):
                 "https://example.com/charset")
         self.assertEqual(text, "café")
         self.assertEqual(opener.encoding, "gzip")
+
+    def test_fetch_raw_gzip_is_bounded_and_corrupt_gzip_errors(self):
+        # The gzip branch used to resp.read() the whole compressed body
+        # before applying the limit, so a huge gzip response used
+        # unbounded memory; and a body that was not really gzip raised
+        # a raw BadGzipFile instead of a ToolError.
+        import gzip
+        fake_infos = [(socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                       ("93.184.216.34", 443))]
+        responses = []
+
+        def fetch(body, limit=10):
+            class _FakeOpener:
+                def open(self, req, timeout=30):
+                    response = _SiteFakeResponse(body, req.full_url,
+                                                 ctype="text/plain")
+                    response.headers["Content-Encoding"] = "gzip"
+                    responses.append(response)
+                    return response
+
+            with patch.object(la.urllib.request, "build_opener",
+                              lambda *handlers: _FakeOpener()), \
+                    patch.object(la.socket, "getaddrinfo",
+                                 return_value=fake_infos):
+                return la._fetch_raw("https://example.com/gz", limit=limit)
+
+        raw, _ct, _h, _f, truncated = fetch(gzip.compress(b"x" * 100))
+        self.assertEqual((raw, truncated), (b"x" * 10, True))
+        # Never an unbounded read of the compressed body.
+        self.assertTrue(responses[-1].read_sizes)
+        self.assertTrue(all(size is not None and size >= 0
+                            for size in responses[-1].read_sizes))
+        with self.assertRaises(la.ToolError) as caught:
+            fetch(b"this is not gzip at all")
+        self.assertIn("does not decompress", str(caught.exception))
 
     def test_meta_map_reversed_attributes(self):
         # The _meta_map reversed-attribute bug (#130) shipped unnoticed
