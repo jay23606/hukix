@@ -6098,9 +6098,21 @@ def tool_apply_patch(ctx, patch):
     # Validate everything and compute the new state first: a patch
     # that fails anywhere writes nothing.
     plan = []  # (entry, resolved path, new text or None for delete)
+    seen_resolved = {}
     for entry in entries:
         path = entry["path"]
         p = _resolve(ctx, path)
+        # _parse_patch rejects the same spelling twice, but aliases of
+        # one file (a.txt vs ./a.txt, sub/../a.txt, a symlinked dir)
+        # resolve to the same path: both entries passed validation
+        # against the pre-patch state and the second write silently
+        # overwrote the first. Refuse the duplicate here, where the
+        # resolved path is known.
+        if p in seen_resolved:
+            raise ToolError(
+                "malformed patch: %s and %s are the same file; combine "
+                "its changes into one entry" % (seen_resolved[p], path))
+        seen_resolved[p] = path
         if p == ctx.root or p.is_dir():
             raise ToolError("apply_patch: %s is a directory" % path)
         if entry["action"] == "add":
