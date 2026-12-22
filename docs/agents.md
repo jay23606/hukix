@@ -35,7 +35,7 @@ or tool surface. `/agents` labels built-ins with source `built-in`.
 | `<plugin>/agents/*.md` in `.hukix/plugins/` or `~/.hukix/plugins/` | Plugin bundle; registers namespaced `<plugin>:<name>` (see Plugin bundles in [cli-reference.md](cli-reference.md)) |
 
 A project definition overrides a user-level definition of the same
-name, and a `.hukix` definition overrides a `.hukix` one. A shipped
+name, and a `.hukix` definition overrides a `.nexvora` one. A shipped
 example, `reviewer`, lives in the repo's own `.hukix/agents/`.
 
 ## Format
