@@ -1,0 +1,1 @@
+- scaffold_project: refuse a target that exists as a plain file (and a non-string project name) with a clean error instead of crashing with NotADirectoryError/AttributeError; adds 1 selftest.
