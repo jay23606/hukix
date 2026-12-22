@@ -259,7 +259,7 @@ session itself.
 | `/compact [focus]` | Summarise old context into a short summary plus a structured state block (task, files read/changed, decisions, errors, todos) merged from live agent state. |
 | `/cost` | Show session token usage and estimated cost so far. |
 | `/skills` | List project skills. |
-| `/agents` | List sub-agent definitions (`.hukix/agents/*.md`, user-level `~/.hukix/agents/*.md`; legacy `.hukix/agents/` also works) with their tool restrictions and source. |
+| `/agents` | List sub-agent definitions (`.hukix/agents/*.md`, user-level `~/.hukix/agents/*.md`; legacy `.nexvora/agents/` also works) with their tool restrictions and source. |
 | `/memory` | List auto-memory facts and their origin, project scope (`.hukix/memory.md`) and user scope (`~/.hukix/memory.md`, loaded in every project). |
 | `/diary [weekly\|add <category> <summary>]` | List the error diary; with `weekly`, run the weekly review and promote recurring lessons to auto-memory; with `add`, record one error under a category. |
 | `/intent [edit]` | Show the project intent (`INTENT.md`, or `.hukix/INTENT.md`), loaded into the system context on session start; `edit` opens it in `$VISUAL`/`$EDITOR`, creating a template first when missing. |
