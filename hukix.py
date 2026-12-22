@@ -4362,6 +4362,9 @@ def _why_header(content, path, purpose):
 
 
 def tool_write_file(ctx, path, content, force=False, purpose=None):
+    if not isinstance(content, str):
+        raise ToolError("write_file content must be a string, got %s"
+                        % type(content).__name__)
     p = _resolve(ctx, path)
     # Overwriting an existing file is an edit: it needs a prior read, and
     # a file deleted since it was read is not silently recreated. Creating
@@ -4443,6 +4446,12 @@ def _closest_region_hint(text, old_text):
 
 
 def tool_edit_file(ctx, path, old_text, new_text, force=False):
+    if not isinstance(old_text, str):
+        raise ToolError("edit_file old_text must be a string, got %s"
+                        % type(old_text).__name__)
+    if not isinstance(new_text, str):
+        raise ToolError("edit_file new_text must be a string, got %s"
+                        % type(new_text).__name__)
     p = _resolve(ctx, path)
     if not p.is_file():
         if ctx.require_prior_read and ctx._registry_key(p) in ctx.read_registry:

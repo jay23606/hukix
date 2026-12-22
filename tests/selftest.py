@@ -502,6 +502,26 @@ class ToolTest(unittest.TestCase):
         self.assertIn("3 lines", out)
         self.assertNotIn("(empty file)", out)
 
+    def test_write_and_edit_refuse_non_string_text(self):
+        # Non-string content/old_text/new_text used to crash with
+        # AttributeError/TypeError deep in the write path (after a
+        # checkpoint in write_file's case) instead of a clean refusal.
+        (self.root / "text.txt").write_text("hello\n", encoding="utf-8")
+        la.run_tool(self.ctx, "read_file", {"path": "text.txt"})
+        before = len(self.ctx.checkpoints)
+        for name, args in (
+                ("write_file", {"path": "new.txt", "content": 123}),
+                ("edit_file", {"path": "text.txt", "old_text": 123,
+                               "new_text": "x"}),
+                ("edit_file", {"path": "text.txt", "old_text": "hello",
+                               "new_text": 123})):
+            out = la.run_tool(self.ctx, name, args)
+            self.assertIn("must be a string", out, (name, args))
+        self.assertFalse((self.root / "new.txt").exists())
+        self.assertEqual((self.root / "text.txt").read_text(),
+                         "hello\n")
+        self.assertEqual(len(self.ctx.checkpoints), before)
+
     def test_read_file_size_limit_and_ranged_large_file(self):
         with patch.object(la, "MAX_READ_FILE_BYTES", 16, create=True):
             (self.root / "limit.txt").write_bytes(b"x" * 16)
