@@ -31,7 +31,7 @@ or tool surface. `/agents` labels built-ins with source `built-in`.
 | Built-in (`explore`, `plan`, `general`) | Every project, unless overridden |
 | `.hukix/agents/*.md` | This project |
 | `~/.hukix/agents/*.md` | Every project, for this user |
-| `.hukix/agents/*.md`, `~/.hukix/agents/*.md` | Legacy spelling, still loaded |
+| `.nexvora/agents/*.md`, `~/.nexvora/agents/*.md` | Legacy spelling, still loaded |
 | `<plugin>/agents/*.md` in `.hukix/plugins/` or `~/.hukix/plugins/` | Plugin bundle; registers namespaced `<plugin>:<name>` (see Plugin bundles in [cli-reference.md](cli-reference.md)) |
 
 A project definition overrides a user-level definition of the same
