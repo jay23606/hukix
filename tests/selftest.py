@@ -6284,6 +6284,25 @@ class TestListFiles(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_gitignore_backslash_escapes(self):
+        # Git escapes: "\#..." and "\!..." name files literally
+        # starting with # / ! (not a comment / negation), and "\ "
+        # keeps a trailing space. The backslash used to be compiled
+        # into a path separator, so none of these patterns matched.
+        tmp = tempfile.mkdtemp()
+        try:
+            ctx = la.Context(tmp, auto_yes=True, print_fn=lambda *a: None)
+            (Path(tmp) / ".gitignore").write_text(
+                "\\#hash.txt\n\\!bang.txt\ntrail\\ \n*.log\n",
+                encoding="utf-8")
+            for name in ["#hash.txt", "!bang.txt", "trail ", "a.log",
+                         "keep.py"]:
+                (Path(tmp) / name).write_text("x", encoding="utf-8")
+            out = la.run_tool(ctx, "list_files", {}).splitlines()
+            self.assertEqual(out, [".gitignore", "keep.py"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
     def test_dir_only_pattern_keeps_same_named_file(self):
         tmp = tempfile.mkdtemp()
         try:
