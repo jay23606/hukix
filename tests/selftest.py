@@ -5115,6 +5115,23 @@ class TestV03Features(unittest.TestCase):
         out = la.run_tool(self.ctx, "scaffold_project", {"template": "flask", "name": "App One"})
         self.assertIn("refusing to overwrite", out)
 
+    def test_scaffold_refuses_target_that_is_a_file(self):
+        # A target path that already exists as a plain file used to
+        # crash with NotADirectoryError from iterdir() instead of the
+        # clean refusal a non-empty directory gets; a non-string name
+        # crashed the same way on .strip().
+        (Path(self.tmp) / "taken").write_text("not a directory\n")
+        out = la.run_tool(self.ctx, "scaffold_project",
+                          {"template": "html", "name": "My App",
+                           "directory": "taken"})
+        self.assertIn("not a directory", out)
+        self.assertIn("refusing to overwrite", out)
+        self.assertEqual((Path(self.tmp) / "taken").read_text(),
+                         "not a directory\n")
+        out = la.run_tool(self.ctx, "scaffold_project",
+                          {"template": "html", "name": 123})
+        self.assertIn("a project name is required", out)
+
     def test_scaffold_rolls_back_on_mid_write_failure(self):
         # Issue #634: a write failing midway must not leave a partial
         # tree behind — the non-empty target would refuse every retry.

@@ -12693,9 +12693,15 @@ def tool_scaffold_project(ctx, template, name, directory=None):
     if template not in TEMPLATES:
         raise ToolError("unknown template %r — available: %s"
                         % (template, ", ".join(sorted(TEMPLATES))))
-    if not name or not name.strip():
+    if not isinstance(name, str) or not name.strip():
         raise ToolError("a project name is required")
+    if directory is not None and not isinstance(directory, str):
+        raise ToolError("scaffold_project directory must be a string")
     target = _resolve(ctx, directory or _slugify(name))
+    if target.exists() and not target.is_dir():
+        raise ToolError(
+            "target %s exists and is not a directory — refusing to "
+            "overwrite" % _workspace_display_path(ctx, target))
     if target.exists() and any(target.iterdir()):
         raise ToolError("target directory %s exists and is not empty — refusing to overwrite"
                         % _workspace_display_path(ctx, target))
