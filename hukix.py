@@ -6331,7 +6331,10 @@ def _gitignore_rules(root):
     Supports blank lines, `#` comments, `!` negation, trailing `/`
     (directory-only), a leading `/` or any `/` inside the pattern (anchored
     to the root), and `*` / `?` / `**` globs. A pattern without a slash
-    matches that name at any depth. Only the root .gitignore is read.
+    matches that name at any depth. Backslash escapes work as in git:
+    `\\#` and `\\!` name files literally starting with `#` / `!` instead
+    of starting a comment / negation, and `\\ ` keeps a trailing space
+    that would otherwise be stripped. Only the root .gitignore is read.
     Returns [] when there is no .gitignore.
     """
     rules = []
@@ -6340,8 +6343,17 @@ def _gitignore_rules(root):
             encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return rules
+    # Escaped characters are parked in private-use placeholders while
+    # the line is classified (comment / negation / trailing-space
+    # stripping) and the glob is compiled — _glob_to_regex would turn
+    # the backslash into a path separator — then restored as literal
+    # regex characters in the compiled body.
+    escapes = {"\\#": "\ue000", "\\!": "\ue001", "\\ ": "\ue002"}
     for raw in lines:
-        line = raw.rstrip()
+        line = raw
+        for escaped, placeholder in escapes.items():
+            line = line.replace(escaped, placeholder)
+        line = line.rstrip()
         if not line or line.startswith("#"):
             continue
         negated = line.startswith("!")
@@ -6363,6 +6375,8 @@ def _gitignore_rules(root):
                 continue
         anchored = anchored or "/" in line
         body = _glob_to_regex(line)
+        for escaped, placeholder in escapes.items():
+            body = body.replace(placeholder, re.escape(escaped[1]))
         if anchored:
             # A directory-only pattern matches a directory itself or
             # something under it; a file with exactly that name is kept,
