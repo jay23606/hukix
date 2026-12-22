@@ -67,15 +67,29 @@ def _collect_source_files(root, subdir="."):
 
 
 def _python_module_map(files):
-    """Dotted module name -> project-relative file, for .py files."""
+    """Dotted module name -> project-relative file, for .py files.
+
+    A directory without ``__init__.py`` is still importable as a
+    namespace package (PEP 420), so every ancestor directory of a
+    .py file is also mapped, to the first file under it (``files``
+    is sorted, so that choice is deterministic and the target is a
+    real tree path). Without this, ``import pkg`` / ``import
+    pkg.sub`` dropped their edge whenever the package had no
+    ``__init__.py``. Real modules are mapped first and win via
+    ``setdefault``: a root ``foo.py`` shadows a ``foo/`` namespace
+    directory, matching Python's own precedence.
+    """
     mapping = {}
-    for rel in files:
-        if not rel.endswith(".py"):
-            continue
+    py_files = [rel for rel in files if rel.endswith(".py")]
+    for rel in py_files:
         dotted = rel[:-3].replace("/", ".")
         if dotted.endswith(".__init__"):
             dotted = dotted[:-len(".__init__")]
         mapping[dotted] = rel
+    for rel in py_files:
+        parts = rel.split("/")[:-1]
+        for i in range(1, len(parts) + 1):
+            mapping.setdefault(".".join(parts[:i]), rel)
     return mapping
 
 
