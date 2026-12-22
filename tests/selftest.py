@@ -15068,7 +15068,7 @@ class TestSubAgentDefinitions(unittest.TestCase):
                 "invalid_tools": []}
 
     def test_load_project_and_user_dirs_with_precedence(self):
-        self._write(self.home, ".hukix/agents/reviewer.md",
+        self._write(self.home, ".nexvora/agents/reviewer.md",
                     "---\nname: reviewer\ndescription: Legacy reviewer\n"
                     "tools: read_file\n---\nLegacy body.")
         self._write(self.home, ".hukix/agents/personal.md",
@@ -15085,6 +15085,23 @@ class TestSubAgentDefinitions(unittest.TestCase):
                          "Project reviewer")
         self.assertEqual(agents["reviewer"]["source"], "project")
         self.assertEqual(agents["personal"]["source"], "user-level")
+
+    def test_legacy_nexvora_agent_dirs_still_load(self):
+        # The rename (#97) left .nexvora/agents as the legacy spelling:
+        # it must load at both scopes, below the .hukix dirs.
+        self.assertEqual(
+            [str(d) for _src, d in la._agent_dirs(self.root)],
+            [str(self.home / ".nexvora" / "agents"),
+             str(self.home / ".hukix" / "agents"),
+             str(self.root / ".nexvora" / "agents"),
+             str(self.root / ".hukix" / "agents")])
+        self._write(self.home, ".nexvora/agents/olduser.md",
+                    "---\ndescription: Legacy user agent\n---\nOld body.")
+        self._write(self.root, ".nexvora/agents/oldproject.md",
+                    "---\ndescription: Legacy project agent\n---\nOld.")
+        agents = la.load_agents(self.root)
+        self.assertEqual(agents["olduser"]["source"], "user-level")
+        self.assertEqual(agents["oldproject"]["source"], "project")
 
     def test_frontmatter_defaults_and_tool_parsing(self):
         self._write(self.root, ".hukix/agents/audit.md",
