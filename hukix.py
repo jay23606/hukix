@@ -28227,16 +28227,16 @@ def _agent_dirs(root, include_project=True):
     """Sub-agent definition directories, lowest precedence first.
 
     The issue names .hukix/agents (project) and ~/.hukix/agents
-    (user-level); .hukix/agents is the legacy spelling from before
-    the Hukix -> Hukix rename (#97) lands. Later entries win on a
+    (user-level); .nexvora/agents is the legacy spelling from before
+    the Nexvora -> Hukix rename (#97). Later entries win on a
     name clash, so a project .hukix definition beats everything else.
     With include_project=False only the user-level directories are
     returned (issue #86, untrusted folder).
     """
-    dirs = [("user-level", Path.home() / ".hukix" / "agents"),
+    dirs = [("user-level", Path.home() / ".nexvora" / "agents"),
             ("user-level", Path.home() / ".hukix" / "agents")]
     if include_project:
-        dirs.extend([("project", Path(root) / ".hukix" / "agents"),
+        dirs.extend([("project", Path(root) / ".nexvora" / "agents"),
                      ("project", Path(root) / ".hukix" / "agents")])
     return dirs
 
@@ -33273,7 +33273,7 @@ def handle_repl_command(line, session, input_fn=None):
             print("No sub-agents loaded. The built-in explore, plan and "
                   "general roles load automatically; add your own in "
                   "~/.hukix/agents/ or this project's .hukix/agents/ "
-                  "(legacy .hukix/agents/ also works).")
+                  "(legacy .nexvora/agents/ also works).")
         return True
     if line == "/memory":
         print(format_auto_memory(ctx.root))
