@@ -1058,6 +1058,31 @@ class ToolTest(unittest.TestCase):
         self.assertIn("c4 --> c1", out)  # web -> esm (mod.mjs -> mod.mts)
         self.assertIn("c4 --> c0", out)  # web -> common (mod.cjs -> mod.cts)
 
+    def test_repo_diagram_namespace_package_imports(self):
+        # A directory without __init__.py is importable as a
+        # namespace package (PEP 420), but "import pkg" /
+        # "import pkg.sub" used to drop their edge because only
+        # real module files were in the module map. A root foo.py
+        # still shadows a foo/ namespace directory.
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "app/main.py",
+                     "content": "import pkg\nimport pkg.sub\n"
+                                "import foo\n"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "pkg/mod.py", "content": ""})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "pkg/sub/mod.py", "content": ""})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "foo.py", "content": ""})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "foo/mod.py", "content": ""})
+        out = la.run_tool(self.ctx, "repo_diagram", {})
+        self.assertIn("4 components, 2 import edges", out)
+        # Sorted component keys: app/=c0, foo.py=c1, foo/=c2, pkg/=c3.
+        self.assertIn("c0 --> c3", out)      # app -> pkg (namespace)
+        self.assertIn("c0 --> c1", out)      # app -> foo.py (shadow)
+        self.assertNotIn("c0 --> c2", out)   # not app -> foo/
+
     def test_repo_digest_remote_public_url_is_https_github_only(self):
         # A model-supplied file:// (or http, ssh, ext::, lookalike
         # host) URL must never digest a repo outside the project
