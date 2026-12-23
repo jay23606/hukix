@@ -1,0 +1,1 @@
+- `repo_diagram` now keeps the import edges of a Python file saved with a UTF-8 BOM (Windows editors): sources are decoded as `utf-8-sig`, so `ast.parse` no longer rejects the file over the leading U+FEFF and silently drops all its edges. Adds 1 selftest.

@@ -239,7 +239,11 @@ def build_import_graph(root, subdir="."):
         if len(raw) > MAX_SOURCE_FILE_BYTES:
             skipped_large.append(rel)
             continue
-        text = raw.decode("utf-8", errors="replace")
+        # utf-8-sig strips a leading BOM (Windows editors) that
+        # ast.parse would otherwise reject, silently dropping every
+        # import edge from an otherwise valid Python file; without
+        # a BOM it decodes exactly like utf-8.
+        text = raw.decode("utf-8-sig", errors="replace")
         if rel.endswith(".py"):
             targets = _python_imports(rel, text, mapping)
         else:
