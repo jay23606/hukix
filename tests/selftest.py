@@ -14030,6 +14030,35 @@ class TestSiteInfo(unittest.TestCase):
         self.assertIn("https://twitter.com/example", social)
         self.assertNotIn("example.com/about", social)
 
+    def test_social_links_match_hostname_not_substring(self):
+        # Social classification used a substring search over the whole
+        # URL, so lookalike hosts (notgithub.com,
+        # github.com.evil.example) and an internal redirect mentioning
+        # github.com were reported as social profiles — and the
+        # internal page vanished from Internal pages — while a real
+        # uppercase host (GITHUB.COM) was missed entirely.
+        homepage = (
+            '<html><head><title>Example</title></head><body>'
+            '<a href="https://www.github.com/example">subdomain</a>'
+            '<a href="https://GITHUB.COM/upper">uppercase host</a>'
+            '<a href="https://notgithub.com/example">lookalike</a>'
+            '<a href="https://github.com.evil.example/example">suffix</a>'
+            '<a href="/redirect?to=github.com/example">internal</a>'
+            "</body></html>")
+        out = self._oversized_profile(homepage, self.SITEMAP)
+        internal = out[out.index("Internal pages"):
+                       out.index("Pages (from sitemap)")]
+        self.assertIn(
+            "https://example.com/redirect?to=github.com/example",
+            internal)
+        social = out[out.index("Social profiles"):
+                     out.index("Homepage text")]
+        self.assertIn("https://www.github.com/example", social)
+        self.assertIn("https://GITHUB.COM/upper", social)
+        self.assertNotIn("notgithub.com", social)
+        self.assertNotIn("github.com.evil.example", social)
+        self.assertNotIn("redirect?to=github.com", social)
+
     def test_sitemap_page_count(self):
         out = self._profile()
         self.assertIn("sitemap URLs: 3", out)
