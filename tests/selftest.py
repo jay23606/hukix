@@ -26444,7 +26444,17 @@ class TestCostLens(unittest.TestCase):
         for kwargs in ({"feature": ""},
                        {"feature": "x", "calls_per_day": 0},
                        {"feature": "x", "calls_per_day": "many"},
-                       {"feature": "x", "cached_input_share": 1.5}):
+                       {"feature": "x", "cached_input_share": 1.5},
+                       {"feature": 123},
+                       {"feature": "x", "calls_per_day": float("inf")},
+                       {"feature": "x", "calls_per_day": float("nan")},
+                       {"feature": "x", "calls_per_day": True},
+                       {"feature": "x",
+                        "input_tokens_per_call": float("inf")},
+                       {"feature": "x",
+                        "output_tokens_per_call": float("nan")},
+                       {"feature": "x", "provider_name": 123},
+                       {"feature": "x", "model": 123}):
             with self.assertRaises(la.ToolError, msg=str(kwargs)):
                 la.cost_lens_estimate(**kwargs)
         tmp = tempfile.mkdtemp(prefix="hukix-costlens-")
