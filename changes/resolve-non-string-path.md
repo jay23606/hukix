@@ -1,0 +1,1 @@
+- File tools refuse a non-string or empty `path` with a clean error instead of crashing with `TypeError` or silently resolving an empty path to the project root (one new selftest).
