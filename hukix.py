@@ -13316,7 +13316,14 @@ def tool_site_info(ctx, url):
                     "linkedin.com", "youtube.com", "tiktok.com", "github.com")
     for href in links:
         full = urljoin(final_url, href)
-        if any(s in full for s in social_hosts):
+        # Match on the parsed hostname, never a substring of the whole
+        # URL: "notgithub.com", "github.com.evil.example" and an
+        # internal "/redirect?to=github.com/..." are not social
+        # profiles, while a real subdomain ("www.github.com") and an
+        # uppercase host ("GITHUB.COM", lowered by urlparse) are.
+        link_host = urlparse(full).hostname or ""
+        if any(link_host == s or link_host.endswith("." + s)
+               for s in social_hosts):
             if full not in social:
                 social.append(full)
         elif urlparse(full).netloc == host and full not in internal:
