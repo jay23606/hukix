@@ -13578,15 +13578,29 @@ def cost_lens_estimate(feature, calls_per_day=100,
     Costs are None when the model is unpriced; token volumes are
     always reported so the estimate is still useful.
     """
-    feature = (feature or "").strip()
-    if not feature:
+    if not isinstance(feature, str) or not feature.strip():
         raise ToolError("cost_lens needs a feature description")
+    feature = feature.strip()
+    for label, value in (("provider", provider_name), ("model", model)):
+        if value is not None and not isinstance(value, str):
+            raise ToolError("cost_lens %s must be a string" % label)
     try:
         calls = float(calls_per_day)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ToolError("cost_lens calls_per_day must be a number")
-    if calls <= 0:
+    if isinstance(calls_per_day, bool) or not math.isfinite(calls) \
+            or calls <= 0:
         raise ToolError("cost_lens calls_per_day must be positive")
+    for label, value in (("input_tokens_per_call", input_tokens_per_call),
+                         ("output_tokens_per_call", output_tokens_per_call)):
+        if value is None:
+            continue
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            raise ToolError("cost_lens %s must be a number" % label)
+        if isinstance(value, bool) or not math.isfinite(number):
+            raise ToolError("cost_lens %s must be a finite number" % label)
     try:
         share = float(cached_input_share or 0.0)
     except (TypeError, ValueError):
@@ -29753,7 +29767,7 @@ def _usage_int(value):
     """A usage count as a non-negative int; unusable values count as 0."""
     try:
         return max(0, int(value or 0))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
 
 

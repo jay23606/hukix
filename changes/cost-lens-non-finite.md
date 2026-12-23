@@ -1,0 +1,1 @@
+- `cost_lens` refuses non-finite or non-string inputs instead of crashing: infinite/NaN `calls_per_day` or token counts and non-string feature/provider/model now raise a clean error (extends the existing validation test).
