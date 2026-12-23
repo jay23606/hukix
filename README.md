@@ -193,15 +193,10 @@ save the output as `_hukix` in a directory on `$fpath` and run
 Inside a session: `/help` lists every command with a one-line
 description — `/doctor` (setup checkup), `/explain <error>` (Error
 Teacher: explain why an error happened, no model call needed), `/plan`,
-`/scan`, `/undo` / `/undo-task` (checkpoint rollback of the last
-file change, or of the whole last task),
-description — `/doctor` (setup checkup), `/plan`,
 `/scan`, `/map` (code map: repo structure in one view; also
-`hukix map [path]`), `/undo` / `/undo-task` (checkpoint rollback of
-the last file change, or of the whole last task),
-description — `/doctor` (setup checkup), `/plan`,
-`/scan`, `/health` (Living Code health report), `/undo` / `/undo-task`
-(checkpoint rollback of the last file change, or of the whole last task),
+`hukix map [path]`), `/health` (Living Code health report),
+`/undo` / `/undo-task` (checkpoint rollback of the last
+file change, or of the whole last task),
 `/save` / `/resume`, `/sessions` (list saved sessions with message
 count and model) and `/sessions search <query>` (full-text search over
 saved sessions), `/compact`, `/skills`, `/agents`, `/exit`. `/model` shows
@@ -221,18 +216,13 @@ A whole repository of skills and commands can be installed as a pack with `hukix
 own, see [docs/writing-skills.md](docs/writing-skills.md), which
 explains the SKILL.md format, when the model loads a skill versus when
 you run a slash command, how to test a skill locally, and common
-mistakes; six worked examples (`release-notes`, `test-writing`,
-`backend-patterns`, the ECC backend-patterns skill adapted for
-Hukix's Flask, FastAPI, Express and Next.js scaffolds,
-`change-impact`, `api-connector-builder`, and
-`agent-self-evaluation`) ship in the repo.
-mistakes; five worked examples (`release-notes`, `test-writing`,
-`change-impact`, and `future-self-review`) ship in the repo.
-Sub-agent definitions are the same idea for reusable
-Hukix's Flask, FastAPI, Express and Next.js scaffolds, `change-impact`,
-and `api-design`) ship in the repo. Sub-agent definitions are the
-same idea for reusable
-agent roles. Three built-in roles ship with the agent — `explore`
+mistakes; worked examples ship in the repo's `.hukix/skills/`
+(among them `release-notes`, `test-writing`, `backend-patterns` —
+the ECC backend-patterns skill adapted for Hukix's Flask, FastAPI,
+Express and Next.js scaffolds — `change-impact`,
+`api-connector-builder`, `agent-self-evaluation`,
+`future-self-review` and `api-design`). Sub-agent definitions are
+the same idea for reusable agent roles. Three built-in roles ship with the agent — `explore`
 (read-only search that reports back with file:line findings), `plan`
 (read-only, produces a numbered step plan) and `general` (full
 tools) — so the common delegations need no setup; explore and plan
@@ -240,7 +230,7 @@ physically cannot write, because the dispatcher refuses every write
 tool for them. Your own roles are Markdown files with frontmatter
 (`name`, `description`, tool restrictions) in `.hukix/agents/*.md`,
 or `~/.hukix/agents/*.md` for every project (legacy
-`.hukix/agents/` also works), and a file named `explore.md`,
+`.nexvora/agents/` and `~/.nexvora/agents/` also work), and a file named `explore.md`,
 `plan.md` or `general.md` overrides the built-in of the same name.
 The main
 agent delegates to one by name with `spawn_agent` (`agent` argument),
@@ -296,7 +286,7 @@ fix it, or update `INTENT.md` if the intent has changed. Editing
 `INTENT.md` itself never alarms, prose in it is loaded for the model
 but ignored by the checker, and `hukix doctor` re-checks the
 `Must keep` rules against the files on disk when `INTENT.md` exists.
-crashing. Pair memory is separate and user-level: bug-fix pairs the
+Pair memory is separate and user-level: bug-fix pairs the
 agent saves with `remember_fix` live in `~/.hukix/pair-memory.md` and
 load into every session (even an untrusted folder), so it remembers
 how you fix bugs across projects; `/pair-memory` lists them with their
@@ -313,9 +303,6 @@ recurring lessons into auto-memory, and `/diary weekly` does the
 same inside a session — run it weekly (cron works) so the agent
 improves instead of repeating the same mistakes.
 Set `HUKIX_DEBUG=1` to print the effective system prompt to stderr
-the order base, project memory, skills catalogue, sub-agents catalogue,
-appended text. Set `HUKIX_DEBUG=1` to print the effective system prompt to stderr
-at startup and after `/clear`, for reproducibility. For a full trace,
 at startup and after `/clear`, for reproducibility. A multi-repo
 workspace widens the file tools beyond the project root: declare
 sibling repositories with `--workspace-root PATH` (repeatable) or
