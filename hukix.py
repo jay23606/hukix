@@ -2512,6 +2512,10 @@ def _resolve(ctx, path):
     deliberate exception (see its own note) — it is approval-gated,
     not confined.
     """
+    if isinstance(path, os.PathLike):
+        path = os.fspath(path)
+    if not isinstance(path, str) or not path:
+        raise ToolError("path must be a non-empty string, got %r" % (path,))
     path = _normalize_path_arg(path)
     p = (ctx.root / path).resolve() if not os.path.isabs(path) else Path(path).resolve()
     if not _within_workspace(ctx, p):
