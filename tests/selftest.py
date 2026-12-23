@@ -17061,6 +17061,20 @@ class TestMultiRepoWorkspace(unittest.TestCase):
                 with self.assertRaises(la.ToolError):
                     la.resolve_workspace_roots(self.api, bad)
 
+    def test_resolve_refuses_non_string_and_empty_paths(self):
+        ctx = la.Context(self.api, auto_yes=True, print_fn=lambda s: None)
+        for bad in (123, None, "", ["app.py"], {"path": "app.py"}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(la.ToolError):
+                    la._resolve(ctx, bad)
+        # Through a tool, the refusal is a clean error, not a crash,
+        # and an empty path no longer silently means the project root.
+        out = la.run_tool(ctx, "read_file", {"path": 123})
+        self.assertIn("path must be a non-empty string", out)
+        out = la.run_tool(ctx, "delete_file", {"path": ""})
+        self.assertIn("path must be a non-empty string", out)
+        self.assertTrue(self.api.is_dir())
+
     def test_no_extra_roots_by_default_keeps_confinement(self):
         ctx = la.Context(self.api, auto_yes=True, print_fn=lambda s: None)
         self.assertEqual(ctx.extra_roots, [])
