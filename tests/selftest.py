@@ -1103,6 +1103,25 @@ class ToolTest(unittest.TestCase):
         self.assertIn("c0 --> c1", out)      # app -> foo.py (shadow)
         self.assertNotIn("c0 --> c2", out)   # not app -> foo/
 
+    def test_repo_diagram_python_file_with_utf8_bom(self):
+        # A Python file saved by a Windows editor starts with a
+        # UTF-8 BOM (and CRLF endings). Python itself accepts it,
+        # but decoding as plain utf-8 left U+FEFF in the text and
+        # ast.parse rejected the file, silently dropping all its
+        # import edges.
+        (self.root / "app").mkdir()
+        (self.root / "app" / "main.py").write_bytes(
+            b"\xef\xbb\xbfimport helper\r\nfrom lib import util\r\n")
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "helper.py", "content": ""})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "lib/util.py", "content": ""})
+        out = la.run_tool(self.ctx, "repo_diagram", {})
+        self.assertIn("3 components, 2 import edges", out)
+        # Sorted component keys: app/=c0, helper.py=c1, lib/=c2.
+        self.assertIn("c0 --> c1", out)      # app -> helper.py
+        self.assertIn("c0 --> c2", out)      # app -> lib
+
     def test_repo_digest_remote_public_url_is_https_github_only(self):
         # A model-supplied file:// (or http, ssh, ext::, lookalike
         # host) URL must never digest a repo outside the project
