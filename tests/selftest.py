@@ -6305,6 +6305,26 @@ class TestListFiles(unittest.TestCase):
         self.assertEqual(self._list(pattern="*.py"), ["other.py"])
         self.assertEqual(self._list(pattern="src/*.txt"), ["src/b.txt"])
 
+    def test_glob_pattern_must_be_non_empty_string(self):
+        # A non-string glob used to crash with a raw AttributeError
+        # from _glob_to_regex (list_files, search_code glob,
+        # repo_digest and code_diet patterns all funnel through it),
+        # while a falsy one ("", [], 0) was silently treated as "no
+        # filter" by list_files/code_diet but matched nothing in
+        # search_code. All of them now refuse it the same way.
+        for bad in (123, b"*.py", ["*.py"], "", 0):
+            out = la.run_tool(self.ctx, "list_files", {"pattern": bad})
+            self.assertIn("glob pattern must be a non-empty string", out, bad)
+            out = la.run_tool(self.ctx, "search_code",
+                              {"pattern": "x", "glob": bad})
+            self.assertIn("glob pattern must be a non-empty string", out, bad)
+            out = la.run_tool(self.ctx, "code_diet", {"pattern": bad})
+            self.assertIn("glob pattern must be a non-empty string", out, bad)
+            out = la.run_tool(self.ctx, "repo_digest", {"pattern": bad})
+            self.assertIn("glob pattern must be a non-empty string", out, bad)
+        self.assertEqual(self._list(pattern="**/*.py"),
+                         ["other.py", "src/a.py", "src/deep/c.py"])
+
     def test_pattern_relative_to_listed_directory(self):
         self.assertEqual(self._list(path="src", pattern="*.py"), ["src/a.py"])
         self.assertEqual(self._list(path="src"), ["src/a.py", "src/b.txt", "src/deep/c.py"])
