@@ -6216,6 +6216,8 @@ def _glob_to_regex(pat):
     (issue #98). Glob patterns are matched against posix-style
     project-relative paths throughout.
     """
+    if not isinstance(pat, str) or not pat:
+        raise ToolError("glob pattern must be a non-empty string")
     pat = pat.replace("\\", "/")
     out = []
     i, n = 0, len(pat)
@@ -6455,7 +6457,7 @@ def tool_list_files(ctx, path=".", pattern=None, include_ignored=False):
     rules = [] if include_ignored else _gitignore_rules(containing)
     base_root_rel = base.relative_to(containing).as_posix()
     pattern_rx = (re.compile("^" + _glob_to_regex(pattern) + "$")
-                  if pattern else None)
+                  if pattern is not None else None)
     out = []
     for dirpath, dirnames, filenames in os.walk(base):
         rel_dir = Path(dirpath).relative_to(containing)
@@ -7824,7 +7826,7 @@ def tool_code_diet(ctx, path=".", pattern=None):
     rules = _gitignore_rules(containing)
     base_rel = base.relative_to(containing).as_posix()
     pattern_rx = (re.compile("^" + _glob_to_regex(pattern) + "$")
-                  if pattern else None)
+                  if pattern is not None else None)
     files = []
     for dirpath, dirnames, filenames in os.walk(base):
         rel_dir = Path(dirpath).relative_to(containing)

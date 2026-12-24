@@ -1,0 +1,1 @@
+- Glob patterns (`list_files`/`repo_digest`/`code_diet` `pattern`, `search_code` `glob`) now refuse a non-string or empty value with a clean tool error instead of crashing with a raw `AttributeError`, or — for a falsy value — silently listing everything in some tools while matching nothing in others. Adds 1 selftest.
