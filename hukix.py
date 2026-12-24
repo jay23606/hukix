@@ -2784,9 +2784,13 @@ def _render_notebook(p):
 
 
 def _csv_cell(value):
-    """One table cell for the CSV summary: single line, length-capped."""
+    """One table cell for the CSV summary: single line, length-capped.
+
+    A literal ``|`` is escaped as ``\\|`` so it cannot be mistaken for
+    the ``" | "`` separator the sample rows are joined with.
+    """
     text = str(value).replace("\r\n", "\\n").replace("\n", "\\n") \
-        .replace("\r", "\\n").replace("\t", " ")
+        .replace("\r", "\\n").replace("\t", " ").replace("|", "\\|")
     if len(text) > MAX_CSV_CELL_CHARS:
         text = text[:MAX_CSV_CELL_CHARS - 1] + "…"
     return text
