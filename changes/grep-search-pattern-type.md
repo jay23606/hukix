@@ -1,0 +1,1 @@
+- `grep` and `search_code` now refuse a non-string or empty `pattern` with a clean tool error instead of crashing with a raw `TypeError` (bytes patterns crashed in the backtracking guard) or matching every line. Adds 1 selftest.
