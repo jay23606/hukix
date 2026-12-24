@@ -2100,6 +2100,21 @@ class TestSearchCode(unittest.TestCase):
         out = la.run_tool(self.ctx, "search_code", {"pattern": "["})
         self.assertIn("bad regex", out)
 
+    def test_search_patterns_must_be_non_empty_strings(self):
+        # A non-string pattern used to crash grep/search_code with a
+        # raw TypeError (bytes got past re.compile and crashed in the
+        # backtracking guard); an empty pattern matches every line.
+        self._write("a.py", "needle\n")
+        for bad in (123, None, b"needle", ["needle"], ""):
+            for tool in ("grep", "search_code"):
+                out = la.run_tool(self.ctx, tool, {"pattern": bad})
+                self.assertIn("pattern must be a non-empty string", out,
+                              (tool, bad))
+        out = la.run_tool(self.ctx, "grep", {"pattern": "needle"})
+        self.assertIn("a.py:1: needle", out)
+        out = la.run_tool(self.ctx, "search_code", {"pattern": "needle"})
+        self.assertIn("a.py:1: needle", out)
+
     def test_search_code_no_matches(self):
         self._write("a.py", "nothing here\n")
         out = la.run_tool(self.ctx, "search_code", {"pattern": "needle"})

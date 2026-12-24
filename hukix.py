@@ -10413,6 +10413,22 @@ def tool_knowledge_debt(ctx, path=".", threshold=None, limit=15):
                                  limit=limit)[0]
 
 
+def _compile_search_pattern(pattern):
+    """Compile a grep/search_code pattern, refusing anything that is
+    not a non-empty string with a clean ToolError. A non-string used
+    to crash with a raw TypeError from re.compile (or, for bytes,
+    from _check_grep_pattern), and an empty pattern matches every
+    line in the tree, which is never the search that was meant."""
+    if not isinstance(pattern, str) or not pattern:
+        raise ToolError("pattern must be a non-empty string")
+    try:
+        rx = re.compile(pattern)
+    except re.error as e:
+        raise ToolError("bad regex: %s" % e)
+    _check_grep_pattern(pattern)
+    return rx
+
+
 def _check_grep_pattern(pattern):
     """Reject a grep pattern whose quantifier is applied to a group that
     itself contains a quantifier — the classic catastrophic-backtracking
@@ -10478,11 +10494,7 @@ def _check_grep_pattern(pattern):
 
 
 def tool_grep(ctx, pattern, path="."):
-    try:
-        rx = re.compile(pattern)
-    except re.error as e:
-        raise ToolError("bad regex: %s" % e)
-    _check_grep_pattern(pattern)
+    rx = _compile_search_pattern(pattern)
     base = _resolve(ctx, path)
     targets = [base] if base.is_file() else [
         Path(dp) / fn
@@ -10643,15 +10655,12 @@ def _search_code_fallback(ctx, rx, pattern_rx, base):
 
 
 def tool_search_code(ctx, pattern, glob=None, path="."):
-    try:
-        rx = re.compile(pattern)
-    except re.error as e:
-        raise ToolError("bad regex: %s" % e)
-    # Same catastrophic-backtracking guard as grep (#169): ripgrep is
-    # linear-time, but the pure-Python fallback (no rg, another
-    # workspace root, rg vanishing mid-run) uses plain re, where
-    # (a+)+$ against a long non-matching line never returns.
-    _check_grep_pattern(pattern)
+    # _compile_search_pattern applies the same catastrophic-
+    # backtracking guard as grep (#169): ripgrep is linear-time, but
+    # the pure-Python fallback (no rg, another workspace root, rg
+    # vanishing mid-run) uses plain re, where (a+)+$ against a long
+    # non-matching line never returns.
+    rx = _compile_search_pattern(pattern)
     base = _resolve(ctx, path)
     pattern_rx = None
     if glob is not None:
