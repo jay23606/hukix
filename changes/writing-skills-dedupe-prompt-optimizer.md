@@ -1,0 +1,1 @@
+- Docs: removed a duplicated `prompt-optimizer` entry from the shipped-skills list in `docs/writing-skills.md` (the skill ships once under `.hukix/skills/`; the list now names each of the 66 shipped skills exactly once).
