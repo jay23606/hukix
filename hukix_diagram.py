@@ -28,8 +28,12 @@ _SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv",
               "dist", "build", ".next", ".idea", ".hukix"}
 
 # import x from "y" | import "y" | require("y") | import("y")
+# Whitespace is optional around the specifier: minifiers emit the
+# spaceless forms (``import"y"``, ``from"y"``), and ``require ("y")``
+# is equally valid, so requiring ``\s+`` (or no space before the
+# parenthesis) dropped every such import edge.
 _JS_IMPORT_RE = re.compile(
-    r"(?:from\s+|import\s*\(\s*|require\(\s*|import\s+)['\"]([^'\"]+)['\"]")
+    r"(?:from\s*|import\s*\(\s*|require\s*\(\s*|import\s*)['\"]([^'\"]+)['\"]")
 _JS_EXTS = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts")
 # TypeScript's NodeNext convention: a relative specifier is written
 # with the emitted JavaScript extension ("./util.js") while the file
