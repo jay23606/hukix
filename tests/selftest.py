@@ -744,6 +744,15 @@ class ToolTest(unittest.TestCase):
         self.assertIn("2 rows have a different field count", result)
         self.assertIn("4 | x | extra", result)
 
+    def test_read_file_csv_pipe_in_cell_is_escaped(self):
+        # Sample rows are joined with " | ", so a literal pipe inside a
+        # cell must be escaped or the row reads as an extra field.
+        (self.root / "pipes.csv").write_text(
+            'id,note\n1,"a | b"\n', encoding="utf-8")
+        result = la.run_tool(self.ctx, "read_file", {"path": "pipes.csv"})
+        self.assertIn(r"1 | a \| b", result)
+        self.assertNotIn("1 | a | b", result)
+
     def test_read_file_csv_empty_and_header_only(self):
         (self.root / "empty.csv").write_text("", encoding="utf-8")
         result = la.run_tool(self.ctx, "read_file", {"path": "empty.csv"})
