@@ -1122,6 +1122,28 @@ class ToolTest(unittest.TestCase):
         self.assertIn("c0 --> c1", out)      # app -> helper.py
         self.assertIn("c0 --> c2", out)      # app -> lib
 
+    def test_repo_diagram_minified_js_import_forms(self):
+        # Minifiers emit spaceless specifiers (``import"y"``,
+        # ``from"y"``) and ``require ("y")`` is valid too, but the
+        # import scan required whitespace after import/from and no
+        # space before require's parenthesis, dropping all three
+        # edges from an otherwise ordinary JS file.
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "web/index.js",
+                     "content": "import'../a/mod.js';"
+                                "import x from'../b/mod.js';"
+                                "const y = require ('../c/mod.js');\n"})
+        for d in "abc":
+            la.run_tool(self.ctx, "write_file",
+                        {"path": "%s/mod.js" % d,
+                         "content": "export const v = 1;\n"})
+        out = la.run_tool(self.ctx, "repo_diagram", {})
+        self.assertIn("4 components, 3 import edges", out)
+        # Sorted component keys: a/=c0, b/=c1, c/=c2, web/=c3.
+        self.assertIn("c3 --> c0", out)      # web -> a (import"y")
+        self.assertIn("c3 --> c1", out)      # web -> b (from"y")
+        self.assertIn("c3 --> c2", out)      # web -> c (require ("y"))
+
     def test_repo_digest_remote_public_url_is_https_github_only(self):
         # A model-supplied file:// (or http, ssh, ext::, lookalike
         # host) URL must never digest a repo outside the project
