@@ -1,0 +1,1 @@
+- Docs: documented the `HUKIX_BROWSER` environment variable in the CLI reference environment table (it overrides Chrome/Chromium discovery for the `browser_qa` tool; a set-but-missing override is honoured rather than falling back).
