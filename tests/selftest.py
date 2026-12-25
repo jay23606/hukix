@@ -22778,6 +22778,21 @@ class TestShellHardening(unittest.TestCase):
         self.assertTrue(ctx.no_network)
         self.assertEqual(ctx.shell_env_allowlist, ["CFG_KEY", "CLI_KEY"])
 
+    def test_run_shell_refuses_non_string_or_empty_command(self):
+        # A non-string command crashed with a raw AttributeError in the
+        # allowlist check; an empty one ran a shell that exited 0, a
+        # fake success. Both are refused before any approval prompt.
+        def no_prompt(prompt):
+            raise AssertionError("approval prompt must not be reached")
+        ctx = la.Context(self.root, auto_yes=False, input_fn=no_prompt,
+                         print_fn=lambda s: None)
+        for bad in (123, None, ["ls"], b"ls", "", "   ", "\n\t"):
+            with self.assertRaises(la.ToolError, msg=repr(bad)):
+                la.tool_run_shell(ctx, bad)
+            with self.assertRaises(la.ToolError, msg=repr(bad)):
+                la.tool_run_shell(ctx, bad, run_in_background=True)
+        self.assertEqual(ctx.background_tasks, {})
+
     def test_cli_rejects_bad_env_name(self):
         rc, _out, err, _ctx = self._run_main_capturing_ctx(
             ["--allow-shell-env", "BAD-NAME", "do it"])
