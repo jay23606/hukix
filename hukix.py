@@ -5024,13 +5024,29 @@ def _intent_path_matches(pattern, rel_path):
     """True when a forbidden glob matches a project-relative path.
 
     fnmatch with a directory-prefix fallback: "secrets/", "secrets"
-    and "secrets/**" all cover files under secrets/.
+    and "secrets/**" all cover files under secrets/. A "**/" segment
+    also matches zero directories, so "**/*.pem" covers a root-level
+    key.pem and "src/**/*.py" covers src/a.py, not only nested files.
     """
     rel = rel_path.replace("\\", "/").strip("/")
     pat = pattern.replace("\\", "/").strip()
     while pat.endswith("/"):
         pat = pat[:-1]
-    if fnmatch.fnmatchcase(rel, pat):
+    # fnmatch has no zero-directory "**/": also try every variant
+    # with one or more "**" segments dropped.
+    segments = pat.split("/")
+    variants = {pat}
+    for mask in range(1, 1 << segments.count("**")):
+        kept, seen = [], 0
+        for segment in segments:
+            if segment == "**":
+                seen += 1
+                if mask & (1 << (seen - 1)):
+                    continue
+            kept.append(segment)
+        if kept:
+            variants.add("/".join(kept))
+    if any(fnmatch.fnmatchcase(rel, variant) for variant in variants):
         return True
     if not any(char in pat for char in "*?["):
         return rel == pat or rel.startswith(pat + "/")
