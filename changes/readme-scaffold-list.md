@@ -1,0 +1,1 @@
+- Docs: the README build walkthrough now lists the SvelteKit, Django and Astro scaffolds alongside the other deterministic templates, matching the `scaffold_project` template enum.
