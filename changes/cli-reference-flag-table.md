@@ -1,0 +1,1 @@
+- Docs: the CLI reference flag table now lists `azure`, `bedrock` and `xai` among the `--provider` choices (matching `CONFIG_PROVIDERS` in `hukix.py`) and no longer repeats the `--cwd` row.
