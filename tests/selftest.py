@@ -12390,6 +12390,23 @@ class TestMcp(unittest.TestCase):
             la._parse_mcp_prompt_args(prompt, "Ada formal extra")
         self.assertIn("takes 2 argument(s), got 3", str(cm.exception))
 
+    def test_prompt_positional_args_fill_unbound_arguments(self):
+        # A positional token after a named first argument fills the
+        # next unbound argument; it used to be matched against the
+        # already-bound first argument and silently dropped, and an
+        # excess positional after named arguments was dropped too
+        # instead of raising.
+        prompt = {"name": "greet", "arguments": [
+            {"name": "name", "required": True},
+            {"name": "tone", "required": False}]}
+        self.assertEqual(
+            la._parse_mcp_prompt_args(prompt, "name=Ada formal"),
+            {"name": "Ada", "tone": "formal"})
+        with self.assertRaises(la.ToolError) as cm:
+            la._parse_mcp_prompt_args(
+                prompt, "name=Ada tone=formal extra")
+        self.assertIn("takes 2 argument(s), got 3", str(cm.exception))
+
     def test_resource_notification_refreshes_listing(self):
         self.servers = la.connect_mcp_servers(self._config(),
                                               print_fn=self.out.append)
