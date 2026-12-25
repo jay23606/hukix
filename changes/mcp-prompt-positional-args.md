@@ -1,0 +1,1 @@
+- MCP prompt arguments: a positional token after a `name=value` token now fills the next still-unbound declared argument (so `name=Ada formal` binds `formal` to the second argument) instead of being silently dropped against the already-bound first argument, and an excess positional token after named arguments now raises instead of being dropped. Adds one selftest.
