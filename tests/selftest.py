@@ -13985,6 +13985,24 @@ class TestBrowserQa(unittest.TestCase):
             with self.assertRaises(la.ToolError):
                 la.tool_browser_qa(self.ctx, "index.html", action="click")
 
+    def test_non_string_url_action_and_non_finite_dimensions(self):
+        # A non-string url/action crashed with a raw AttributeError on
+        # .strip(), and width=float("inf") crashed with OverflowError
+        # (int(nan) is ValueError and was already caught). All are
+        # clean ToolErrors now, raised before any browser is looked for.
+        for bad_url in (123, None, ["index.html"], "   "):
+            with self.assertRaises(la.ToolError, msg=repr(bad_url)):
+                la._browser_qa_target(self.ctx, bad_url)
+            with self.assertRaises(la.ToolError, msg=repr(bad_url)):
+                la.tool_browser_qa(self.ctx, bad_url)
+        with self.assertRaises(la.ToolError):
+            la.tool_browser_qa(self.ctx, "index.html", action=123)
+        for kwargs in ({"width": float("inf")}, {"width": float("-inf")},
+                       {"height": float("nan")},
+                       {"wait_ms": float("inf")}, {"width": True}):
+            with self.assertRaises(la.ToolError, msg=repr(kwargs)):
+                la.tool_browser_qa(self.ctx, "index.html", **kwargs)
+
     def test_no_browser_is_a_clear_error_and_tool_is_registered(self):
         with patch.object(la, "_find_browser", return_value=None):
             with self.assertRaises(la.ToolError) as cm:
