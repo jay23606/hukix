@@ -24824,6 +24824,20 @@ class TestIntentDrift(unittest.TestCase):
         self.assertTrue(any("intent drift" in line
                             for line in self.printed), self.printed)
 
+    def test_forbidden_globstar_matches_zero_directories(self):
+        # "**/" must cover zero directories too: a root-level key.pem
+        # is exactly what "- **/*.pem" is written to forbid.
+        self._write_intent("- forbid: **/*.pem\n")
+        out = la.run_tool(self.ctx, "write_file",
+                          {"path": "key.pem", "content": "x"})
+        self.assertIn("[intent drift alarm]", out)
+        self.assertTrue(la._intent_path_matches("src/**/*.py", "src/a.py"))
+        self.assertTrue(
+            la._intent_path_matches("src/**/*.py", "src/pkg/a.py"))
+        self.assertFalse(la._intent_path_matches("**/*.pem", "key.txt"))
+        self.assertFalse(
+            la._intent_path_matches("src/**/*.py", "other/a.py"))
+
     def test_required_contains_removed_by_edit_warns(self):
         self._write_intent()
         la.run_tool(self.ctx, "read_file", {"path": "src/auth.py"})

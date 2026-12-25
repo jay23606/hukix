@@ -1,0 +1,1 @@
+- Intent drift alarm: a forbidden `**/` glob now also matches zero directories, so `- **/*.pem` warns on a root-level `key.pem` and `src/**/*.py` covers `src/a.py`, not only nested files. Covered by a new selftest in `TestIntentDrift`.
