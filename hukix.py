@@ -14542,9 +14542,9 @@ def _browser_qa_target(ctx, url):
     other file tool and handed over as a file:// URL.
     """
     from urllib.parse import urlparse
-    url = (url or "").strip()
-    if not url:
+    if not isinstance(url, str) or not url.strip():
         raise ToolError("browser_qa needs a url")
+    url = url.strip()
     if re.match(r"^https?://", url):
         parsed = urlparse(url)
         host = parsed.hostname
@@ -14615,15 +14615,22 @@ def tool_browser_qa(ctx, url, action="dom", path=None, width=1280,
     view_image. One isolated-profile headless run per call, standard
     library only; needs Chrome/Chromium installed.
     """
+    if action is not None and not isinstance(action, str):
+        raise ToolError("browser_qa action must be 'dom' or 'screenshot', "
+                        "not %r" % (action,))
     action = (action or "dom").strip().lower()
     if action not in ("dom", "screenshot"):
         raise ToolError("browser_qa action must be 'dom' or 'screenshot', "
                         "not %r" % action)
+    if any(isinstance(v, bool) for v in (width, height, wait_ms)):
+        raise ToolError("browser_qa width/height/wait_ms must be integers")
     try:
         width = max(200, min(4000, int(width)))
         height = max(200, min(4000, int(height)))
         wait_ms = max(0, min(30000, int(wait_ms)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError: int(float("inf")) — a non-finite dimension
+        # crashed raw instead of taking the clean error below.
         raise ToolError("browser_qa width/height/wait_ms must be integers")
     target_url = _browser_qa_target(ctx, url)
     if target_url.startswith(("http://", "https://")):
