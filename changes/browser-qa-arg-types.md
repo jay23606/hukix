@@ -1,0 +1,1 @@
+- `browser_qa` now refuses a non-string `url`/`action` and non-finite or boolean `width`/`height`/`wait_ms` with a clean tool error, instead of crashing with a raw `AttributeError`/`OverflowError` or silently clamping `width=True` to 200px. Adds 1 selftest.
