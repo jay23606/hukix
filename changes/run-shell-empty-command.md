@@ -1,0 +1,1 @@
+- `run_shell` now refuses a non-string or empty/whitespace `command` with a clean tool error before the approval prompt, instead of crashing with a raw `AttributeError` or running a shell that exits 0 — a fake success for a command that never existed. Adds 1 selftest.

@@ -14921,6 +14921,13 @@ def check_permission(ctx, name, args):
 # and the environment scrub limiting what an approved command can do.
 # Do not "fix" run_shell by routing it through _resolve.
 def tool_run_shell(ctx, command, run_in_background=False):
+    # Refuse a missing command before the approval prompt: a non-string
+    # crashed in the allowlist check with a raw AttributeError, and an
+    # empty/whitespace command ran a shell that exited 0 — a fake
+    # "exit code 0" success (which _ship_run_succeeded counts as proof
+    # the code was executed) for a command that never existed.
+    if not isinstance(command, str) or not command.strip():
+        raise ToolError("run_shell needs a non-empty command string")
     # Approval (including the edit-at-the-prompt flow) is shared with
     # shell_session via _approve_shell_command (issue #18).
     command, _allowed, error = _approve_shell_command(ctx, command)
