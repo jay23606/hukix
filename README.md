@@ -442,7 +442,7 @@ project-root confinement, on-disk state) in one page.
 1. **Plans** — a visible todo list (`todo_write`) before any file is touched
 2. **Scaffolds** — deterministic templates (plain HTML, portfolio,
    blog, dashboard, docs, Flask, FastAPI, Express, Next.js,
-   Vite + React); the
+   Vite + React, SvelteKit, Django, Astro); the
    static scaffolds ship SEO-ready: unique
    title/meta per page, Open Graph, canonical, JSON-LD, sitemap.xml,
    robots.txt
