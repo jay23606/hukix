@@ -27786,9 +27786,11 @@ def _parse_mcp_prompt_args(prompt, arguments_text):
 
     Tokens are shell-split (quoted text stays one argument, like
     expand_command_arguments); `name=value` tokens bind by name and
-    the rest fill the declared arguments in order. A missing required
-    argument raises ToolError instead of calling the server with a
-    half-filled prompt.
+    the rest fill the still-unbound declared arguments in order, so
+    `name=Ada formal` binds `formal` to the next argument instead of
+    dropping it against the already-bound first one. A missing
+    required argument raises ToolError instead of calling the server
+    with a half-filled prompt.
     """
     declared = prompt.get("arguments") or []
     try:
@@ -27805,12 +27807,13 @@ def _parse_mcp_prompt_args(prompt, arguments_text):
                 args[key] = value
                 continue
         positional.append(tok)
-    if len(positional) > len(declared):
+    unbound = [a for a in declared if a.get("name") not in args]
+    if len(positional) > len(unbound):
         raise ToolError("prompt %r takes %d argument(s), got %d"
                         % (prompt.get("name"), len(declared),
-                           len(positional)))
-    for arg, value in zip(declared, positional):
-        args.setdefault(arg.get("name"), value)
+                           len(args) + len(positional)))
+    for arg, value in zip(unbound, positional):
+        args[arg.get("name")] = value
     missing = [a.get("name") for a in declared
                if a.get("required") and not args.get(a.get("name"))]
     if missing:
