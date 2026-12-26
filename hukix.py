@@ -4643,8 +4643,19 @@ def tool_notebook_edit(ctx, path, action, cell_index=None, cell_id=None,
         if kind == "code":
             cell["execution_count"] = None
             cell["outputs"] = []
-        if (notebook.get("nbformat") or 0) >= 4 \
-                and (notebook.get("nbformat_minor") or 0) >= 5:
+        # nbformat fields are integers in a well-formed notebook, but a
+        # hand-edited or converted one can carry them as strings
+        # ("4"/"5"): comparing those with >= crashed the insert with a
+        # raw TypeError after the checkpoint was taken. Only real
+        # integers prove 4.5+, so anything else just means no new id;
+        # the fields themselves round-trip untouched either way.
+        nbformat = notebook.get("nbformat")
+        nbformat_minor = notebook.get("nbformat_minor")
+        if isinstance(nbformat, int) and not isinstance(nbformat, bool) \
+                and nbformat >= 4 \
+                and isinstance(nbformat_minor, int) \
+                and not isinstance(nbformat_minor, bool) \
+                and nbformat_minor >= 5:
             cell["id"] = _notebook_new_cell_id(cells)
         cells.insert(index, cell)
         result = ("inserted %s cell at position %d in %s (%d cells)"

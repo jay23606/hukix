@@ -3723,6 +3723,26 @@ class TestNotebookEdit(unittest.TestCase):
             "path": "nb.ipynb", "action": "delete", "cell_index": 1})
         self.assertIn("plan mode", out)
 
+    def test_insert_with_string_nbformat_fields(self):
+        # A hand-edited/converted notebook can carry nbformat as
+        # strings ("4"/"5"); insert used to crash comparing them
+        # with >= (after taking the checkpoint). The edit must go
+        # through, the fields round-trip untouched, and no cell id
+        # is invented since 4.5+ is not proven by a string.
+        notebook = dict(self.notebook, nbformat="4", nbformat_minor="5")
+        (self.root / "nb.ipynb").write_text(
+            json.dumps(notebook), encoding="utf-8")
+        la.run_tool(self.ctx, "read_file", {"path": "nb.ipynb"})
+        out = la.run_tool(self.ctx, "notebook_edit", {
+            "path": "nb.ipynb", "action": "insert",
+            "source": "print('new')"})
+        self.assertIn("inserted code cell at position 4", out)
+        data, cells = self._cells()
+        self.assertEqual(len(cells), 4)
+        self.assertNotIn("id", cells[3])
+        self.assertEqual((data["nbformat"], data["nbformat_minor"]),
+                         ("4", "5"))
+
 class TestReadManyFiles(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
