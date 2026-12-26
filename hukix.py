@@ -8152,7 +8152,7 @@ def tool_bug_prophecy(ctx, path=".", limit=_BUG_PROPHECY_DEFAULT_LIMIT):
         raise ToolError("bug_prophecy needs a directory: %s" % path)
     try:
         cap = int(limit) if limit is not None else _BUG_PROPHECY_DEFAULT_LIMIT
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ToolError("limit must be an integer")
     if cap < 1:
         raise ToolError("limit must be at least 1")
@@ -8343,7 +8343,7 @@ def tool_code_health(ctx, path=".", max_findings=None):
     try:
         cap = (int(max_findings) if max_findings is not None
                else _HEALTH_DEFAULT_MAX_FINDINGS)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ToolError("max_findings must be an integer")
     if cap < 1 or cap > 100:
         raise ToolError("max_findings must be between 1 and 100")
@@ -8745,7 +8745,7 @@ def tool_dream(ctx, path=".", limit=10):
     """
     try:
         cap = int(limit) if limit is not None else 10
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ToolError("limit must be an integer")
     if cap < 1:
         raise ToolError("limit must be at least 1")
@@ -9105,7 +9105,7 @@ def tool_regret_index(ctx, path=".", limit=10):
     """
     try:
         cap = int(limit) if limit is not None else 10
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ToolError("limit must be an integer")
     if cap < 1:
         raise ToolError("limit must be at least 1")
@@ -9322,7 +9322,7 @@ def tool_code_doctor(ctx, path=".", max_findings=50):
         raise ToolError("no such path: %s" % path)
     try:
         max_findings = int(max_findings)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ToolError("max_findings must be an integer")
     max_findings = max(1, min(max_findings, 200))
     files = _code_doctor_files(ctx, base)
@@ -10346,7 +10346,7 @@ def knowledge_debt_report(ctx, path=".", threshold=None, limit=15):
         raise ToolError("not a directory: %s" % path)
     try:
         shown = int(limit) if limit is not None else 15
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ToolError("limit must be an integer")
     if shown < 0:
         raise ToolError("limit must be 0 or more")
@@ -10354,7 +10354,7 @@ def knowledge_debt_report(ctx, path=".", threshold=None, limit=15):
     if threshold is not None:
         try:
             max_debt = int(threshold)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             raise ToolError("threshold must be an integer percentage")
         if not 0 <= max_debt <= 100:
             raise ToolError("threshold must be between 0 and 100")
