@@ -1153,6 +1153,26 @@ class ToolTest(unittest.TestCase):
         self.assertIn("c3 --> c1", out)      # web -> b (from"y")
         self.assertIn("c3 --> c2", out)      # web -> c (require ("y"))
 
+    def test_repo_diagram_template_literal_dynamic_imports(self):
+        # A dynamic import / require may take a template literal
+        # (``import(`../a/mod.js`)``); the scan only accepted quoted
+        # specifiers, dropping those edges. An interpolated template
+        # names no fixed file and must stay unmatched.
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "web/index.js",
+                     "content": "const a = import(`../a/mod.js`);\n"
+                                "const b = require(`../b/mod.js`);\n"
+                                "const c = import(`../${name}/mod.js`);\n"})
+        for d in "ab":
+            la.run_tool(self.ctx, "write_file",
+                        {"path": "%s/mod.js" % d,
+                         "content": "export const v = 1;\n"})
+        out = la.run_tool(self.ctx, "repo_diagram", {})
+        self.assertIn("3 components, 2 import edges", out)
+        # Sorted component keys: a/=c0, b/=c1, web/=c2.
+        self.assertIn("c2 --> c0", out)      # web -> a (import(`y`))
+        self.assertIn("c2 --> c1", out)      # web -> b (require(`y`))
+
     def test_repo_digest_remote_public_url_is_https_github_only(self):
         # A model-supplied file:// (or http, ssh, ext::, lookalike
         # host) URL must never digest a repo outside the project
