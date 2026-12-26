@@ -406,3 +406,18 @@ test("findReusableTerminal returns only a live terminal with the name", () => {
   assert.equal(findReusableTerminal([], "Hukix"), undefined);
   assert.equal(findReusableTerminal(undefined, "Hukix"), undefined);
 });
+
+test("non-string model and non-boolean toggles from settings are dropped", () => {
+  // Workspace settings can hold any JSON value: a numeric/object model
+  // must not be stringified into --model, and the string "false" must
+  // not switch --offline/--plan on.
+  assert.deepEqual(baseArgs(config({ model: 42 })), []);
+  assert.deepEqual(baseArgs(config({ model: { name: "x" } })), []);
+  assert.deepEqual(baseArgs(config({ model: "" })), []);
+  assert.deepEqual(baseArgs(config({ offline: "false", plan: "true" })), []);
+  assert.deepEqual(baseArgs(config({ offline: 1, plan: 0 })), []);
+  assert.equal(
+    buildLaunchCommand("hukix", config({ model: 42, offline: "false" }), [], "linux", "posix"),
+    "hukix"
+  );
+});

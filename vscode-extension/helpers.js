@@ -122,14 +122,26 @@ function configExtraArgs(config) {
   return extra.filter((arg) => typeof arg === "string" && arg !== "");
 }
 
+// The model setting, when it is a usable string. Workspace settings
+// can hold any JSON value regardless of the schema, so a non-string
+// model (a number, an object) is dropped rather than stringified into
+// a bogus --model argument, mirroring the provider allowlist and
+// configExtraArgs above.
+function configModel(config) {
+  const model = config.get("model");
+  return typeof model === "string" && model !== "" ? model : undefined;
+}
+
 function baseArgs(config) {
   const args = [];
   const provider = config.get("provider");
-  const model = config.get("model");
+  const model = configModel(config);
   if (PROVIDERS.includes(provider)) args.push("--provider", provider);
   if (model) args.push("--model", model);
-  if (config.get("offline")) args.push("--offline");
-  if (config.get("plan")) args.push("--plan");
+  // Only a real boolean true enables a toggle: a workspace setting of
+  // the string "false" is truthy and used to turn --offline/--plan on.
+  if (config.get("offline") === true) args.push("--offline");
+  if (config.get("plan") === true) args.push("--plan");
   args.push(...configExtraArgs(config));
   return args;
 }
@@ -187,13 +199,13 @@ function buildLaunchCommand(command, config, extraArgs = [], platform = process.
   const shell = shellType || detectShellType("", platform);
   const parts = [quoteCommand(command, platform, shell)];
   const provider = config.get("provider");
-  const model = config.get("model");
+  const model = configModel(config);
   if (PROVIDERS.includes(provider)) {
     parts.push("--provider", shellQuote(provider, platform, shell));
   }
   if (model) parts.push("--model", shellQuote(model, platform, shell));
-  if (config.get("offline")) parts.push("--offline");
-  if (config.get("plan")) parts.push("--plan");
+  if (config.get("offline") === true) parts.push("--offline");
+  if (config.get("plan") === true) parts.push("--plan");
   for (const arg of configExtraArgs(config).concat(extraArgs || [])) {
     const value = String(arg);
     // Only a plain flag ("--review", "-h") may pass bare; anything else
