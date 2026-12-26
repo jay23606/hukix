@@ -31,9 +31,15 @@ _SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv",
 # Whitespace is optional around the specifier: minifiers emit the
 # spaceless forms (``import"y"``, ``from"y"``), and ``require ("y")``
 # is equally valid, so requiring ``\s+`` (or no space before the
-# parenthesis) dropped every such import edge.
+# parenthesis) dropped every such import edge. A dynamic import or
+# require may also take a template literal (``import(`./y.js`)``);
+# only the interpolation-free form names a fixed file, so a specifier
+# containing ``${...}`` is not matched. (A static ``import``/``from``
+# specifier cannot be a template literal, so those stay quote-only.)
 _JS_IMPORT_RE = re.compile(
-    r"(?:from\s*|import\s*\(\s*|require\s*\(\s*|import\s*)['\"]([^'\"]+)['\"]")
+    r"(?:from\s*|import\s*)['\"]([^'\"]+)['\"]"
+    r"|(?:import\s*\(\s*|require\s*\(\s*)"
+    r"(?:['\"]([^'\"]+)['\"]|`((?:[^`$]|\$(?!\{))+)`)")
 _JS_EXTS = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts")
 # TypeScript's NodeNext convention: a relative specifier is written
 # with the emitted JavaScript extension ("./util.js") while the file
@@ -185,7 +191,8 @@ def _js_imports(rel, text, root):
     """Project-relative files imported by one JS/TS file."""
     targets = set()
     importer_dir = Path(rel).parent
-    for spec in _JS_IMPORT_RE.findall(text):
+    for groups in _JS_IMPORT_RE.findall(text):
+        spec = next(g for g in groups if g)
         hit = _resolve_js_specifier(spec, importer_dir, root)
         if hit is not None:
             targets.add(hit)
