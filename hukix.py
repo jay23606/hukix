@@ -2512,6 +2512,10 @@ def _resolve(ctx, path):
     deliberate exception (see its own note) — it is approval-gated,
     not confined.
     """
+    if isinstance(path, os.PathLike):
+        path = os.fspath(path)
+    if not isinstance(path, str) or not path:
+        raise ToolError("path must be a non-empty string, got %r" % (path,))
     path = _normalize_path_arg(path)
     p = (ctx.root / path).resolve() if not os.path.isabs(path) else Path(path).resolve()
     if not _within_workspace(ctx, p):
@@ -2780,9 +2784,13 @@ def _render_notebook(p):
 
 
 def _csv_cell(value):
-    """One table cell for the CSV summary: single line, length-capped."""
+    """One table cell for the CSV summary: single line, length-capped.
+
+    A literal ``|`` is escaped as ``\\|`` so it cannot be mistaken for
+    the ``" | "`` separator the sample rows are joined with.
+    """
     text = str(value).replace("\r\n", "\\n").replace("\n", "\\n") \
-        .replace("\r", "\\n").replace("\t", " ")
+        .replace("\r", "\\n").replace("\t", " ").replace("|", "\\|")
     if len(text) > MAX_CSV_CELL_CHARS:
         text = text[:MAX_CSV_CELL_CHARS - 1] + "…"
     return text
@@ -4362,6 +4370,9 @@ def _why_header(content, path, purpose):
 
 
 def tool_write_file(ctx, path, content, force=False, purpose=None):
+    if not isinstance(content, str):
+        raise ToolError("write_file content must be a string, got %s"
+                        % type(content).__name__)
     p = _resolve(ctx, path)
     # Overwriting an existing file is an edit: it needs a prior read, and
     # a file deleted since it was read is not silently recreated. Creating
@@ -4443,6 +4454,12 @@ def _closest_region_hint(text, old_text):
 
 
 def tool_edit_file(ctx, path, old_text, new_text, force=False):
+    if not isinstance(old_text, str):
+        raise ToolError("edit_file old_text must be a string, got %s"
+                        % type(old_text).__name__)
+    if not isinstance(new_text, str):
+        raise ToolError("edit_file new_text must be a string, got %s"
+                        % type(new_text).__name__)
     p = _resolve(ctx, path)
     if not p.is_file():
         if ctx.require_prior_read and ctx._registry_key(p) in ctx.read_registry:
@@ -5007,13 +5024,29 @@ def _intent_path_matches(pattern, rel_path):
     """True when a forbidden glob matches a project-relative path.
 
     fnmatch with a directory-prefix fallback: "secrets/", "secrets"
-    and "secrets/**" all cover files under secrets/.
+    and "secrets/**" all cover files under secrets/. A "**/" segment
+    also matches zero directories, so "**/*.pem" covers a root-level
+    key.pem and "src/**/*.py" covers src/a.py, not only nested files.
     """
     rel = rel_path.replace("\\", "/").strip("/")
     pat = pattern.replace("\\", "/").strip()
     while pat.endswith("/"):
         pat = pat[:-1]
-    if fnmatch.fnmatchcase(rel, pat):
+    # fnmatch has no zero-directory "**/": also try every variant
+    # with one or more "**" segments dropped.
+    segments = pat.split("/")
+    variants = {pat}
+    for mask in range(1, 1 << segments.count("**")):
+        kept, seen = [], 0
+        for segment in segments:
+            if segment == "**":
+                seen += 1
+                if mask & (1 << (seen - 1)):
+                    continue
+            kept.append(segment)
+        if kept:
+            variants.add("/".join(kept))
+    if any(fnmatch.fnmatchcase(rel, variant) for variant in variants):
         return True
     if not any(char in pat for char in "*?["):
         return rel == pat or rel.startswith(pat + "/")
@@ -6199,6 +6232,8 @@ def _glob_to_regex(pat):
     (issue #98). Glob patterns are matched against posix-style
     project-relative paths throughout.
     """
+    if not isinstance(pat, str) or not pat:
+        raise ToolError("glob pattern must be a non-empty string")
     pat = pat.replace("\\", "/")
     out = []
     i, n = 0, len(pat)
@@ -6331,7 +6366,10 @@ def _gitignore_rules(root):
     Supports blank lines, `#` comments, `!` negation, trailing `/`
     (directory-only), a leading `/` or any `/` inside the pattern (anchored
     to the root), and `*` / `?` / `**` globs. A pattern without a slash
-    matches that name at any depth. Only the root .gitignore is read.
+    matches that name at any depth. Backslash escapes work as in git:
+    `\\#` and `\\!` name files literally starting with `#` / `!` instead
+    of starting a comment / negation, and `\\ ` keeps a trailing space
+    that would otherwise be stripped. Only the root .gitignore is read.
     Returns [] when there is no .gitignore.
     """
     rules = []
@@ -6340,8 +6378,17 @@ def _gitignore_rules(root):
             encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return rules
+    # Escaped characters are parked in private-use placeholders while
+    # the line is classified (comment / negation / trailing-space
+    # stripping) and the glob is compiled — _glob_to_regex would turn
+    # the backslash into a path separator — then restored as literal
+    # regex characters in the compiled body.
+    escapes = {"\\#": "\ue000", "\\!": "\ue001", "\\ ": "\ue002"}
     for raw in lines:
-        line = raw.rstrip()
+        line = raw
+        for escaped, placeholder in escapes.items():
+            line = line.replace(escaped, placeholder)
+        line = line.rstrip()
         if not line or line.startswith("#"):
             continue
         negated = line.startswith("!")
@@ -6363,6 +6410,8 @@ def _gitignore_rules(root):
                 continue
         anchored = anchored or "/" in line
         body = _glob_to_regex(line)
+        for escaped, placeholder in escapes.items():
+            body = body.replace(placeholder, re.escape(escaped[1]))
         if anchored:
             # A directory-only pattern matches a directory itself or
             # something under it; a file with exactly that name is kept,
@@ -6424,7 +6473,7 @@ def tool_list_files(ctx, path=".", pattern=None, include_ignored=False):
     rules = [] if include_ignored else _gitignore_rules(containing)
     base_root_rel = base.relative_to(containing).as_posix()
     pattern_rx = (re.compile("^" + _glob_to_regex(pattern) + "$")
-                  if pattern else None)
+                  if pattern is not None else None)
     out = []
     for dirpath, dirnames, filenames in os.walk(base):
         rel_dir = Path(dirpath).relative_to(containing)
@@ -7793,7 +7842,7 @@ def tool_code_diet(ctx, path=".", pattern=None):
     rules = _gitignore_rules(containing)
     base_rel = base.relative_to(containing).as_posix()
     pattern_rx = (re.compile("^" + _glob_to_regex(pattern) + "$")
-                  if pattern else None)
+                  if pattern is not None else None)
     files = []
     for dirpath, dirnames, filenames in os.walk(base):
         rel_dir = Path(dirpath).relative_to(containing)
@@ -10382,6 +10431,22 @@ def tool_knowledge_debt(ctx, path=".", threshold=None, limit=15):
                                  limit=limit)[0]
 
 
+def _compile_search_pattern(pattern):
+    """Compile a grep/search_code pattern, refusing anything that is
+    not a non-empty string with a clean ToolError. A non-string used
+    to crash with a raw TypeError from re.compile (or, for bytes,
+    from _check_grep_pattern), and an empty pattern matches every
+    line in the tree, which is never the search that was meant."""
+    if not isinstance(pattern, str) or not pattern:
+        raise ToolError("pattern must be a non-empty string")
+    try:
+        rx = re.compile(pattern)
+    except re.error as e:
+        raise ToolError("bad regex: %s" % e)
+    _check_grep_pattern(pattern)
+    return rx
+
+
 def _check_grep_pattern(pattern):
     """Reject a grep pattern whose quantifier is applied to a group that
     itself contains a quantifier — the classic catastrophic-backtracking
@@ -10447,11 +10512,7 @@ def _check_grep_pattern(pattern):
 
 
 def tool_grep(ctx, pattern, path="."):
-    try:
-        rx = re.compile(pattern)
-    except re.error as e:
-        raise ToolError("bad regex: %s" % e)
-    _check_grep_pattern(pattern)
+    rx = _compile_search_pattern(pattern)
     base = _resolve(ctx, path)
     targets = [base] if base.is_file() else [
         Path(dp) / fn
@@ -10612,15 +10673,12 @@ def _search_code_fallback(ctx, rx, pattern_rx, base):
 
 
 def tool_search_code(ctx, pattern, glob=None, path="."):
-    try:
-        rx = re.compile(pattern)
-    except re.error as e:
-        raise ToolError("bad regex: %s" % e)
-    # Same catastrophic-backtracking guard as grep (#169): ripgrep is
-    # linear-time, but the pure-Python fallback (no rg, another
-    # workspace root, rg vanishing mid-run) uses plain re, where
-    # (a+)+$ against a long non-matching line never returns.
-    _check_grep_pattern(pattern)
+    # _compile_search_pattern applies the same catastrophic-
+    # backtracking guard as grep (#169): ripgrep is linear-time, but
+    # the pure-Python fallback (no rg, another workspace root, rg
+    # vanishing mid-run) uses plain re, where (a+)+$ against a long
+    # non-matching line never returns.
+    rx = _compile_search_pattern(pattern)
     base = _resolve(ctx, path)
     pattern_rx = None
     if glob is not None:
@@ -12679,9 +12737,15 @@ def tool_scaffold_project(ctx, template, name, directory=None):
     if template not in TEMPLATES:
         raise ToolError("unknown template %r — available: %s"
                         % (template, ", ".join(sorted(TEMPLATES))))
-    if not name or not name.strip():
+    if not isinstance(name, str) or not name.strip():
         raise ToolError("a project name is required")
+    if directory is not None and not isinstance(directory, str):
+        raise ToolError("scaffold_project directory must be a string")
     target = _resolve(ctx, directory or _slugify(name))
+    if target.exists() and not target.is_dir():
+        raise ToolError(
+            "target %s exists and is not a directory — refusing to "
+            "overwrite" % _workspace_display_path(ctx, target))
     if target.exists() and any(target.iterdir()):
         raise ToolError("target directory %s exists and is not empty — refusing to overwrite"
                         % _workspace_display_path(ctx, target))
@@ -13287,7 +13351,14 @@ def tool_site_info(ctx, url):
                     "linkedin.com", "youtube.com", "tiktok.com", "github.com")
     for href in links:
         full = urljoin(final_url, href)
-        if any(s in full for s in social_hosts):
+        # Match on the parsed hostname, never a substring of the whole
+        # URL: "notgithub.com", "github.com.evil.example" and an
+        # internal "/redirect?to=github.com/..." are not social
+        # profiles, while a real subdomain ("www.github.com") and an
+        # uppercase host ("GITHUB.COM", lowered by urlparse) are.
+        link_host = urlparse(full).hostname or ""
+        if any(link_host == s or link_host.endswith("." + s)
+               for s in social_hosts):
             if full not in social:
                 social.append(full)
         elif urlparse(full).netloc == host and full not in internal:
@@ -13542,15 +13613,29 @@ def cost_lens_estimate(feature, calls_per_day=100,
     Costs are None when the model is unpriced; token volumes are
     always reported so the estimate is still useful.
     """
-    feature = (feature or "").strip()
-    if not feature:
+    if not isinstance(feature, str) or not feature.strip():
         raise ToolError("cost_lens needs a feature description")
+    feature = feature.strip()
+    for label, value in (("provider", provider_name), ("model", model)):
+        if value is not None and not isinstance(value, str):
+            raise ToolError("cost_lens %s must be a string" % label)
     try:
         calls = float(calls_per_day)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ToolError("cost_lens calls_per_day must be a number")
-    if calls <= 0:
+    if isinstance(calls_per_day, bool) or not math.isfinite(calls) \
+            or calls <= 0:
         raise ToolError("cost_lens calls_per_day must be positive")
+    for label, value in (("input_tokens_per_call", input_tokens_per_call),
+                         ("output_tokens_per_call", output_tokens_per_call)):
+        if value is None:
+            continue
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            raise ToolError("cost_lens %s must be a number" % label)
+        if isinstance(value, bool) or not math.isfinite(number):
+            raise ToolError("cost_lens %s must be a finite number" % label)
     try:
         share = float(cached_input_share or 0.0)
     except (TypeError, ValueError):
@@ -14473,9 +14558,9 @@ def _browser_qa_target(ctx, url):
     other file tool and handed over as a file:// URL.
     """
     from urllib.parse import urlparse
-    url = (url or "").strip()
-    if not url:
+    if not isinstance(url, str) or not url.strip():
         raise ToolError("browser_qa needs a url")
+    url = url.strip()
     if re.match(r"^https?://", url):
         parsed = urlparse(url)
         host = parsed.hostname
@@ -14546,15 +14631,22 @@ def tool_browser_qa(ctx, url, action="dom", path=None, width=1280,
     view_image. One isolated-profile headless run per call, standard
     library only; needs Chrome/Chromium installed.
     """
+    if action is not None and not isinstance(action, str):
+        raise ToolError("browser_qa action must be 'dom' or 'screenshot', "
+                        "not %r" % (action,))
     action = (action or "dom").strip().lower()
     if action not in ("dom", "screenshot"):
         raise ToolError("browser_qa action must be 'dom' or 'screenshot', "
                         "not %r" % action)
+    if any(isinstance(v, bool) for v in (width, height, wait_ms)):
+        raise ToolError("browser_qa width/height/wait_ms must be integers")
     try:
         width = max(200, min(4000, int(width)))
         height = max(200, min(4000, int(height)))
         wait_ms = max(0, min(30000, int(wait_ms)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError: int(float("inf")) — a non-finite dimension
+        # crashed raw instead of taking the clean error below.
         raise ToolError("browser_qa width/height/wait_ms must be integers")
     target_url = _browser_qa_target(ctx, url)
     if target_url.startswith(("http://", "https://")):
@@ -14836,6 +14928,13 @@ def check_permission(ctx, name, args):
 # and the environment scrub limiting what an approved command can do.
 # Do not "fix" run_shell by routing it through _resolve.
 def tool_run_shell(ctx, command, run_in_background=False):
+    # Refuse a missing command before the approval prompt: a non-string
+    # crashed in the allowlist check with a raw AttributeError, and an
+    # empty/whitespace command ran a shell that exited 0 — a fake
+    # "exit code 0" success (which _ship_run_succeeded counts as proof
+    # the code was executed) for a command that never existed.
+    if not isinstance(command, str) or not command.strip():
+        raise ToolError("run_shell needs a non-empty command string")
     # Approval (including the edit-at-the-prompt flow) is shared with
     # shell_session via _approve_shell_command (issue #18).
     command, _allowed, error = _approve_shell_command(ctx, command)
@@ -27717,9 +27816,11 @@ def _parse_mcp_prompt_args(prompt, arguments_text):
 
     Tokens are shell-split (quoted text stays one argument, like
     expand_command_arguments); `name=value` tokens bind by name and
-    the rest fill the declared arguments in order. A missing required
-    argument raises ToolError instead of calling the server with a
-    half-filled prompt.
+    the rest fill the still-unbound declared arguments in order, so
+    `name=Ada formal` binds `formal` to the next argument instead of
+    dropping it against the already-bound first one. A missing
+    required argument raises ToolError instead of calling the server
+    with a half-filled prompt.
     """
     declared = prompt.get("arguments") or []
     try:
@@ -27736,12 +27837,13 @@ def _parse_mcp_prompt_args(prompt, arguments_text):
                 args[key] = value
                 continue
         positional.append(tok)
-    if len(positional) > len(declared):
+    unbound = [a for a in declared if a.get("name") not in args]
+    if len(positional) > len(unbound):
         raise ToolError("prompt %r takes %d argument(s), got %d"
                         % (prompt.get("name"), len(declared),
-                           len(positional)))
-    for arg, value in zip(declared, positional):
-        args.setdefault(arg.get("name"), value)
+                           len(args) + len(positional)))
+    for arg, value in zip(unbound, positional):
+        args[arg.get("name")] = value
     missing = [a.get("name") for a in declared
                if a.get("required") and not args.get(a.get("name"))]
     if missing:
@@ -28198,16 +28300,16 @@ def _agent_dirs(root, include_project=True):
     """Sub-agent definition directories, lowest precedence first.
 
     The issue names .hukix/agents (project) and ~/.hukix/agents
-    (user-level); .hukix/agents is the legacy spelling from before
-    the Hukix -> Hukix rename (#97) lands. Later entries win on a
+    (user-level); .nexvora/agents is the legacy spelling from before
+    the Nexvora -> Hukix rename (#97). Later entries win on a
     name clash, so a project .hukix definition beats everything else.
     With include_project=False only the user-level directories are
     returned (issue #86, untrusted folder).
     """
-    dirs = [("user-level", Path.home() / ".hukix" / "agents"),
+    dirs = [("user-level", Path.home() / ".nexvora" / "agents"),
             ("user-level", Path.home() / ".hukix" / "agents")]
     if include_project:
-        dirs.extend([("project", Path(root) / ".hukix" / "agents"),
+        dirs.extend([("project", Path(root) / ".nexvora" / "agents"),
                      ("project", Path(root) / ".hukix" / "agents")])
     return dirs
 
@@ -29720,7 +29822,7 @@ def _usage_int(value):
     """A usage count as a non-negative int; unusable values count as 0."""
     try:
         return max(0, int(value or 0))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
 
 
@@ -33247,7 +33349,7 @@ def handle_repl_command(line, session, input_fn=None):
             print("No sub-agents loaded. The built-in explore, plan and "
                   "general roles load automatically; add your own in "
                   "~/.hukix/agents/ or this project's .hukix/agents/ "
-                  "(legacy .hukix/agents/ also works).")
+                  "(legacy .nexvora/agents/ also works).")
         return True
     if line == "/memory":
         print(format_auto_memory(ctx.root))

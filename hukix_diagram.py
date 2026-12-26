@@ -28,8 +28,18 @@ _SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv",
               "dist", "build", ".next", ".idea", ".hukix"}
 
 # import x from "y" | import "y" | require("y") | import("y")
+# Whitespace is optional around the specifier: minifiers emit the
+# spaceless forms (``import"y"``, ``from"y"``), and ``require ("y")``
+# is equally valid, so requiring ``\s+`` (or no space before the
+# parenthesis) dropped every such import edge. A dynamic import or
+# require may also take a template literal (``import(`./y.js`)``);
+# only the interpolation-free form names a fixed file, so a specifier
+# containing ``${...}`` is not matched. (A static ``import``/``from``
+# specifier cannot be a template literal, so those stay quote-only.)
 _JS_IMPORT_RE = re.compile(
-    r"(?:from\s+|import\s*\(\s*|require\(\s*|import\s+)['\"]([^'\"]+)['\"]")
+    r"(?:from\s*|import\s*)['\"]([^'\"]+)['\"]"
+    r"|(?:import\s*\(\s*|require\s*\(\s*)"
+    r"(?:['\"]([^'\"]+)['\"]|`((?:[^`$]|\$(?!\{))+)`)")
 _JS_EXTS = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts")
 # TypeScript's NodeNext convention: a relative specifier is written
 # with the emitted JavaScript extension ("./util.js") while the file
@@ -67,15 +77,29 @@ def _collect_source_files(root, subdir="."):
 
 
 def _python_module_map(files):
-    """Dotted module name -> project-relative file, for .py files."""
+    """Dotted module name -> project-relative file, for .py files.
+
+    A directory without ``__init__.py`` is still importable as a
+    namespace package (PEP 420), so every ancestor directory of a
+    .py file is also mapped, to the first file under it (``files``
+    is sorted, so that choice is deterministic and the target is a
+    real tree path). Without this, ``import pkg`` / ``import
+    pkg.sub`` dropped their edge whenever the package had no
+    ``__init__.py``. Real modules are mapped first and win via
+    ``setdefault``: a root ``foo.py`` shadows a ``foo/`` namespace
+    directory, matching Python's own precedence.
+    """
     mapping = {}
-    for rel in files:
-        if not rel.endswith(".py"):
-            continue
+    py_files = [rel for rel in files if rel.endswith(".py")]
+    for rel in py_files:
         dotted = rel[:-3].replace("/", ".")
         if dotted.endswith(".__init__"):
             dotted = dotted[:-len(".__init__")]
         mapping[dotted] = rel
+    for rel in py_files:
+        parts = rel.split("/")[:-1]
+        for i in range(1, len(parts) + 1):
+            mapping.setdefault(".".join(parts[:i]), rel)
     return mapping
 
 
@@ -167,7 +191,8 @@ def _js_imports(rel, text, root):
     """Project-relative files imported by one JS/TS file."""
     targets = set()
     importer_dir = Path(rel).parent
-    for spec in _JS_IMPORT_RE.findall(text):
+    for groups in _JS_IMPORT_RE.findall(text):
+        spec = next(g for g in groups if g)
         hit = _resolve_js_specifier(spec, importer_dir, root)
         if hit is not None:
             targets.add(hit)
@@ -225,7 +250,11 @@ def build_import_graph(root, subdir="."):
         if len(raw) > MAX_SOURCE_FILE_BYTES:
             skipped_large.append(rel)
             continue
-        text = raw.decode("utf-8", errors="replace")
+        # utf-8-sig strips a leading BOM (Windows editors) that
+        # ast.parse would otherwise reject, silently dropping every
+        # import edge from an otherwise valid Python file; without
+        # a BOM it decodes exactly like utf-8.
+        text = raw.decode("utf-8-sig", errors="replace")
         if rel.endswith(".py"):
             targets = _python_imports(rel, text, mapping)
         else:

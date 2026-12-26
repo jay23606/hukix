@@ -502,6 +502,26 @@ class ToolTest(unittest.TestCase):
         self.assertIn("3 lines", out)
         self.assertNotIn("(empty file)", out)
 
+    def test_write_and_edit_refuse_non_string_text(self):
+        # Non-string content/old_text/new_text used to crash with
+        # AttributeError/TypeError deep in the write path (after a
+        # checkpoint in write_file's case) instead of a clean refusal.
+        (self.root / "text.txt").write_text("hello\n", encoding="utf-8")
+        la.run_tool(self.ctx, "read_file", {"path": "text.txt"})
+        before = len(self.ctx.checkpoints)
+        for name, args in (
+                ("write_file", {"path": "new.txt", "content": 123}),
+                ("edit_file", {"path": "text.txt", "old_text": 123,
+                               "new_text": "x"}),
+                ("edit_file", {"path": "text.txt", "old_text": "hello",
+                               "new_text": 123})):
+            out = la.run_tool(self.ctx, name, args)
+            self.assertIn("must be a string", out, (name, args))
+        self.assertFalse((self.root / "new.txt").exists())
+        self.assertEqual((self.root / "text.txt").read_text(),
+                         "hello\n")
+        self.assertEqual(len(self.ctx.checkpoints), before)
+
     def test_read_file_size_limit_and_ranged_large_file(self):
         with patch.object(la, "MAX_READ_FILE_BYTES", 16, create=True):
             (self.root / "limit.txt").write_bytes(b"x" * 16)
@@ -723,6 +743,15 @@ class ToolTest(unittest.TestCase):
         self.assertIn("line1\\nline2", result)
         self.assertIn("2 rows have a different field count", result)
         self.assertIn("4 | x | extra", result)
+
+    def test_read_file_csv_pipe_in_cell_is_escaped(self):
+        # Sample rows are joined with " | ", so a literal pipe inside a
+        # cell must be escaped or the row reads as an extra field.
+        (self.root / "pipes.csv").write_text(
+            'id,note\n1,"a | b"\n', encoding="utf-8")
+        result = la.run_tool(self.ctx, "read_file", {"path": "pipes.csv"})
+        self.assertIn(r"1 | a \| b", result)
+        self.assertNotIn("1 | a | b", result)
 
     def test_read_file_csv_empty_and_header_only(self):
         (self.root / "empty.csv").write_text("", encoding="utf-8")
@@ -1057,6 +1086,92 @@ class ToolTest(unittest.TestCase):
         self.assertIn("c4 --> c3", out)  # web -> ui (view.jsx -> view.tsx)
         self.assertIn("c4 --> c1", out)  # web -> esm (mod.mjs -> mod.mts)
         self.assertIn("c4 --> c0", out)  # web -> common (mod.cjs -> mod.cts)
+
+    def test_repo_diagram_namespace_package_imports(self):
+        # A directory without __init__.py is importable as a
+        # namespace package (PEP 420), but "import pkg" /
+        # "import pkg.sub" used to drop their edge because only
+        # real module files were in the module map. A root foo.py
+        # still shadows a foo/ namespace directory.
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "app/main.py",
+                     "content": "import pkg\nimport pkg.sub\n"
+                                "import foo\n"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "pkg/mod.py", "content": ""})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "pkg/sub/mod.py", "content": ""})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "foo.py", "content": ""})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "foo/mod.py", "content": ""})
+        out = la.run_tool(self.ctx, "repo_diagram", {})
+        self.assertIn("4 components, 2 import edges", out)
+        # Sorted component keys: app/=c0, foo.py=c1, foo/=c2, pkg/=c3.
+        self.assertIn("c0 --> c3", out)      # app -> pkg (namespace)
+        self.assertIn("c0 --> c1", out)      # app -> foo.py (shadow)
+        self.assertNotIn("c0 --> c2", out)   # not app -> foo/
+
+    def test_repo_diagram_python_file_with_utf8_bom(self):
+        # A Python file saved by a Windows editor starts with a
+        # UTF-8 BOM (and CRLF endings). Python itself accepts it,
+        # but decoding as plain utf-8 left U+FEFF in the text and
+        # ast.parse rejected the file, silently dropping all its
+        # import edges.
+        (self.root / "app").mkdir()
+        (self.root / "app" / "main.py").write_bytes(
+            b"\xef\xbb\xbfimport helper\r\nfrom lib import util\r\n")
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "helper.py", "content": ""})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "lib/util.py", "content": ""})
+        out = la.run_tool(self.ctx, "repo_diagram", {})
+        self.assertIn("3 components, 2 import edges", out)
+        # Sorted component keys: app/=c0, helper.py=c1, lib/=c2.
+        self.assertIn("c0 --> c1", out)      # app -> helper.py
+        self.assertIn("c0 --> c2", out)      # app -> lib
+
+    def test_repo_diagram_minified_js_import_forms(self):
+        # Minifiers emit spaceless specifiers (``import"y"``,
+        # ``from"y"``) and ``require ("y")`` is valid too, but the
+        # import scan required whitespace after import/from and no
+        # space before require's parenthesis, dropping all three
+        # edges from an otherwise ordinary JS file.
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "web/index.js",
+                     "content": "import'../a/mod.js';"
+                                "import x from'../b/mod.js';"
+                                "const y = require ('../c/mod.js');\n"})
+        for d in "abc":
+            la.run_tool(self.ctx, "write_file",
+                        {"path": "%s/mod.js" % d,
+                         "content": "export const v = 1;\n"})
+        out = la.run_tool(self.ctx, "repo_diagram", {})
+        self.assertIn("4 components, 3 import edges", out)
+        # Sorted component keys: a/=c0, b/=c1, c/=c2, web/=c3.
+        self.assertIn("c3 --> c0", out)      # web -> a (import"y")
+        self.assertIn("c3 --> c1", out)      # web -> b (from"y")
+        self.assertIn("c3 --> c2", out)      # web -> c (require ("y"))
+
+    def test_repo_diagram_template_literal_dynamic_imports(self):
+        # A dynamic import / require may take a template literal
+        # (``import(`../a/mod.js`)``); the scan only accepted quoted
+        # specifiers, dropping those edges. An interpolated template
+        # names no fixed file and must stay unmatched.
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "web/index.js",
+                     "content": "const a = import(`../a/mod.js`);\n"
+                                "const b = require(`../b/mod.js`);\n"
+                                "const c = import(`../${name}/mod.js`);\n"})
+        for d in "ab":
+            la.run_tool(self.ctx, "write_file",
+                        {"path": "%s/mod.js" % d,
+                         "content": "export const v = 1;\n"})
+        out = la.run_tool(self.ctx, "repo_diagram", {})
+        self.assertIn("3 components, 2 import edges", out)
+        # Sorted component keys: a/=c0, b/=c1, web/=c2.
+        self.assertIn("c2 --> c0", out)      # web -> a (import(`y`))
+        self.assertIn("c2 --> c1", out)      # web -> b (require(`y`))
 
     def test_repo_digest_remote_public_url_is_https_github_only(self):
         # A model-supplied file:// (or http, ssh, ext::, lookalike
@@ -2004,6 +2119,21 @@ class TestSearchCode(unittest.TestCase):
     def test_search_code_bad_regex(self):
         out = la.run_tool(self.ctx, "search_code", {"pattern": "["})
         self.assertIn("bad regex", out)
+
+    def test_search_patterns_must_be_non_empty_strings(self):
+        # A non-string pattern used to crash grep/search_code with a
+        # raw TypeError (bytes got past re.compile and crashed in the
+        # backtracking guard); an empty pattern matches every line.
+        self._write("a.py", "needle\n")
+        for bad in (123, None, b"needle", ["needle"], ""):
+            for tool in ("grep", "search_code"):
+                out = la.run_tool(self.ctx, tool, {"pattern": bad})
+                self.assertIn("pattern must be a non-empty string", out,
+                              (tool, bad))
+        out = la.run_tool(self.ctx, "grep", {"pattern": "needle"})
+        self.assertIn("a.py:1: needle", out)
+        out = la.run_tool(self.ctx, "search_code", {"pattern": "needle"})
+        self.assertIn("a.py:1: needle", out)
 
     def test_search_code_no_matches(self):
         self._write("a.py", "nothing here\n")
@@ -5115,6 +5245,23 @@ class TestV03Features(unittest.TestCase):
         out = la.run_tool(self.ctx, "scaffold_project", {"template": "flask", "name": "App One"})
         self.assertIn("refusing to overwrite", out)
 
+    def test_scaffold_refuses_target_that_is_a_file(self):
+        # A target path that already exists as a plain file used to
+        # crash with NotADirectoryError from iterdir() instead of the
+        # clean refusal a non-empty directory gets; a non-string name
+        # crashed the same way on .strip().
+        (Path(self.tmp) / "taken").write_text("not a directory\n")
+        out = la.run_tool(self.ctx, "scaffold_project",
+                          {"template": "html", "name": "My App",
+                           "directory": "taken"})
+        self.assertIn("not a directory", out)
+        self.assertIn("refusing to overwrite", out)
+        self.assertEqual((Path(self.tmp) / "taken").read_text(),
+                         "not a directory\n")
+        out = la.run_tool(self.ctx, "scaffold_project",
+                          {"template": "html", "name": 123})
+        self.assertIn("a project name is required", out)
+
     def test_scaffold_rolls_back_on_mid_write_failure(self):
         # Issue #634: a write failing midway must not leave a partial
         # tree behind — the non-empty target would refuse every retry.
@@ -6224,6 +6371,26 @@ class TestListFiles(unittest.TestCase):
         self.assertEqual(self._list(pattern="*.py"), ["other.py"])
         self.assertEqual(self._list(pattern="src/*.txt"), ["src/b.txt"])
 
+    def test_glob_pattern_must_be_non_empty_string(self):
+        # A non-string glob used to crash with a raw AttributeError
+        # from _glob_to_regex (list_files, search_code glob,
+        # repo_digest and code_diet patterns all funnel through it),
+        # while a falsy one ("", [], 0) was silently treated as "no
+        # filter" by list_files/code_diet but matched nothing in
+        # search_code. All of them now refuse it the same way.
+        for bad in (123, b"*.py", ["*.py"], "", 0):
+            out = la.run_tool(self.ctx, "list_files", {"pattern": bad})
+            self.assertIn("glob pattern must be a non-empty string", out, bad)
+            out = la.run_tool(self.ctx, "search_code",
+                              {"pattern": "x", "glob": bad})
+            self.assertIn("glob pattern must be a non-empty string", out, bad)
+            out = la.run_tool(self.ctx, "code_diet", {"pattern": bad})
+            self.assertIn("glob pattern must be a non-empty string", out, bad)
+            out = la.run_tool(self.ctx, "repo_digest", {"pattern": bad})
+            self.assertIn("glob pattern must be a non-empty string", out, bad)
+        self.assertEqual(self._list(pattern="**/*.py"),
+                         ["other.py", "src/a.py", "src/deep/c.py"])
+
     def test_pattern_relative_to_listed_directory(self):
         self.assertEqual(self._list(path="src", pattern="*.py"), ["src/a.py"])
         self.assertEqual(self._list(path="src"), ["src/a.py", "src/b.txt", "src/deep/c.py"])
@@ -6281,6 +6448,25 @@ class TestListFiles(unittest.TestCase):
                 p.write_text("x", encoding="utf-8")
             out = la.run_tool(ctx, "list_files", {}).splitlines()
             self.assertEqual(out, [".gitignore", "important.log", "keep.py"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_gitignore_backslash_escapes(self):
+        # Git escapes: "\#..." and "\!..." name files literally
+        # starting with # / ! (not a comment / negation), and "\ "
+        # keeps a trailing space. The backslash used to be compiled
+        # into a path separator, so none of these patterns matched.
+        tmp = tempfile.mkdtemp()
+        try:
+            ctx = la.Context(tmp, auto_yes=True, print_fn=lambda *a: None)
+            (Path(tmp) / ".gitignore").write_text(
+                "\\#hash.txt\n\\!bang.txt\ntrail\\ \n*.log\n",
+                encoding="utf-8")
+            for name in ["#hash.txt", "!bang.txt", "trail ", "a.log",
+                         "keep.py"]:
+                (Path(tmp) / name).write_text("x", encoding="utf-8")
+            out = la.run_tool(ctx, "list_files", {}).splitlines()
+            self.assertEqual(out, [".gitignore", "keep.py"])
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
@@ -12228,6 +12414,23 @@ class TestMcp(unittest.TestCase):
             la._parse_mcp_prompt_args(prompt, "Ada formal extra")
         self.assertIn("takes 2 argument(s), got 3", str(cm.exception))
 
+    def test_prompt_positional_args_fill_unbound_arguments(self):
+        # A positional token after a named first argument fills the
+        # next unbound argument; it used to be matched against the
+        # already-bound first argument and silently dropped, and an
+        # excess positional after named arguments was dropped too
+        # instead of raising.
+        prompt = {"name": "greet", "arguments": [
+            {"name": "name", "required": True},
+            {"name": "tone", "required": False}]}
+        self.assertEqual(
+            la._parse_mcp_prompt_args(prompt, "name=Ada formal"),
+            {"name": "Ada", "tone": "formal"})
+        with self.assertRaises(la.ToolError) as cm:
+            la._parse_mcp_prompt_args(
+                prompt, "name=Ada tone=formal extra")
+        self.assertIn("takes 2 argument(s), got 3", str(cm.exception))
+
     def test_resource_notification_refreshes_listing(self):
         self.servers = la.connect_mcp_servers(self._config(),
                                               print_fn=self.out.append)
@@ -13806,6 +14009,24 @@ class TestBrowserQa(unittest.TestCase):
             with self.assertRaises(la.ToolError):
                 la.tool_browser_qa(self.ctx, "index.html", action="click")
 
+    def test_non_string_url_action_and_non_finite_dimensions(self):
+        # A non-string url/action crashed with a raw AttributeError on
+        # .strip(), and width=float("inf") crashed with OverflowError
+        # (int(nan) is ValueError and was already caught). All are
+        # clean ToolErrors now, raised before any browser is looked for.
+        for bad_url in (123, None, ["index.html"], "   "):
+            with self.assertRaises(la.ToolError, msg=repr(bad_url)):
+                la._browser_qa_target(self.ctx, bad_url)
+            with self.assertRaises(la.ToolError, msg=repr(bad_url)):
+                la.tool_browser_qa(self.ctx, bad_url)
+        with self.assertRaises(la.ToolError):
+            la.tool_browser_qa(self.ctx, "index.html", action=123)
+        for kwargs in ({"width": float("inf")}, {"width": float("-inf")},
+                       {"height": float("nan")},
+                       {"wait_ms": float("inf")}, {"width": True}):
+            with self.assertRaises(la.ToolError, msg=repr(kwargs)):
+                la.tool_browser_qa(self.ctx, "index.html", **kwargs)
+
     def test_no_browser_is_a_clear_error_and_tool_is_registered(self):
         with patch.object(la, "_find_browser", return_value=None):
             with self.assertRaises(la.ToolError) as cm:
@@ -13952,6 +14173,35 @@ class TestSiteInfo(unittest.TestCase):
         self.assertIn("https://github.com/example", social)
         self.assertIn("https://twitter.com/example", social)
         self.assertNotIn("example.com/about", social)
+
+    def test_social_links_match_hostname_not_substring(self):
+        # Social classification used a substring search over the whole
+        # URL, so lookalike hosts (notgithub.com,
+        # github.com.evil.example) and an internal redirect mentioning
+        # github.com were reported as social profiles — and the
+        # internal page vanished from Internal pages — while a real
+        # uppercase host (GITHUB.COM) was missed entirely.
+        homepage = (
+            '<html><head><title>Example</title></head><body>'
+            '<a href="https://www.github.com/example">subdomain</a>'
+            '<a href="https://GITHUB.COM/upper">uppercase host</a>'
+            '<a href="https://notgithub.com/example">lookalike</a>'
+            '<a href="https://github.com.evil.example/example">suffix</a>'
+            '<a href="/redirect?to=github.com/example">internal</a>'
+            "</body></html>")
+        out = self._oversized_profile(homepage, self.SITEMAP)
+        internal = out[out.index("Internal pages"):
+                       out.index("Pages (from sitemap)")]
+        self.assertIn(
+            "https://example.com/redirect?to=github.com/example",
+            internal)
+        social = out[out.index("Social profiles"):
+                     out.index("Homepage text")]
+        self.assertIn("https://www.github.com/example", social)
+        self.assertIn("https://GITHUB.COM/upper", social)
+        self.assertNotIn("notgithub.com", social)
+        self.assertNotIn("github.com.evil.example", social)
+        self.assertNotIn("redirect?to=github.com", social)
 
     def test_sitemap_page_count(self):
         out = self._profile()
@@ -14991,7 +15241,7 @@ class TestSubAgentDefinitions(unittest.TestCase):
                 "invalid_tools": []}
 
     def test_load_project_and_user_dirs_with_precedence(self):
-        self._write(self.home, ".hukix/agents/reviewer.md",
+        self._write(self.home, ".nexvora/agents/reviewer.md",
                     "---\nname: reviewer\ndescription: Legacy reviewer\n"
                     "tools: read_file\n---\nLegacy body.")
         self._write(self.home, ".hukix/agents/personal.md",
@@ -15008,6 +15258,23 @@ class TestSubAgentDefinitions(unittest.TestCase):
                          "Project reviewer")
         self.assertEqual(agents["reviewer"]["source"], "project")
         self.assertEqual(agents["personal"]["source"], "user-level")
+
+    def test_legacy_nexvora_agent_dirs_still_load(self):
+        # The rename (#97) left .nexvora/agents as the legacy spelling:
+        # it must load at both scopes, below the .hukix dirs.
+        self.assertEqual(
+            [str(d) for _src, d in la._agent_dirs(self.root)],
+            [str(self.home / ".nexvora" / "agents"),
+             str(self.home / ".hukix" / "agents"),
+             str(self.root / ".nexvora" / "agents"),
+             str(self.root / ".hukix" / "agents")])
+        self._write(self.home, ".nexvora/agents/olduser.md",
+                    "---\ndescription: Legacy user agent\n---\nOld body.")
+        self._write(self.root, ".nexvora/agents/oldproject.md",
+                    "---\ndescription: Legacy project agent\n---\nOld.")
+        agents = la.load_agents(self.root)
+        self.assertEqual(agents["olduser"]["source"], "user-level")
+        self.assertEqual(agents["oldproject"]["source"], "project")
 
     def test_frontmatter_defaults_and_tool_parsing(self):
         self._write(self.root, ".hukix/agents/audit.md",
@@ -16918,6 +17185,20 @@ class TestMultiRepoWorkspace(unittest.TestCase):
             with self.subTest(bad=bad):
                 with self.assertRaises(la.ToolError):
                     la.resolve_workspace_roots(self.api, bad)
+
+    def test_resolve_refuses_non_string_and_empty_paths(self):
+        ctx = la.Context(self.api, auto_yes=True, print_fn=lambda s: None)
+        for bad in (123, None, "", ["app.py"], {"path": "app.py"}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(la.ToolError):
+                    la._resolve(ctx, bad)
+        # Through a tool, the refusal is a clean error, not a crash,
+        # and an empty path no longer silently means the project root.
+        out = la.run_tool(ctx, "read_file", {"path": 123})
+        self.assertIn("path must be a non-empty string", out)
+        out = la.run_tool(ctx, "delete_file", {"path": ""})
+        self.assertIn("path must be a non-empty string", out)
+        self.assertTrue(self.api.is_dir())
 
     def test_no_extra_roots_by_default_keeps_confinement(self):
         ctx = la.Context(self.api, auto_yes=True, print_fn=lambda s: None)
@@ -22563,6 +22844,21 @@ class TestShellHardening(unittest.TestCase):
         self.assertTrue(ctx.no_network)
         self.assertEqual(ctx.shell_env_allowlist, ["CFG_KEY", "CLI_KEY"])
 
+    def test_run_shell_refuses_non_string_or_empty_command(self):
+        # A non-string command crashed with a raw AttributeError in the
+        # allowlist check; an empty one ran a shell that exited 0, a
+        # fake success. Both are refused before any approval prompt.
+        def no_prompt(prompt):
+            raise AssertionError("approval prompt must not be reached")
+        ctx = la.Context(self.root, auto_yes=False, input_fn=no_prompt,
+                         print_fn=lambda s: None)
+        for bad in (123, None, ["ls"], b"ls", "", "   ", "\n\t"):
+            with self.assertRaises(la.ToolError, msg=repr(bad)):
+                la.tool_run_shell(ctx, bad)
+            with self.assertRaises(la.ToolError, msg=repr(bad)):
+                la.tool_run_shell(ctx, bad, run_in_background=True)
+        self.assertEqual(ctx.background_tasks, {})
+
     def test_cli_rejects_bad_env_name(self):
         rc, _out, err, _ctx = self._run_main_capturing_ctx(
             ["--allow-shell-env", "BAD-NAME", "do it"])
@@ -24626,6 +24922,20 @@ class TestIntentDrift(unittest.TestCase):
         self.assertTrue(any("intent drift" in line
                             for line in self.printed), self.printed)
 
+    def test_forbidden_globstar_matches_zero_directories(self):
+        # "**/" must cover zero directories too: a root-level key.pem
+        # is exactly what "- **/*.pem" is written to forbid.
+        self._write_intent("- forbid: **/*.pem\n")
+        out = la.run_tool(self.ctx, "write_file",
+                          {"path": "key.pem", "content": "x"})
+        self.assertIn("[intent drift alarm]", out)
+        self.assertTrue(la._intent_path_matches("src/**/*.py", "src/a.py"))
+        self.assertTrue(
+            la._intent_path_matches("src/**/*.py", "src/pkg/a.py"))
+        self.assertFalse(la._intent_path_matches("**/*.pem", "key.txt"))
+        self.assertFalse(
+            la._intent_path_matches("src/**/*.py", "other/a.py"))
+
     def test_required_contains_removed_by_edit_warns(self):
         self._write_intent()
         la.run_tool(self.ctx, "read_file", {"path": "src/auth.py"})
@@ -26326,7 +26636,17 @@ class TestCostLens(unittest.TestCase):
         for kwargs in ({"feature": ""},
                        {"feature": "x", "calls_per_day": 0},
                        {"feature": "x", "calls_per_day": "many"},
-                       {"feature": "x", "cached_input_share": 1.5}):
+                       {"feature": "x", "cached_input_share": 1.5},
+                       {"feature": 123},
+                       {"feature": "x", "calls_per_day": float("inf")},
+                       {"feature": "x", "calls_per_day": float("nan")},
+                       {"feature": "x", "calls_per_day": True},
+                       {"feature": "x",
+                        "input_tokens_per_call": float("inf")},
+                       {"feature": "x",
+                        "output_tokens_per_call": float("nan")},
+                       {"feature": "x", "provider_name": 123},
+                       {"feature": "x", "model": 123}):
             with self.assertRaises(la.ToolError, msg=str(kwargs)):
                 la.cost_lens_estimate(**kwargs)
         tmp = tempfile.mkdtemp(prefix="hukix-costlens-")

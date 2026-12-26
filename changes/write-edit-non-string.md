@@ -1,0 +1,1 @@
+- write_file/edit_file: refuse non-string content/old_text/new_text with a clean error before any checkpoint, instead of crashing with AttributeError/TypeError; adds 1 selftest.

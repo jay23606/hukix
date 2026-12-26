@@ -1,0 +1,1 @@
+- `repo_diagram` now keeps the import edges of minified JS/TS: the import scan accepts the spaceless specifier forms minifiers emit (`import"y"`, `from"y"`) and `require ("y")`, instead of requiring whitespace after `import`/`from` and none before `require`'s parenthesis. Adds 1 selftest.
