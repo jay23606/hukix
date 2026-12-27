@@ -101,12 +101,38 @@ function quoteCommand(command, platform = process.platform, shellType) {
   const value = String(command == null ? "" : command).trim() || "hukix";
   if (isSafeCommand(value)) {
     if (!/\s/.test(value)) return value;
-    const firstToken = value.split(/\s+/)[0];
+    const tokens = value.split(/\s+/);
+    const firstToken = tokens[0];
     const looksLikePath =
       firstToken.includes("/") ||
       firstToken.includes("\\") ||
-      /\.(exe|bat|cmd|ps1)$/i.test(value);
+      /\.(exe|bat|cmd|ps1)$/i.test(value) ||
+      tokens.some((token) => /[\\/].*\.(exe|bat|cmd|ps1)$/i.test(token));
     if (!looksLikePath) return value;
+    // A spaced path followed by arguments ("C:\\Program Files\\Hukix\\
+    // hukix.exe --plan", "/opt/my tools/hukix --plan"): quote only the
+    // path, or the shell looks for a program named after the whole
+    // line. The path ends at the first executable-extension token, or
+    // just before the first flag token; the remaining tokens are
+    // already validated by isSafeCommand and pass through raw. With
+    // neither marker the trailing words are ambiguous with a spaced
+    // file name, so the whole value is quoted below as before.
+    let split = tokens.findIndex(
+      (token, i) => i > 0 && i < tokens.length - 1 &&
+        /\.(exe|bat|cmd|ps1)$/i.test(token)
+    );
+    if (split < 0) {
+      const flag = tokens.findIndex(
+        (token, i) => i > 0 && /^--?[A-Za-z]/.test(token)
+      );
+      if (flag > 0) split = flag - 1;
+    }
+    if (split >= 0) {
+      const path = tokens.slice(0, split + 1).join(" ");
+      const rest = tokens.slice(split + 1).join(" ");
+      const quoted = shellQuote(path, platform, shell);
+      return (shell === "powershell" ? "& " : "") + quoted + " " + rest;
+    }
   }
   const quoted = shellQuote(value, platform, shell);
   // PowerShell only runs a quoted path through the call operator.
