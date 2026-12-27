@@ -424,8 +424,9 @@ prompts are unchanged.
 ## VS Code extension
 
 `vscode-extension/` runs the agent in VS Code's integrated terminal. It adds
-three commands: **Hukix: Open Agent in Terminal**, **Hukix: Review Current
-Diff** and **Hukix: Build From a Prompt…**. Install it from source or package
+four commands: **Hukix: Open Agent in Terminal**, **Hukix: Review Current
+Diff**, **Hukix: Build From a Prompt…** and **Hukix: Ask About
+Selection…** (also on the editor context menu when text is selected). Install it from source or package
 a `.vsix`; settings and the command list are in
 [vscode-extension/README.md](vscode-extension/README.md).
 
