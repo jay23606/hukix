@@ -1,0 +1,1 @@
+- Docs: README VS Code section now lists all four extension commands, including Ask About Selection, matching `vscode-extension/package.json` and its README.
