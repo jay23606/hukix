@@ -201,6 +201,33 @@ test("quoteCommand leaves a command line whose path is an argument unquoted", ()
   );
 });
 
+test("quoteCommand quotes only the path when a spaced path has arguments", () => {
+  // The flag is an argument, not part of the program name: quoting the
+  // whole line made the shell look for "hukix.exe --plan".
+  assert.equal(
+    quoteCommand("C:\\Program Files\\Hukix\\hukix.exe --plan", "win32", "powershell"),
+    "& 'C:\\Program Files\\Hukix\\hukix.exe' --plan"
+  );
+  assert.equal(
+    quoteCommand("C:\\Program Files\\Hukix\\hukix.exe --plan", "win32", "cmd"),
+    '"C:\\Program Files\\Hukix\\hukix.exe" --plan'
+  );
+  assert.equal(
+    quoteCommand("/opt/my tools/hukix --plan", "linux", "posix"),
+    "'/opt/my tools/hukix' --plan"
+  );
+  assert.equal(
+    quoteCommand("Program Files\\Hukix\\hukix.exe --offline", "win32", "cmd"),
+    '"Program Files\\Hukix\\hukix.exe" --offline'
+  );
+  // No flag/executable marker: trailing words stay part of the quoted
+  // path, since they are ambiguous with a spaced file name.
+  assert.equal(
+    quoteCommand("/opt/my tools/hukix extra", "linux", "posix"),
+    "'/opt/my tools/hukix extra'"
+  );
+});
+
 test("buildLaunchCommand quotes command, config values and prompt for cmd.exe", () => {
   const line = buildLaunchCommand(
     "C:\\Program Files\\Hukix\\hukix.exe",

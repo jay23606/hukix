@@ -1173,6 +1173,27 @@ class ToolTest(unittest.TestCase):
         self.assertIn("c2 --> c0", out)      # web -> a (import(`y`))
         self.assertIn("c2 --> c1", out)      # web -> b (require(`y`))
 
+    def test_repo_diagram_bundler_query_suffix_specifiers(self):
+        # Vite/webpack loader suffixes ("./util.js?raw",
+        # "./worker?worker") name the underlying file; resolving the
+        # literal specifier dropped those import edges.
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "web/index.js",
+                     "content": "import a from \"../a/mod.js?raw\";\n"
+                                "import b from \"../b/worker?worker\";\n"
+                                "import c from \"../c/mod.js#frag\";\n"})
+        for d, fn in (("a", "mod.js"), ("b", "worker.ts"),
+                      ("c", "mod.js")):
+            la.run_tool(self.ctx, "write_file",
+                        {"path": "%s/%s" % (d, fn),
+                         "content": "export const v = 1;\n"})
+        out = la.run_tool(self.ctx, "repo_diagram", {})
+        self.assertIn("4 components, 3 import edges", out)
+        # Sorted component keys: a/=c0, b/=c1, c/=c2, web/=c3.
+        self.assertIn("c3 --> c0", out)      # web -> a (?raw)
+        self.assertIn("c3 --> c1", out)      # web -> b (?worker)
+        self.assertIn("c3 --> c2", out)      # web -> c (#frag)
+
     def test_repo_digest_remote_public_url_is_https_github_only(self):
         # A model-supplied file:// (or http, ssh, ext::, lookalike
         # host) URL must never digest a repo outside the project

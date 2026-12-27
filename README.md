@@ -424,8 +424,9 @@ prompts are unchanged.
 ## VS Code extension
 
 `vscode-extension/` runs the agent in VS Code's integrated terminal. It adds
-three commands: **Hukix: Open Agent in Terminal**, **Hukix: Review Current
-Diff** and **Hukix: Build From a Prompt…**. Install it from source or package
+four commands: **Hukix: Open Agent in Terminal**, **Hukix: Review Current
+Diff**, **Hukix: Build From a Prompt…** and **Hukix: Ask About
+Selection…** (also on the editor context menu when text is selected). Install it from source or package
 a `.vsix`; settings and the command list are in
 [vscode-extension/README.md](vscode-extension/README.md).
 
@@ -730,13 +731,16 @@ to `main` and on every pull request, on every supported Python —
 platform-sensitive paths — shell sessions, process groups/signals,
 path handling, `serve_site` port binding, and the PowerShell
 `run_shell` invocation on Windows — get real coverage. The suite
-needs no network, API key, or third-party packages, so the workflow installs nothing and caches
-nothing; a run takes about a minute. To make failures block merge, a
+needs no network, API key, or third-party packages, so the selftest
+jobs install nothing and cache nothing; a run takes about a minute.
+The same workflow also runs two more jobs: `vscode-extension`
+(Node 22, the extension helpers' `npm test`) and `lint` (Python 3.12,
+`ruff check` and `mypy`, installed for that job only). To make failures block merge, a
 maintainer enables the checks as required status checks: repo
 Settings → Branches → branch protection for `main` → Require status
 checks → `selftest (3.10)`, `selftest (3.11)`, `selftest (3.12)`,
-`selftest (3.13)`, `selftest (3.14)`, `selftest-macos` and
-`selftest-windows`. The supported Python range is 3.10–3.14
+`selftest (3.13)`, `selftest (3.14)`, `selftest-macos`,
+`selftest-windows`, `vscode-extension` and `lint`. The supported Python range is 3.10–3.14
 (`requires-python = ">=3.10,<3.15"` in `pyproject.toml`): the ceiling
 moves only once a new Python release joins the Linux matrix, so an
 untested interpreter is never silently promised.

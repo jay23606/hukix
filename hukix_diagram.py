@@ -160,6 +160,12 @@ def _python_imports(rel, text, mapping):
 
 def _resolve_js_specifier(spec, importer_dir, root):
     """Resolve a relative JS/TS specifier to a project-relative file."""
+    # Bundler suffixes name the same file with a loader attached
+    # ("./util.js?raw", "./worker?worker", "./logo.svg?url"): strip
+    # the query/fragment before resolving, matching how Vite/webpack
+    # read it, or the import edge is dropped. A bare "?raw"/"#imports"
+    # specifier names no file and resolves to nothing below.
+    spec = re.split(r"[?#]", spec, maxsplit=1)[0]
     if not spec.startswith("."):
         return None  # bare specifier: an external package, not in the tree
     target = (importer_dir / spec).as_posix()
