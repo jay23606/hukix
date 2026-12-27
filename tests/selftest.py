@@ -19885,6 +19885,26 @@ class TestMaxBudgetUsd(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertIn("max-budget-usd", err)
 
+    def test_budget_cap_flags_reject_non_finite_values(self):
+        # argparse type=float accepts nan/inf, and nan <= 0 is False,
+        # so a NaN (or infinite) cap used to pass validation and then
+        # never trigger -- the spending cap silently disabled. The
+        # config-file route already refuses these constants as
+        # invalid JSON; the flags must refuse them too.
+        for flag in ("--max-budget-usd", "--task-budget-usd"):
+            for bad in ("nan", "inf", "-inf"):
+                with self.subTest(flag=flag, bad=bad):
+                    rc, _out, err = self._run_main(
+                        _CompletingProvider(),
+                        ["%s=%s" % (flag, bad), "do it"])
+                    self.assertEqual(rc, 2)
+                    self.assertIn(flag[2:], err)
+        for key in ("max_budget_usd", "task_budget_usd"):
+            for bad in (float("nan"), float("inf"), float("-inf")):
+                _warnings, errors = la.validate_config_data(
+                    {key: bad}, "x")
+                self.assertTrue(errors, (key, bad))
+
     def test_max_budget_usd_config_validation(self):
         self.assertIn("max_budget_usd", la.CONFIG_KEYS)
         warnings, errors = la.validate_config_data({"max_budget_usd": 2.5},

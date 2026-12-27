@@ -30263,7 +30263,7 @@ def validate_config_data(data, path=".hukix.json"):
     if "max_budget_usd" in data:
         value = data["max_budget_usd"]
         if (isinstance(value, bool) or not isinstance(value, (int, float))
-                or value <= 0):
+                or not math.isfinite(value) or value <= 0):
             error("max_budget_usd", "a positive number", value)
     if "session_token_budget" in data:
         value = data["session_token_budget"]
@@ -30276,7 +30276,7 @@ def validate_config_data(data, path=".hukix.json"):
     if "task_budget_usd" in data:
         value = data["task_budget_usd"]
         if (isinstance(value, bool) or not isinstance(value, (int, float))
-                or value <= 0):
+                or not math.isfinite(value) or value <= 0):
             error("task_budget_usd", "a positive number", value)
     if "token_budget_warn_threshold" in data:
         value = data["token_budget_warn_threshold"]
@@ -36176,7 +36176,8 @@ def main(argv=None):
             max_budget_usd = float(max_budget_usd)
         except (TypeError, ValueError):
             max_budget_usd = None
-        if max_budget_usd is None or max_budget_usd <= 0:
+        if (max_budget_usd is None or not math.isfinite(max_budget_usd)
+                or max_budget_usd <= 0):
             print("error: --max-budget-usd / max_budget_usd must be a "
                   "positive number", file=sys.stderr)
             return 2
@@ -36218,7 +36219,8 @@ def main(argv=None):
             task_budget_usd = float(task_budget_usd)
         except (TypeError, ValueError):
             task_budget_usd = None
-        if task_budget_usd is None or task_budget_usd <= 0:
+        if (task_budget_usd is None or not math.isfinite(task_budget_usd)
+                or task_budget_usd <= 0):
             print("error: --task-budget-usd / task_budget_usd must be "
                   "a positive number", file=sys.stderr)
             return 2
