@@ -1,0 +1,1 @@
+- VS Code extension: `quoteCommand` now quotes only the executable path when a spaced path carries flag arguments (`C:\Program Files\Hukix\hukix.exe --plan`), instead of quoting the whole line into a nonexistent program name; helpers tests cover PowerShell, cmd and POSIX forms.
