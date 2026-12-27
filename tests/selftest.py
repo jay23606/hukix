@@ -522,6 +522,26 @@ class ToolTest(unittest.TestCase):
                          "hello\n")
         self.assertEqual(len(self.ctx.checkpoints), before)
 
+    def test_scan_tools_refuse_non_finite_limit(self):
+        # int(inf) raises OverflowError, not TypeError/ValueError, so
+        # a non-finite limit used to escape these tools' integer
+        # guards as a raw OverflowError instead of the clean refusal
+        # every other bad limit gets. NaN already took the clean path
+        # (ValueError) and must keep doing so.
+        (self.root / "a.py").write_text("x = 1\n", encoding="utf-8")
+        for bad in (float("inf"), float("-inf"), float("nan")):
+            for name, args in (
+                    ("bug_prophecy", {"limit": bad}),
+                    ("dream", {"limit": bad}),
+                    ("regret_index", {"limit": bad}),
+                    ("code_health", {"max_findings": bad}),
+                    ("code_doctor", {"max_findings": bad}),
+                    ("knowledge_debt", {"limit": bad}),
+                    ("knowledge_debt", {"threshold": bad})):
+                out = la.run_tool(self.ctx, name, args)
+                self.assertIn("must be an integer", out, (name, args))
+                self.assertNotIn("OverflowError", out, (name, args))
+
     def test_read_file_size_limit_and_ranged_large_file(self):
         with patch.object(la, "MAX_READ_FILE_BYTES", 16, create=True):
             (self.root / "limit.txt").write_bytes(b"x" * 16)
