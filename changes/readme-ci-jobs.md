@@ -1,0 +1,1 @@
+- Docs: README Continuous integration section now mentions the `vscode-extension` and `lint` jobs in `selftest.yml` (Node helper tests, ruff and mypy) and lists them among the required status checks; the workflow no longer installs nothing.
