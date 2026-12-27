@@ -1,0 +1,1 @@
+- `--max-budget-usd` / `--task-budget-usd` now refuse non-finite values (`nan`, `inf`, `-inf`) as a usage error instead of accepting a cap that could never trigger; `validate_config_data` refuses them for `max_budget_usd` / `task_budget_usd` too. Adds 1 selftest.
