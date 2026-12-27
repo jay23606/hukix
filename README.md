@@ -738,8 +738,8 @@ The same workflow also runs two more jobs: `vscode-extension`
 maintainer enables the checks as required status checks: repo
 Settings → Branches → branch protection for `main` → Require status
 checks → `selftest (3.10)`, `selftest (3.11)`, `selftest (3.12)`,
-`selftest (3.13)`, `selftest (3.14)`, `selftest-macos` and
-`selftest-windows`. The supported Python range is 3.10–3.14
+`selftest (3.13)`, `selftest (3.14)`, `selftest-macos`,
+`selftest-windows`, `vscode-extension` and `lint`. The supported Python range is 3.10–3.14
 (`requires-python = ">=3.10,<3.15"` in `pyproject.toml`): the ceiling
 moves only once a new Python release joins the Linux matrix, so an
 untested interpreter is never silently promised.
