@@ -1,0 +1,1 @@
+- `repo_diagram` now resolves JS/TS specifiers carrying bundler loader suffixes (`./util.js?raw`, `./worker?worker`, `./mod.js#frag`) to the underlying file instead of dropping the import edge; selftest coverage added.
