@@ -36,9 +36,12 @@ _SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv",
 # only the interpolation-free form names a fixed file, so a specifier
 # containing ``${...}`` is not matched. (A static ``import``/``from``
 # specifier cannot be a template literal, so those stay quote-only.)
+# ``require.resolve("y")`` names the same fixed file without loading
+# it, so it is an import edge too; requiring the parenthesis right
+# after ``require`` dropped every such edge.
 _JS_IMPORT_RE = re.compile(
     r"(?:from\s*|import\s*)['\"]([^'\"]+)['\"]"
-    r"|(?:import\s*\(\s*|require\s*\(\s*)"
+    r"|(?:import\s*\(\s*|require\s*(?:\.\s*resolve)?\s*\(\s*)"
     r"(?:['\"]([^'\"]+)['\"]|`((?:[^`$]|\$(?!\{))+)`)")
 _JS_EXTS = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts")
 # TypeScript's NodeNext convention: a relative specifier is written
