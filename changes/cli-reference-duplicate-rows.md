@@ -1,0 +1,1 @@
+- Docs: cli-reference listed `--token-budget-warn-threshold`, `token_budget_warn_threshold` and `/memory` twice each, with the narrower copy missing the task-budget warning and the user-scope memory store; dropped the stale duplicates, keeping the broader rows.

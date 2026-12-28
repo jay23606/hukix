@@ -87,7 +87,6 @@ interactive session.
 | `--task-budget-usd` | number (USD) | none | Hard spending cap for each single task (one turn, sub-agents included), reset for every new task: the task stops cleanly with outcome `budget_cap` (exit 3) when its estimated spend reaches it. Overrides the `task_budget_usd` config key. |
 | `--token-budget-warn-threshold` | number, greater than 0 and less than 1 | `0.8` | Fraction of the session / task token budget at which to warn. Overrides the `token_budget_warn_threshold` config key. |
 | `--text-tool-calls` | — | off | The model has no native function calling: tools are presented in the system prompt as a documented text protocol (one fenced `tool_call` JSON block per call) and calls are parsed back from its replies; history and results are rendered in the same text form. Same effect as `text_tool_calls: true` in `.hukix.json` or `HUKIX_TEXT_TOOL_CALLS=1`. Native-tool models are unaffected. |
-| `--token-budget-warn-threshold` | number, greater than 0 and less than 1 | `0.8` | Fraction of the session token budget at which to warn. Overrides the `token_budget_warn_threshold` config key. |
 | `--require-run-before-ship` | — | off | Run-before-ship gate (issue #349): a turn that wrote/edited/scaffolded code may not finish until the generated code runs successfully after the last change (a `run_before_ship` PASS or a foreground `run_shell` exit 0). A would-be final answer is held and fed back to the model up to twice; after that the turn finishes with a printed unverified warning. Same effect as `require_run_before_ship: true` in `.hukix.json`. |
 | `--shell-timeout` | integer (seconds) | `300` | Shell command timeout in seconds. Overrides the `shell_timeout` config key. |
 | `--scanner` | path | auto-detected | Path to `loophalt.py` for the built-in security scan. Overrides `LOOPHALT_SCANNER`. |
@@ -260,7 +259,6 @@ session itself.
 | `/memory` | List auto-memory facts and their origin, project scope (`.hukix/memory.md`) and user scope (`~/.hukix/memory.md`, loaded in every project). |
 | `/diary [weekly\|add <category> <summary>]` | List the error diary; with `weekly`, run the weekly review and promote recurring lessons to auto-memory; with `add`, record one error under a category. |
 | `/intent [edit]` | Show the project intent (`INTENT.md`, or `.hukix/INTENT.md`), loaded into the system context on session start; `edit` opens it in `$VISUAL`/`$EDITOR`, creating a template first when missing. |
-| `/memory` | List auto-memory facts (`.hukix/memory.md`) and their origin. |
 | `/pair-memory` | List remembered bug-fix pairs (`~/.hukix/pair-memory.md`) and their origin. |
 | `/init` | Scan the project (layout, stack signals, test/build commands, conventions found in existing config) and draft a starter memory file. Shows the draft and writes `HUKIX.md` only after confirmation; when a memory file already exists, proposes additions to it instead of overwriting. See Project memory and `/init` below. |
 | `/scan [path]` | Run the Loophalt security scan on a path. |
@@ -432,7 +430,6 @@ before any provider startup.
 | `task_token_budget` | positive integer (tokens) | none | Hard cap on input+output tokens for each single task, reset for every new task. The `--task-token-budget` flag overrides it. |
 | `task_budget_usd` | positive number (USD) | none | Hard spending cap for each single task, priced from that task's token usage, reset for every new task. The `--task-budget-usd` flag overrides it. |
 | `token_budget_warn_threshold` | number, greater than 0 and less than 1 | `0.8` | Fraction of `session_token_budget` / `task_token_budget` at which the user is warned. The `--token-budget-warn-threshold` flag overrides it. |
-| `token_budget_warn_threshold` | number, greater than 0 and less than 1 | `0.8` | Fraction of `session_token_budget` at which the user is warned. The `--token-budget-warn-threshold` flag overrides it. |
 | `require_run_before_ship` | boolean | `false` | Run-before-ship gate (issue #349): hold a turn's final answer while code it changed has not run successfully since the last change. The `--require-run-before-ship` flag has the same effect. |
 | `run_before_ship_command` | non-empty string | — | Explicit ship command for the `run_before_ship` tool when called without a `command` argument (e.g. `"make test"`); wins over discovery. |
 | `shell_timeout` | positive integer (seconds) | `300` | Shell command timeout in seconds. The `--shell-timeout` flag overrides it. |
