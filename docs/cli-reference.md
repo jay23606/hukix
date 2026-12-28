@@ -261,7 +261,6 @@ session itself.
 | `/memory` | List auto-memory facts and their origin, project scope (`.hukix/memory.md`) and user scope (`~/.hukix/memory.md`, loaded in every project). |
 | `/diary [weekly\|add <category> <summary>]` | List the error diary; with `weekly`, run the weekly review and promote recurring lessons to auto-memory; with `add`, record one error under a category. |
 | `/intent [edit]` | Show the project intent (`INTENT.md`, or `.hukix/INTENT.md`), loaded into the system context on session start; `edit` opens it in `$VISUAL`/`$EDITOR`, creating a template first when missing. |
-| `/memory` | List auto-memory facts (`.hukix/memory.md`) and their origin. |
 | `/pair-memory` | List remembered bug-fix pairs (`~/.hukix/pair-memory.md`) and their origin. |
 | `/init` | Scan the project (layout, stack signals, test/build commands, conventions found in existing config) and draft a starter memory file. Shows the draft and writes `HUKIX.md` only after confirmation; when a memory file already exists, proposes additions to it instead of overwriting. See Project memory and `/init` below. |
 | `/scan [path]` | Run the Loophalt security scan on a path. |
