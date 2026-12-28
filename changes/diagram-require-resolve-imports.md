@@ -1,0 +1,1 @@
+- `repo_diagram` now follows `require.resolve("...")` specifiers (including the spaced `require . resolve(...)` form) as import edges instead of dropping them, while bare specifiers stay external. Added a selftest covering both forms and the bare-specifier case.

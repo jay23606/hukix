@@ -1214,6 +1214,27 @@ class ToolTest(unittest.TestCase):
         self.assertIn("c3 --> c1", out)      # web -> b (?worker)
         self.assertIn("c3 --> c2", out)      # web -> c (#frag)
 
+    def test_repo_diagram_require_resolve_imports(self):
+        # require.resolve("y") names a fixed file without loading
+        # it, but the scan required the parenthesis right after
+        # "require", dropping those import edges. A bare specifier
+        # stays external, exactly as with a plain require.
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "web/index.js",
+                     "content": "const a = require.resolve('../a/mod.js');\n"
+                                "const b = require . resolve('../b/mod.js');\n"
+                                "const r = require.resolve('react');\n"})
+        for d in "ab":
+            la.run_tool(self.ctx, "write_file",
+                        {"path": "%s/mod.js" % d,
+                         "content": "export const v = 1;\n"})
+        out = la.run_tool(self.ctx, "repo_diagram", {})
+        self.assertIn("3 components, 2 import edges", out)
+        # Sorted component keys: a/=c0, b/=c1, web/=c2.
+        self.assertIn("c2 --> c0", out)      # web -> a (require.resolve)
+        self.assertIn("c2 --> c1", out)      # web -> b (spaced form)
+        self.assertNotIn("react", out)
+
     def test_repo_digest_remote_public_url_is_https_github_only(self):
         # A model-supplied file:// (or http, ssh, ext::, lookalike
         # host) URL must never digest a repo outside the project
