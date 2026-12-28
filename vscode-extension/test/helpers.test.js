@@ -448,3 +448,33 @@ test("non-string model and non-boolean toggles from settings are dropped", () =>
     "hukix"
   );
 });
+
+test("surrounding whitespace in provider/model settings is trimmed, not dropped or passed verbatim", () => {
+  // A copy-pasted " openai " / " gpt-test " used to lose the provider
+  // to the allowlist check and send the model to the CLI verbatim as
+  // an unknown model name.
+  assert.deepEqual(baseArgs(config({ provider: " openai ", model: " gpt-test " })), [
+    "--provider",
+    "openai",
+    "--model",
+    "gpt-test",
+  ]);
+  assert.equal(
+    buildLaunchCommand(
+      "hukix",
+      config({ provider: "\tollama\n", model: " qwen " }),
+      [],
+      "linux",
+      "posix"
+    ),
+    "hukix --provider 'ollama' --model 'qwen'"
+  );
+  // Whitespace-only is no value at all, and trimming never rescues an
+  // unrecognised provider.
+  assert.deepEqual(baseArgs(config({ provider: "   ", model: "   " })), []);
+  assert.deepEqual(baseArgs(config({ provider: " not-a-provider " })), []);
+  assert.equal(
+    buildLaunchCommand("hukix", config({ model: "   " }), [], "linux", "posix"),
+    "hukix"
+  );
+});
