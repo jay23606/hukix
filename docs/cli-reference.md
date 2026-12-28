@@ -433,7 +433,6 @@ before any provider startup.
 | `task_token_budget` | positive integer (tokens) | none | Hard cap on input+output tokens for each single task, reset for every new task. The `--task-token-budget` flag overrides it. |
 | `task_budget_usd` | positive number (USD) | none | Hard spending cap for each single task, priced from that task's token usage, reset for every new task. The `--task-budget-usd` flag overrides it. |
 | `token_budget_warn_threshold` | number, greater than 0 and less than 1 | `0.8` | Fraction of `session_token_budget` / `task_token_budget` at which the user is warned. The `--token-budget-warn-threshold` flag overrides it. |
-| `token_budget_warn_threshold` | number, greater than 0 and less than 1 | `0.8` | Fraction of `session_token_budget` at which the user is warned. The `--token-budget-warn-threshold` flag overrides it. |
 | `require_run_before_ship` | boolean | `false` | Run-before-ship gate (issue #349): hold a turn's final answer while code it changed has not run successfully since the last change. The `--require-run-before-ship` flag has the same effect. |
 | `run_before_ship_command` | non-empty string | — | Explicit ship command for the `run_before_ship` tool when called without a `command` argument (e.g. `"make test"`); wins over discovery. |
 | `shell_timeout` | positive integer (seconds) | `300` | Shell command timeout in seconds. The `--shell-timeout` flag overrides it. |
