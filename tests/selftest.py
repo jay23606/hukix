@@ -1235,6 +1235,29 @@ class ToolTest(unittest.TestCase):
         self.assertIn("c2 --> c1", out)      # web -> b (spaced form)
         self.assertNotIn("react", out)
 
+    def test_repo_diagram_extensionless_declaration_file_imports(self):
+        # An extensionless specifier may name only a declaration
+        # file: "../lib/types" -> lib/types.d.ts and "../types" ->
+        # types/index.d.ts are how TypeScript resolves them, but
+        # the candidate extensions never included ".d.ts", so both
+        # edges were dropped even though the files were collected
+        # as components.
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "web/index.ts",
+                     "content": "import type {A} from '../lib/types';\n"
+                                "import type {B} from '../types';\n"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "lib/types.d.ts",
+                     "content": "export interface A {}\n"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "types/index.d.ts",
+                     "content": "export interface B {}\n"})
+        out = la.run_tool(self.ctx, "repo_diagram", {})
+        self.assertIn("3 components, 2 import edges", out)
+        # Sorted component keys: lib/=c0, types/=c1, web/=c2.
+        self.assertIn("c2 --> c0", out)      # web -> lib (types.d.ts)
+        self.assertIn("c2 --> c1", out)      # web -> types (index.d.ts)
+
     def test_repo_digest_remote_public_url_is_https_github_only(self):
         # A model-supplied file:// (or http, ssh, ext::, lookalike
         # host) URL must never digest a repo outside the project
