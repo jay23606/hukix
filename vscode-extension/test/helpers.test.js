@@ -478,3 +478,35 @@ test("surrounding whitespace in provider/model settings is trimmed, not dropped 
     "hukix"
   );
 });
+
+test("detectShellType treats a WSL terminal profile as a POSIX shell", () => {
+  // VS Code's auto-detected WSL profiles are named e.g. "Ubuntu
+  // (WSL)" with a wsl.exe path and the "Windows Subsystem for
+  // Linux" source; none of those hints names bash/zsh/sh, so they
+  // fell through to the Windows PowerShell default and prompts
+  // were quoted for the wrong shell.
+  assert.equal(detectShellType("Ubuntu (WSL)", "win32"), "posix");
+  assert.equal(
+    detectShellType("Debian (WSL) C:\\Windows\\System32\\wsl.exe", "win32"),
+    "posix"
+  );
+  assert.equal(
+    detectShellType("Ubuntu Windows Subsystem for Linux", "win32"),
+    "posix"
+  );
+  // The prompt now gets POSIX quoting: an apostrophe survives as
+  // '\'' instead of PowerShell's '', which bash reads as empty.
+  assert.equal(
+    buildLaunchCommand(
+      "hukix",
+      config(),
+      ["don't stop"],
+      "win32",
+      detectShellType("Ubuntu (WSL)", "win32")
+    ),
+    "hukix 'don'\\''t stop'"
+  );
+  // Real PowerShell/cmd profiles are unchanged.
+  assert.equal(detectShellType("PowerShell", "win32"), "powershell");
+  assert.equal(detectShellType("Command Prompt", "win32"), "cmd");
+});
