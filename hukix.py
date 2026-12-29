@@ -1841,7 +1841,7 @@ def _normalize_max_sub_agent_depth(value):
         return DEFAULT_MAX_SUB_AGENT_DEPTH
     try:
         depth = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return DEFAULT_MAX_SUB_AGENT_DEPTH
     if isinstance(value, float) and value != depth:
         return DEFAULT_MAX_SUB_AGENT_DEPTH
@@ -4643,8 +4643,19 @@ def tool_notebook_edit(ctx, path, action, cell_index=None, cell_id=None,
         if kind == "code":
             cell["execution_count"] = None
             cell["outputs"] = []
-        if (notebook.get("nbformat") or 0) >= 4 \
-                and (notebook.get("nbformat_minor") or 0) >= 5:
+        # nbformat fields are integers in a well-formed notebook, but a
+        # hand-edited or converted one can carry them as strings
+        # ("4"/"5"): comparing those with >= crashed the insert with a
+        # raw TypeError after the checkpoint was taken. Only real
+        # integers prove 4.5+, so anything else just means no new id;
+        # the fields themselves round-trip untouched either way.
+        nbformat = notebook.get("nbformat")
+        nbformat_minor = notebook.get("nbformat_minor")
+        if isinstance(nbformat, int) and not isinstance(nbformat, bool) \
+                and nbformat >= 4 \
+                and isinstance(nbformat_minor, int) \
+                and not isinstance(nbformat_minor, bool) \
+                and nbformat_minor >= 5:
             cell["id"] = _notebook_new_cell_id(cells)
         cells.insert(index, cell)
         result = ("inserted %s cell at position %d in %s (%d cells)"
@@ -5548,7 +5559,7 @@ def tool_decision_log(ctx, action="list", title=None, rationale=None,
     action = str(action or "list").strip().lower()
     try:
         limit = int(limit) if limit is not None else 20
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ToolError("decision log limit must be an integer")
     limit = max(1, min(limit, 100))
     if action == "record":
@@ -6823,7 +6834,7 @@ def tool_repo_digest(ctx, path=".", pattern=None, max_chars=None, url=None):
         raise ToolError("not a directory: %s" % path)
     try:
         budget = int(max_chars) if max_chars else _DIGEST_DEFAULT_MAX_CHARS
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ToolError("max_chars must be an integer")
     if budget < 1000:
         raise ToolError("max_chars must be at least 1000")
@@ -6917,7 +6928,7 @@ def _code_map_depth(max_depth):
         return _CODE_MAP_DEFAULT_DEPTH
     try:
         depth = int(max_depth)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ToolError("max_depth must be an integer")
     if depth < 1 or depth > _CODE_MAP_MAX_DEPTH:
         raise ToolError("max_depth must be between 1 and %d"
@@ -8168,7 +8179,7 @@ def tool_bug_prophecy(ctx, path=".", limit=_BUG_PROPHECY_DEFAULT_LIMIT):
         raise ToolError("bug_prophecy needs a directory: %s" % path)
     try:
         cap = int(limit) if limit is not None else _BUG_PROPHECY_DEFAULT_LIMIT
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ToolError("limit must be an integer")
     if cap < 1:
         raise ToolError("limit must be at least 1")
@@ -8359,7 +8370,7 @@ def tool_code_health(ctx, path=".", max_findings=None):
     try:
         cap = (int(max_findings) if max_findings is not None
                else _HEALTH_DEFAULT_MAX_FINDINGS)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ToolError("max_findings must be an integer")
     if cap < 1 or cap > 100:
         raise ToolError("max_findings must be between 1 and 100")
@@ -8511,7 +8522,7 @@ def tool_repo_diagram(ctx, path=".", max_components=34):
         raise ToolError("not a directory: %s" % path)
     try:
         cap = int(max_components) if max_components is not None else 34
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ToolError("max_components must be an integer")
     if cap < 1:
         raise ToolError("max_components must be at least 1")
@@ -8761,7 +8772,7 @@ def tool_dream(ctx, path=".", limit=10):
     """
     try:
         cap = int(limit) if limit is not None else 10
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ToolError("limit must be an integer")
     if cap < 1:
         raise ToolError("limit must be at least 1")
@@ -9121,7 +9132,7 @@ def tool_regret_index(ctx, path=".", limit=10):
     """
     try:
         cap = int(limit) if limit is not None else 10
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ToolError("limit must be an integer")
     if cap < 1:
         raise ToolError("limit must be at least 1")
@@ -9338,7 +9349,7 @@ def tool_code_doctor(ctx, path=".", max_findings=50):
         raise ToolError("no such path: %s" % path)
     try:
         max_findings = int(max_findings)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ToolError("max_findings must be an integer")
     max_findings = max(1, min(max_findings, 200))
     files = _code_doctor_files(ctx, base)
@@ -10362,7 +10373,7 @@ def knowledge_debt_report(ctx, path=".", threshold=None, limit=15):
         raise ToolError("not a directory: %s" % path)
     try:
         shown = int(limit) if limit is not None else 15
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ToolError("limit must be an integer")
     if shown < 0:
         raise ToolError("limit must be 0 or more")
@@ -10370,7 +10381,7 @@ def knowledge_debt_report(ctx, path=".", threshold=None, limit=15):
     if threshold is not None:
         try:
             max_debt = int(threshold)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             raise ToolError("threshold must be an integer percentage")
         if not 0 <= max_debt <= 100:
             raise ToolError("threshold must be between 0 and 100")
@@ -11010,7 +11021,7 @@ def tool_semantic_search(ctx, query, limit=8, embed_fn=None):
         raise ToolError("semantic_search needs a non-empty query")
     try:
         limit = max(1, min(50, int(limit)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ToolError("semantic_search limit must be an integer")
     index = _load_semantic_index(ctx)
     if index is None:
@@ -13176,7 +13187,7 @@ def tool_web_search(ctx, query, limit=8):
         raise ToolError("web_search needs a non-empty query")
     try:
         limit = max(1, min(int(limit), 20))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         limit = 8
     req = _yep_search_request(query)
     if req is None:
@@ -15066,7 +15077,7 @@ def tool_task_output(ctx, task_id, offset=0):
     task = _bg_refresh(_bg_get(ctx, task_id))
     try:
         offset = int(offset)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ToolError("task_output offset must be an integer")
     text = _bg_read_output(task)
     if offset < 0:
@@ -15811,7 +15822,7 @@ def tool_serve_site(ctx, path=".", port=None, script=None):
             "the preview unlocks when plan mode is off." % chosen)
     try:
         preferred = PREVIEW_START_PORT if port in (None, "") else int(port)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ToolError("serve_site port must be an integer")
     if not 1 <= preferred <= 65535:
         raise ToolError("serve_site port must be between 1 and 65535")
@@ -17614,7 +17625,7 @@ def tool_spawn_agent(ctx, task, max_steps=20, agent=None,
         return err
     try:
         steps = max(1, min(int(max_steps or 20), 25))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         steps = 20
     final = _run_child_agent(ctx, task, steps, agent=agent_def,
                              isolation=isolation, on_complete=on_complete,
@@ -17665,11 +17676,11 @@ def tool_spawn_agents(ctx, tasks, max_concurrent=3, max_steps=20,
         return err
     try:
         cap = max(1, min(int(max_concurrent or 3), 5))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         cap = 3
     try:
         steps = max(1, min(int(max_steps or 20), 25))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         steps = 20
 
     def run_one(index_task):
@@ -17737,11 +17748,11 @@ def tool_debate(ctx, question, draft=None, rounds=1, max_steps=10,
         return "error: no provider is attached to this session"
     try:
         rounds = max(1, min(int(rounds or 1), 2))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         rounds = 1
     try:
         steps = max(1, min(int(max_steps or 10), 25))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         steps = 10
     writer = _debate_agent_def(
         "debate-writer", "Drafts and revises the answer in a debate",
@@ -24478,7 +24489,7 @@ def _call_with_usage_limit_watchdog(ctx, call):
     waits = 0
     try:
         max_waits = int(getattr(ctx, "usage_limit_max_waits", 12))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         max_waits = 12
     while True:
         try:
@@ -30266,7 +30277,7 @@ def validate_config_data(data, path=".hukix.json"):
     if "max_budget_usd" in data:
         value = data["max_budget_usd"]
         if (isinstance(value, bool) or not isinstance(value, (int, float))
-                or value <= 0):
+                or not math.isfinite(value) or value <= 0):
             error("max_budget_usd", "a positive number", value)
     if "session_token_budget" in data:
         value = data["session_token_budget"]
@@ -30279,7 +30290,7 @@ def validate_config_data(data, path=".hukix.json"):
     if "task_budget_usd" in data:
         value = data["task_budget_usd"]
         if (isinstance(value, bool) or not isinstance(value, (int, float))
-                or value <= 0):
+                or not math.isfinite(value) or value <= 0):
             error("task_budget_usd", "a positive number", value)
     if "token_budget_warn_threshold" in data:
         value = data["token_budget_warn_threshold"]
@@ -36179,7 +36190,8 @@ def main(argv=None):
             max_budget_usd = float(max_budget_usd)
         except (TypeError, ValueError):
             max_budget_usd = None
-        if max_budget_usd is None or max_budget_usd <= 0:
+        if (max_budget_usd is None or not math.isfinite(max_budget_usd)
+                or max_budget_usd <= 0):
             print("error: --max-budget-usd / max_budget_usd must be a "
                   "positive number", file=sys.stderr)
             return 2
@@ -36221,7 +36233,8 @@ def main(argv=None):
             task_budget_usd = float(task_budget_usd)
         except (TypeError, ValueError):
             task_budget_usd = None
-        if task_budget_usd is None or task_budget_usd <= 0:
+        if (task_budget_usd is None or not math.isfinite(task_budget_usd)
+                or task_budget_usd <= 0):
             print("error: --task-budget-usd / task_budget_usd must be "
                   "a positive number", file=sys.stderr)
             return 2

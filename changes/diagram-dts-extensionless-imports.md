@@ -1,0 +1,1 @@
+- `repo_diagram` now resolves extensionless JS/TS specifiers to declaration files (`../lib/types` → `lib/types.d.ts`, `../types` → `types/index.d.ts`), which TypeScript resolves but the diagram dropped; covered by a new selftest case.

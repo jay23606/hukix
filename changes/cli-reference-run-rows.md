@@ -1,0 +1,1 @@
+- Docs: the cli-reference Subcommands table listed `hukix run` three times, each copy hiding a different flag; merged into one row with `--detach`, `--worktree`, `--cwd` and `--workspace-root` and both usage notes.

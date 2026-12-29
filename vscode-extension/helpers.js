@@ -9,6 +9,17 @@
 // (VS Code's own default) and everything else to a POSIX shell.
 function detectShellType(hint, platform = process.platform) {
   const text = String(hint == null ? "" : hint).toLowerCase();
+  // A WSL profile ("Ubuntu (WSL)", a wsl.exe path, or the "Windows
+  // Subsystem for Linux" source VS Code stamps on auto-detected
+  // profiles) runs a Linux shell, but names no bash/zsh/sh for the
+  // check below, so it fell through to the Windows PowerShell
+  // default: prompts were quoted PowerShell-style ('' for an
+  // apostrophe, which bash reads as an empty string) and a spaced
+  // command path got a leading "& ", which bash backgrounds.
+  if (/(^|[^a-z])wsl(\.exe)?([^a-z]|$)/.test(text) ||
+      text.includes("windows subsystem for linux")) {
+    return "posix";
+  }
   if (/(^|[^a-z])cmd(\.exe)?([^a-z]|$)/.test(text) || text.includes("command prompt")) {
     return "cmd";
   }
@@ -148,21 +159,37 @@ function configExtraArgs(config) {
   return extra.filter((arg) => typeof arg === "string" && arg !== "");
 }
 
+// The provider setting, when it is an allowlisted name. Surrounding
+// whitespace (a copy-pasted " openai ") is trimmed before the
+// allowlist check, so it is not silently dropped; anything else
+// unrecognised still is.
+function configProvider(config) {
+  const provider = config.get("provider");
+  if (typeof provider !== "string") return undefined;
+  const trimmed = provider.trim();
+  return PROVIDERS.includes(trimmed) ? trimmed : undefined;
+}
+
 // The model setting, when it is a usable string. Workspace settings
 // can hold any JSON value regardless of the schema, so a non-string
 // model (a number, an object) is dropped rather than stringified into
 // a bogus --model argument, mirroring the provider allowlist and
-// configExtraArgs above.
+// configExtraArgs above. Surrounding whitespace is trimmed the same
+// way as the provider: a copy-pasted " gpt-test " used to reach the
+// CLI verbatim as an unknown model name, and a whitespace-only value
+// is no model at all.
 function configModel(config) {
   const model = config.get("model");
-  return typeof model === "string" && model !== "" ? model : undefined;
+  if (typeof model !== "string") return undefined;
+  const trimmed = model.trim();
+  return trimmed !== "" ? trimmed : undefined;
 }
 
 function baseArgs(config) {
   const args = [];
-  const provider = config.get("provider");
+  const provider = configProvider(config);
   const model = configModel(config);
-  if (PROVIDERS.includes(provider)) args.push("--provider", provider);
+  if (provider) args.push("--provider", provider);
   if (model) args.push("--model", model);
   // Only a real boolean true enables a toggle: a workspace setting of
   // the string "false" is truthy and used to turn --offline/--plan on.
@@ -224,9 +251,9 @@ function launchArgs(command, config, extraArgs = []) {
 function buildLaunchCommand(command, config, extraArgs = [], platform = process.platform, shellType) {
   const shell = shellType || detectShellType("", platform);
   const parts = [quoteCommand(command, platform, shell)];
-  const provider = config.get("provider");
+  const provider = configProvider(config);
   const model = configModel(config);
-  if (PROVIDERS.includes(provider)) {
+  if (provider) {
     parts.push("--provider", shellQuote(provider, platform, shell));
   }
   if (model) parts.push("--model", shellQuote(model, platform, shell));

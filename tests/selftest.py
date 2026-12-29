@@ -502,6 +502,29 @@ class ToolTest(unittest.TestCase):
         self.assertIn("3 lines", out)
         self.assertNotIn("(empty file)", out)
 
+    def test_remaining_tools_refuse_non_finite_integer_args(self):
+        # Same int(inf) OverflowError leak as the scan tools (bug_prophecy etc.),
+        # in the guards that sweep missed: decision_log, repo_digest,
+        # code_map, repo_diagram, semantic_search and serve_site
+        # (web_search, task_output, spawn_agent(s), debate and the
+        # max-sub-agent-depth / usage-limit-waits config guards take
+        # the same fix; they need a provider, network or a running
+        # task to exercise here). NaN already took the clean path.
+        (self.root / "a.py").write_text("x = 1\n", encoding="utf-8")
+        (self.root / "index.html").write_text(
+            "<p>hi</p>\n", encoding="utf-8")
+        for bad in (float("inf"), float("-inf"), float("nan")):
+            for name, args in (
+                    ("decision_log", {"limit": bad}),
+                    ("repo_digest", {"max_chars": bad}),
+                    ("code_map", {"max_depth": bad}),
+                    ("repo_diagram", {"max_components": bad}),
+                    ("semantic_search", {"query": "x", "limit": bad}),
+                    ("serve_site", {"port": bad})):
+                out = la.run_tool(self.ctx, name, args)
+                self.assertIn("must be an integer", out, (name, args))
+                self.assertNotIn("OverflowError", out, (name, args))
+
     def test_write_and_edit_refuse_non_string_text(self):
         # Non-string content/old_text/new_text used to crash with
         # AttributeError/TypeError deep in the write path (after a
@@ -521,6 +544,26 @@ class ToolTest(unittest.TestCase):
         self.assertEqual((self.root / "text.txt").read_text(),
                          "hello\n")
         self.assertEqual(len(self.ctx.checkpoints), before)
+
+    def test_scan_tools_refuse_non_finite_limit(self):
+        # int(inf) raises OverflowError, not TypeError/ValueError, so
+        # a non-finite limit used to escape these tools' integer
+        # guards as a raw OverflowError instead of the clean refusal
+        # every other bad limit gets. NaN already took the clean path
+        # (ValueError) and must keep doing so.
+        (self.root / "a.py").write_text("x = 1\n", encoding="utf-8")
+        for bad in (float("inf"), float("-inf"), float("nan")):
+            for name, args in (
+                    ("bug_prophecy", {"limit": bad}),
+                    ("dream", {"limit": bad}),
+                    ("regret_index", {"limit": bad}),
+                    ("code_health", {"max_findings": bad}),
+                    ("code_doctor", {"max_findings": bad}),
+                    ("knowledge_debt", {"limit": bad}),
+                    ("knowledge_debt", {"threshold": bad})):
+                out = la.run_tool(self.ctx, name, args)
+                self.assertIn("must be an integer", out, (name, args))
+                self.assertNotIn("OverflowError", out, (name, args))
 
     def test_read_file_size_limit_and_ranged_large_file(self):
         with patch.object(la, "MAX_READ_FILE_BYTES", 16, create=True):
@@ -1193,6 +1236,50 @@ class ToolTest(unittest.TestCase):
         self.assertIn("c3 --> c0", out)      # web -> a (?raw)
         self.assertIn("c3 --> c1", out)      # web -> b (?worker)
         self.assertIn("c3 --> c2", out)      # web -> c (#frag)
+
+    def test_repo_diagram_require_resolve_imports(self):
+        # require.resolve("y") names a fixed file without loading
+        # it, but the scan required the parenthesis right after
+        # "require", dropping those import edges. A bare specifier
+        # stays external, exactly as with a plain require.
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "web/index.js",
+                     "content": "const a = require.resolve('../a/mod.js');\n"
+                                "const b = require . resolve('../b/mod.js');\n"
+                                "const r = require.resolve('react');\n"})
+        for d in "ab":
+            la.run_tool(self.ctx, "write_file",
+                        {"path": "%s/mod.js" % d,
+                         "content": "export const v = 1;\n"})
+        out = la.run_tool(self.ctx, "repo_diagram", {})
+        self.assertIn("3 components, 2 import edges", out)
+        # Sorted component keys: a/=c0, b/=c1, web/=c2.
+        self.assertIn("c2 --> c0", out)      # web -> a (require.resolve)
+        self.assertIn("c2 --> c1", out)      # web -> b (spaced form)
+        self.assertNotIn("react", out)
+
+    def test_repo_diagram_extensionless_declaration_file_imports(self):
+        # An extensionless specifier may name only a declaration
+        # file: "../lib/types" -> lib/types.d.ts and "../types" ->
+        # types/index.d.ts are how TypeScript resolves them, but
+        # the candidate extensions never included ".d.ts", so both
+        # edges were dropped even though the files were collected
+        # as components.
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "web/index.ts",
+                     "content": "import type {A} from '../lib/types';\n"
+                                "import type {B} from '../types';\n"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "lib/types.d.ts",
+                     "content": "export interface A {}\n"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "types/index.d.ts",
+                     "content": "export interface B {}\n"})
+        out = la.run_tool(self.ctx, "repo_diagram", {})
+        self.assertIn("3 components, 2 import edges", out)
+        # Sorted component keys: lib/=c0, types/=c1, web/=c2.
+        self.assertIn("c2 --> c0", out)      # web -> lib (types.d.ts)
+        self.assertIn("c2 --> c1", out)      # web -> types (index.d.ts)
 
     def test_repo_digest_remote_public_url_is_https_github_only(self):
         # A model-supplied file:// (or http, ssh, ext::, lookalike
@@ -3763,6 +3850,26 @@ class TestNotebookEdit(unittest.TestCase):
         out = la.run_tool(self.ctx, "notebook_edit", {
             "path": "nb.ipynb", "action": "delete", "cell_index": 1})
         self.assertIn("plan mode", out)
+
+    def test_insert_with_string_nbformat_fields(self):
+        # A hand-edited/converted notebook can carry nbformat as
+        # strings ("4"/"5"); insert used to crash comparing them
+        # with >= (after taking the checkpoint). The edit must go
+        # through, the fields round-trip untouched, and no cell id
+        # is invented since 4.5+ is not proven by a string.
+        notebook = dict(self.notebook, nbformat="4", nbformat_minor="5")
+        (self.root / "nb.ipynb").write_text(
+            json.dumps(notebook), encoding="utf-8")
+        la.run_tool(self.ctx, "read_file", {"path": "nb.ipynb"})
+        out = la.run_tool(self.ctx, "notebook_edit", {
+            "path": "nb.ipynb", "action": "insert",
+            "source": "print('new')"})
+        self.assertIn("inserted code cell at position 4", out)
+        data, cells = self._cells()
+        self.assertEqual(len(cells), 4)
+        self.assertNotIn("id", cells[3])
+        self.assertEqual((data["nbformat"], data["nbformat_minor"]),
+                         ("4", "5"))
 
 class TestReadManyFiles(unittest.TestCase):
     def setUp(self):
@@ -19868,6 +19975,26 @@ class TestMaxBudgetUsd(unittest.TestCase):
             _CompletingProvider(), ["--max-budget-usd", "0", "do it"])
         self.assertEqual(rc, 2)
         self.assertIn("max-budget-usd", err)
+
+    def test_budget_cap_flags_reject_non_finite_values(self):
+        # argparse type=float accepts nan/inf, and nan <= 0 is False,
+        # so a NaN (or infinite) cap used to pass validation and then
+        # never trigger -- the spending cap silently disabled. The
+        # config-file route already refuses these constants as
+        # invalid JSON; the flags must refuse them too.
+        for flag in ("--max-budget-usd", "--task-budget-usd"):
+            for bad in ("nan", "inf", "-inf"):
+                with self.subTest(flag=flag, bad=bad):
+                    rc, _out, err = self._run_main(
+                        _CompletingProvider(),
+                        ["%s=%s" % (flag, bad), "do it"])
+                    self.assertEqual(rc, 2)
+                    self.assertIn(flag[2:], err)
+        for key in ("max_budget_usd", "task_budget_usd"):
+            for bad in (float("nan"), float("inf"), float("-inf")):
+                _warnings, errors = la.validate_config_data(
+                    {key: bad}, "x")
+                self.assertTrue(errors, (key, bad))
 
     def test_max_budget_usd_config_validation(self):
         self.assertIn("max_budget_usd", la.CONFIG_KEYS)

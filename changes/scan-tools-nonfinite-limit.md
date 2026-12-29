@@ -1,0 +1,1 @@
+- The read-only scan tools (`bug_prophecy`, `dream`, `regret_index`, `code_health`, `code_doctor`, `knowledge_debt`) now refuse a non-finite `limit`/`max_findings`/`threshold` with their clean "must be an integer" error instead of leaking a raw `OverflowError` from `int(inf)`. Adds 1 selftest.
