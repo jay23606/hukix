@@ -1841,7 +1841,7 @@ def _normalize_max_sub_agent_depth(value):
         return DEFAULT_MAX_SUB_AGENT_DEPTH
     try:
         depth = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return DEFAULT_MAX_SUB_AGENT_DEPTH
     if isinstance(value, float) and value != depth:
         return DEFAULT_MAX_SUB_AGENT_DEPTH
@@ -5532,7 +5532,7 @@ def tool_decision_log(ctx, action="list", title=None, rationale=None,
     action = str(action or "list").strip().lower()
     try:
         limit = int(limit) if limit is not None else 20
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ToolError("decision log limit must be an integer")
     limit = max(1, min(limit, 100))
     if action == "record":
@@ -6807,7 +6807,7 @@ def tool_repo_digest(ctx, path=".", pattern=None, max_chars=None, url=None):
         raise ToolError("not a directory: %s" % path)
     try:
         budget = int(max_chars) if max_chars else _DIGEST_DEFAULT_MAX_CHARS
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ToolError("max_chars must be an integer")
     if budget < 1000:
         raise ToolError("max_chars must be at least 1000")
@@ -6901,7 +6901,7 @@ def _code_map_depth(max_depth):
         return _CODE_MAP_DEFAULT_DEPTH
     try:
         depth = int(max_depth)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ToolError("max_depth must be an integer")
     if depth < 1 or depth > _CODE_MAP_MAX_DEPTH:
         raise ToolError("max_depth must be between 1 and %d"
@@ -8495,7 +8495,7 @@ def tool_repo_diagram(ctx, path=".", max_components=34):
         raise ToolError("not a directory: %s" % path)
     try:
         cap = int(max_components) if max_components is not None else 34
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ToolError("max_components must be an integer")
     if cap < 1:
         raise ToolError("max_components must be at least 1")
@@ -10994,7 +10994,7 @@ def tool_semantic_search(ctx, query, limit=8, embed_fn=None):
         raise ToolError("semantic_search needs a non-empty query")
     try:
         limit = max(1, min(50, int(limit)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ToolError("semantic_search limit must be an integer")
     index = _load_semantic_index(ctx)
     if index is None:
@@ -13160,7 +13160,7 @@ def tool_web_search(ctx, query, limit=8):
         raise ToolError("web_search needs a non-empty query")
     try:
         limit = max(1, min(int(limit), 20))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         limit = 8
     req = _yep_search_request(query)
     if req is None:
@@ -15036,7 +15036,7 @@ def tool_task_output(ctx, task_id, offset=0):
     task = _bg_refresh(_bg_get(ctx, task_id))
     try:
         offset = int(offset)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ToolError("task_output offset must be an integer")
     text = _bg_read_output(task)
     if offset < 0:
@@ -15781,7 +15781,7 @@ def tool_serve_site(ctx, path=".", port=None, script=None):
             "the preview unlocks when plan mode is off." % chosen)
     try:
         preferred = PREVIEW_START_PORT if port in (None, "") else int(port)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ToolError("serve_site port must be an integer")
     if not 1 <= preferred <= 65535:
         raise ToolError("serve_site port must be between 1 and 65535")
@@ -17584,7 +17584,7 @@ def tool_spawn_agent(ctx, task, max_steps=20, agent=None,
         return err
     try:
         steps = max(1, min(int(max_steps or 20), 25))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         steps = 20
     final = _run_child_agent(ctx, task, steps, agent=agent_def,
                              isolation=isolation, on_complete=on_complete,
@@ -17635,11 +17635,11 @@ def tool_spawn_agents(ctx, tasks, max_concurrent=3, max_steps=20,
         return err
     try:
         cap = max(1, min(int(max_concurrent or 3), 5))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         cap = 3
     try:
         steps = max(1, min(int(max_steps or 20), 25))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         steps = 20
 
     def run_one(index_task):
@@ -17707,11 +17707,11 @@ def tool_debate(ctx, question, draft=None, rounds=1, max_steps=10,
         return "error: no provider is attached to this session"
     try:
         rounds = max(1, min(int(rounds or 1), 2))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         rounds = 1
     try:
         steps = max(1, min(int(max_steps or 10), 25))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         steps = 10
     writer = _debate_agent_def(
         "debate-writer", "Drafts and revises the answer in a debate",
@@ -24448,7 +24448,7 @@ def _call_with_usage_limit_watchdog(ctx, call):
     waits = 0
     try:
         max_waits = int(getattr(ctx, "usage_limit_max_waits", 12))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         max_waits = 12
     while True:
         try:

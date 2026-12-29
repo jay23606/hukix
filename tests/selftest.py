@@ -502,6 +502,29 @@ class ToolTest(unittest.TestCase):
         self.assertIn("3 lines", out)
         self.assertNotIn("(empty file)", out)
 
+    def test_remaining_tools_refuse_non_finite_integer_args(self):
+        # Same int(inf) OverflowError leak as the scan tools (bug_prophecy etc.),
+        # in the guards that sweep missed: decision_log, repo_digest,
+        # code_map, repo_diagram, semantic_search and serve_site
+        # (web_search, task_output, spawn_agent(s), debate and the
+        # max-sub-agent-depth / usage-limit-waits config guards take
+        # the same fix; they need a provider, network or a running
+        # task to exercise here). NaN already took the clean path.
+        (self.root / "a.py").write_text("x = 1\n", encoding="utf-8")
+        (self.root / "index.html").write_text(
+            "<p>hi</p>\n", encoding="utf-8")
+        for bad in (float("inf"), float("-inf"), float("nan")):
+            for name, args in (
+                    ("decision_log", {"limit": bad}),
+                    ("repo_digest", {"max_chars": bad}),
+                    ("code_map", {"max_depth": bad}),
+                    ("repo_diagram", {"max_components": bad}),
+                    ("semantic_search", {"query": "x", "limit": bad}),
+                    ("serve_site", {"port": bad})):
+                out = la.run_tool(self.ctx, name, args)
+                self.assertIn("must be an integer", out, (name, args))
+                self.assertNotIn("OverflowError", out, (name, args))
+
     def test_write_and_edit_refuse_non_string_text(self):
         # Non-string content/old_text/new_text used to crash with
         # AttributeError/TypeError deep in the write path (after a
