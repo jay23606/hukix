@@ -1,0 +1,1 @@
+- The VS Code extension now detects WSL terminal profiles (`Ubuntu (WSL)`, a `wsl.exe` path, or the Windows Subsystem for Linux source) as POSIX shells instead of falling through to PowerShell quoting; covered by a new helpers test.

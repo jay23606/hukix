@@ -9,6 +9,17 @@
 // (VS Code's own default) and everything else to a POSIX shell.
 function detectShellType(hint, platform = process.platform) {
   const text = String(hint == null ? "" : hint).toLowerCase();
+  // A WSL profile ("Ubuntu (WSL)", a wsl.exe path, or the "Windows
+  // Subsystem for Linux" source VS Code stamps on auto-detected
+  // profiles) runs a Linux shell, but names no bash/zsh/sh for the
+  // check below, so it fell through to the Windows PowerShell
+  // default: prompts were quoted PowerShell-style ('' for an
+  // apostrophe, which bash reads as an empty string) and a spaced
+  // command path got a leading "& ", which bash backgrounds.
+  if (/(^|[^a-z])wsl(\.exe)?([^a-z]|$)/.test(text) ||
+      text.includes("windows subsystem for linux")) {
+    return "posix";
+  }
   if (/(^|[^a-z])cmd(\.exe)?([^a-z]|$)/.test(text) || text.includes("command prompt")) {
     return "cmd";
   }
