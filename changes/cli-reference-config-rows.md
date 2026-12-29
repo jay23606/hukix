@@ -1,0 +1,1 @@
+- docs(cli-reference): move the seven orphaned config-key rows (require_prior_read, scan_on_write, mcp_lazy, mcp_eager, pricing, diff_summary, workspace_roots) back into the configuration table; they sat headerless after the Project .mcp.json section. Docs only, no new selftests.
