@@ -1,0 +1,1 @@
+- docs(cli-reference): document the project config key (stack/build_command/test_command/dev_command/lint_command corrections to existing-project detection), the one CONFIG_KEYS entry missing from the configuration table. Docs only, no new selftests.
