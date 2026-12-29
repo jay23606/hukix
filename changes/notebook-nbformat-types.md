@@ -1,0 +1,1 @@
+- `notebook_edit` insert no longer crashes on a notebook whose `nbformat`/`nbformat_minor` fields are strings (hand-edited or converted files): only real integers prove nbformat 4.5+, so the new cell simply gets no id and the fields round-trip untouched. Adds 1 selftest.
